@@ -3758,3 +3758,243 @@ it.effect(
       assert.deepEqual(yield* activeChats([healed.chat]), []);
     }).pipe(Effect.provide(layerMachine(4)), withIsolatedMachineChecks),
 );
+
+const seedPostFailureRestartHeldResult = Effect.fn(
+  "test.resultWake.seedPostFailureRestartHeldResult",
+)(function* (
+  name: string,
+  options: {
+    readonly scheduleRetry: boolean;
+    readonly failureClass: "transport_error" | "provider_error";
+    readonly includePreFailureUserMessage?: boolean;
+    readonly processLossCount?: number;
+  },
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const sink = yield* EventSink.EventSinkV2;
+  const outbox = yield* EffectOutbox.EffectOutboxV2;
+  const now = yield* DateTime.now;
+  const chat = yield* runningChat(name);
+  yield* startCommand(chat, name);
+  yield* outbox.cancelUnsettled({
+    threadId: chat,
+    effectTypes: ["provider-turn.start"],
+    reason: "test-post-failure-continuation",
+  });
+  const activeRun = (yield* orchestrator.getThreadProjection(chat)).runs[0]!;
+  let preFailureUserRun: OrchestrationV2Run | undefined;
+  if (options.includePreFailureUserMessage === true) {
+    yield* send(chat, `${name}-pre-user`, "person queued");
+    preFailureUserRun = (yield* orchestrator.getThreadProjection(chat)).runs.at(-1)!;
+  }
+  const toRestartHold = (run: OrchestrationV2Run): OrchestrationV2Run => {
+    const {
+      queueHeldByRepoCap: _rc,
+      queueHeldByFailure: _rf,
+      queueHeldByUpdateDrain: _rd,
+      ...rest
+    } = run;
+    return { ...rest, queueHeld: true, queueHeldByRestart: true };
+  };
+  const failedRun: OrchestrationV2Run = {
+    ...activeRun,
+    status: "failed",
+    startedAt: now,
+    completedAt: now,
+  };
+  yield* sink.writeWithEffects({
+    commandId: CommandId.make(`command:fail-post:${name}`),
+    events: [
+      ...(preFailureUserRun === undefined
+        ? []
+        : [
+            {
+              id: EventId.make(`event:pre-failure-user-hold:${name}`),
+              type: "run.updated" as const,
+              threadId: chat,
+              runId: preFailureUserRun.id,
+              occurredAt: now,
+              payload: toRestartHold(preFailureUserRun),
+            },
+          ]),
+      {
+        id: EventId.make(`event:post-fail-error:${name}`),
+        type: "turn-item.updated",
+        threadId: chat,
+        runId: activeRun.id,
+        nodeId: activeRun.rootNodeId!,
+        providerInstanceId: activeRun.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make(`item:post-error:${name}`),
+          type: "error",
+          threadId: chat,
+          runId: activeRun.id,
+          nodeId: activeRun.rootNodeId!,
+          providerThreadId: activeRun.providerThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 2,
+          status: "failed",
+          title: options.failureClass === "transport_error" ? "Transport error" : "Provider error",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          failure: {
+            class: options.failureClass,
+            resetAt: null,
+            message: `Synthetic ${options.failureClass}`,
+            code: options.failureClass,
+            retryable: options.failureClass === "transport_error",
+          },
+        },
+      },
+      {
+        id: EventId.make(`event:post-fail-run:${name}`),
+        type: "run.updated",
+        threadId: chat,
+        runId: activeRun.id,
+        providerInstanceId: activeRun.providerInstanceId,
+        occurredAt: now,
+        payload: failedRun,
+      },
+    ],
+    effects: options.scheduleRetry
+      ? [
+          EffectOutbox.restartContinuationEffect({
+            commandId: CommandId.make(`command:post-retry:${name}`),
+            threadId: chat,
+            sourceRunId: activeRun.id,
+            ...(options.processLossCount === undefined
+              ? {}
+              : { processLossCount: options.processLossCount }),
+          }),
+        ]
+      : [],
+  });
+  // Command finishes 10 seconds AFTER the continuation failed (during the retry window).
+  yield* TestClock.adjust("10 seconds");
+  yield* endCommand(chat);
+  const resultRun = (yield* orchestrator.getThreadProjection(chat)).runs.at(-1)!;
+  return {
+    chat,
+    failedRunId: activeRun.id,
+    resultRunId: resultRun.id,
+    preFailureUserRunId: preFailureUserRun?.id,
+  };
+});
+
+it.effect.each(["transport_error", "provider_error"] as const)(
+  "starts results arriving after a %s continuation failure when the retry stands down or heals, while keeping mixed pre-failure holds",
+  (failureClass) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const queue = yield* RepoCapWakeQueue.make;
+
+      // Control: no retry pending -> post-failure result starts normally.
+      const noRetry = yield* seedPostFailureRestartHeldResult(`post-no-retry-${failureClass}`, {
+        scheduleRetry: false,
+        failureClass,
+      });
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* activeChats([noRetry.chat]), [noRetry.chat]);
+      yield* outbox.cancelUnsettled({
+        threadId: noRetry.chat,
+        effectTypes: ["provider-turn.start"],
+        reason: "test-admitted",
+      });
+
+      // Worker path: retry stands down because the person snoozed the chat.
+      const snoozed = yield* seedPostFailureRestartHeldResult(`post-snoozed-${failureClass}`, {
+        scheduleRetry: true,
+        failureClass,
+      });
+      const snoozedBefore = (yield* orchestrator.getThreadProjection(snoozed.chat)).runs.find(
+        (run) => run.id === snoozed.resultRunId,
+      )!;
+      assert.isTrue(snoozedBefore.queueHeldByRestart);
+      yield* orchestrator.dispatch({
+        type: "thread.snooze",
+        commandId: CommandId.make(`command:snooze:post-${failureClass}`),
+        threadId: snoozed.chat,
+        snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 })),
+      });
+      assert.isTrue(yield* worker.runOnce());
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* activeChats([snoozed.chat]), [snoozed.chat]);
+      yield* outbox.cancelUnsettled({
+        threadId: snoozed.chat,
+        effectTypes: ["provider-turn.start"],
+        reason: "test-admitted",
+      });
+
+      // Heal path: retry cancelled in outbox, then resumeQueuedRuns heals the post-failure result.
+      const healed = yield* seedPostFailureRestartHeldResult(`post-healed-${failureClass}`, {
+        scheduleRetry: true,
+        failureClass,
+      });
+      const healedBefore = (yield* orchestrator.getThreadProjection(healed.chat)).runs.find(
+        (run) => run.id === healed.resultRunId,
+      )!;
+      assert.isTrue(healedBefore.queueHeldByRestart);
+      yield* outbox.cancelUnsettled({
+        threadId: healed.chat,
+        effectTypes: ["provider-runtime.continue"],
+        reason: "stale-post-retry",
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* activeChats([healed.chat]), [healed.chat]);
+      yield* outbox.cancelUnsettled({
+        threadId: healed.chat,
+        effectTypes: ["provider-turn.start"],
+        reason: "test-admitted",
+      });
+
+      // Mixed ordering control: an older pre-failure hold still keeps a newer post-failure result
+      // behind queueHeldByFailure so the newer result cannot jump ahead of the older hold.
+      const mixed = yield* seedPostFailureRestartHeldResult(`post-mixed-${failureClass}`, {
+        scheduleRetry: true,
+        failureClass,
+        includePreFailureUserMessage: true,
+        processLossCount: 4,
+      });
+      assert.isTrue(yield* worker.runOnce());
+      yield* queue.queueChanged;
+      const mixedRuns = (yield* orchestrator.getThreadProjection(mixed.chat)).runs;
+      const mixedUser = mixedRuns.find((run) => run.id === mixed.preFailureUserRunId)!;
+      const mixedResult = mixedRuns.find((run) => run.id === mixed.resultRunId)!;
+      assert.equal(mixedUser.queueHeldByFailure, mixed.failedRunId);
+      assert.equal(mixedResult.queueHeldByFailure, mixed.failedRunId);
+      assert.deepEqual(yield* activeChats([mixed.chat]), []);
+    }).pipe(Effect.provide(layerMachine(4)), withIsolatedMachineChecks),
+);
+
+it.effect(
+  "starts results arriving after a continuation failure when continueThreadsAfterServerUpdate is false",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const queue = yield* RepoCapWakeQueue.make;
+
+      const disabled = yield* seedPostFailureRestartHeldResult("post-setting-off", {
+        scheduleRetry: true,
+        failureClass: "provider_error",
+      });
+      const before = (yield* orchestrator.getThreadProjection(disabled.chat)).runs.find(
+        (run) => run.id === disabled.resultRunId,
+      )!;
+      assert.isTrue(before.queueHeldByRestart);
+
+      assert.isTrue(yield* worker.runOnce());
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* activeChats([disabled.chat]), [disabled.chat]);
+    }).pipe(
+      Effect.provide(layerMachine(4, { continueThreadsAfterServerUpdate: false })),
+      withIsolatedMachineChecks,
+    ),
+);

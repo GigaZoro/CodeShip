@@ -9419,7 +9419,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND (
             json_extract(barrier.payload_json, '$.manualContinuationOfRunId') IS NULL
             OR json_extract(barrier.payload_json, '$.manualContinuationOfRunId') = (
-              ${latestExecutedRunIdSql(threadCol)}
+              ${sql.literal(latestExecutedRunIdSql(threadCol))}
             )
           )
       )`;

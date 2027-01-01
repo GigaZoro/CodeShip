@@ -6250,13 +6250,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       : failedRun.id;
   });
 
+  const runPredatedOrAccompanied = (run: OrchestrationV2Run, endedRun: OrchestrationV2Run) =>
+    run.ordinal < endedRun.ordinal ||
+    endedRun.completedAt === null ||
+    !DateTime.isGreaterThan(run.requestedAt, endedRun.completedAt);
+
   const adoptRestartHoldsForFailedRun = Effect.fn("Orchestrator.adoptRestartHoldsForFailedRun")(
     function* (
       threadId: ThreadId,
       failedRun: OrchestrationV2Run,
       restartHeld: ReadonlyArray<OrchestrationV2Run>,
     ) {
-      if (restartHeld.length === 0) return;
+      if (
+        restartHeld.length === 0 ||
+        !restartHeld.some((run) => runPredatedOrAccompanied(run, failedRun))
+      ) {
+        return false;
+      }
       const projection = yield* projectionStore.getThreadRecords(
         threadId,
         ["runs", "messages", "turnItems"],
@@ -6266,7 +6276,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           turnItemRunIds: [failedRun.id],
         },
       );
-      if (latestExecutedRun(projection.runs)?.id !== failedRun.id) return;
+      if (latestExecutedRun(projection.runs)?.id !== failedRun.id) return true;
       const next = queuedRunsInDeliveryOrder({
         runs: restartHeld,
         messages: projection.messages,
@@ -6287,6 +6297,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
         })),
       );
+      return true;
     },
   );
 
@@ -6300,7 +6311,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (run) => run.queueHeldByRestart === true,
     );
     if (held.length === 0 || (yield* awaitsRestartContinuation(failedRun))) return;
-    yield* adoptRestartHoldsForFailedRun(threadId, failedRun, held);
+    yield* adoptRestartHoldsForFailedRun(threadId, failedRun, held).pipe(Effect.asVoid);
   });
 
   interface SettledFailureRun {
@@ -6335,11 +6346,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       : endedRun.completedAt !== null &&
         DateTime.toEpochMillis(candidate.completedAt) ===
           DateTime.toEpochMillis(endedRun.completedAt));
-
-  const runPredatedOrAccompanied = (run: OrchestrationV2Run, endedRun: OrchestrationV2Run) =>
-    run.ordinal < endedRun.ordinal ||
-    endedRun.completedAt === null ||
-    !DateTime.isGreaterThan(run.requestedAt, endedRun.completedAt);
 
   const repoCapHoldTakeover = Effect.fn("Orchestrator.repoCapHoldTakeover")(function* (
     projection: Pick<
@@ -26460,28 +26466,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       return;
     }
-    if (latest !== null && latest.status === "failed") {
-      yield* adoptRestartHoldsForFailedRun(threadId, latest, restartHeld);
-      return;
-    }
     if (
       latest !== null &&
-      (interruptedAtToolLimit(latest) ||
-        (worktreePreparationIncomplete(latest) && projection.thread.worktreePath === null))
+      latest.status === "failed" &&
+      (yield* adoptRestartHoldsForFailedRun(threadId, latest, restartHeld))
     ) {
-      yield* writeSystemEvents(
-        restartHeld.map((run) => ({
-          type: "run.updated" as const,
-          threadId,
-          runId: run.id,
-          providerInstanceId: run.providerInstanceId,
-          occurredAt: now,
-          payload: withFailureQueueHold(
-            withDeliversResult(run, isResultRunOf(projection, run, index.completionIds())),
-            undefined,
-          ),
-        })),
-      );
       return;
     }
     const isSnoozed = restartHeldBySnooze(projection.thread, now);
