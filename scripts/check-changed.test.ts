@@ -9207,6 +9207,18 @@ describe("family release proof", () => {
     expect(proofRuns(project)).toBe(0);
   });
 
+  it("names --timeout as the limit that ends a hung proof", () => {
+    using project = launcherFixture();
+    project.write("apps/server/src/storageCleanup.ts", "export {};\n");
+
+    const result = project.run("", "", project.source, ["--timeout", "1"], { HANG_STEP: proof });
+
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout).toContain(
+      "TIMEOUT: family release proof exceeded its --timeout limit. Check the last output for stalled work.",
+    );
+  });
+
   it("is selected by files that exist, so a rename cannot switch it off", () => {
     const missing = [...FAMILY_RELEASE_INPUTS].filter(
       (file) => !NodeFS.existsSync(NodePath.join(import.meta.dirname, "..", file)),
