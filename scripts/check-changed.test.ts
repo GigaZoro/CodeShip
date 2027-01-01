@@ -9037,6 +9037,8 @@ it("selects the landing-turn TypeScript require load guard whenever landing-turn
     ".github/scripts/windows-tests.cjs",
     "packages/shared/src/machineCheckPolicy.ts",
     "packages/shared/src/windowsProcessTreeScript.ts",
+    // No landing script loads this one: the next to be loaded needs no edit here or in the guard.
+    "packages/shared/src/osWait.ts",
     "scripts/lib/windows-stall.ts",
     "scripts/check-changed-command.ts",
     "scripts/lib/cached-tests.ts",
