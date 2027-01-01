@@ -10,10 +10,17 @@ import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { scratchWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import { vi } from "vite-plus/test";
 
-import { ClaudeOrchestratorReplayHarness } from "../Adapters/ClaudeAdapterV2.testkit.ts";
+import {
+  ClaudeOrchestratorReplayHarness,
+  makeClaudeOrchestratorReplayHarness,
+} from "../Adapters/ClaudeAdapterV2.testkit.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "../Orchestrator.ts";
 import { userFacingDispatchErrorMessage } from "../UserFacingErrors.ts";
@@ -54,6 +61,32 @@ describe("Claude Agent SDK replay fixtures", () => {
   itRunsReplayFixtures("claudeAgent", runClaudeReplayFixture, {
     excludeFixtures: process.getuid === undefined ? ["command_output_streaming"] : [],
   });
+
+  it.effect("looks for subagent transcripts outside the host Claude projects folder", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "claude-replay-host-" });
+      const projects = path.join(home, ".claude", "projects");
+      yield* fs.makeDirectory(path.join(projects, "unrelated"), { recursive: true });
+      const fixture = findReplayFixture("claude_background_subagent_lifecycle")!;
+      using reads = vi.spyOn(fs, "readDirectory");
+      yield* runReplayFixture({
+        harness: makeClaudeOrchestratorReplayHarness({ fileSystem: fs }),
+        fixtureName: fixture.name,
+        buildInput: fixture.buildInput,
+        driver: fixture.providers[0]!,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+      const searches = reads.mock.calls
+        .map(([directory]) => directory)
+        .filter((directory) => path.basename(directory) === "projects");
+      assert.isNotEmpty(searches);
+      assert.notInclude(searches, projects);
+      for (const directory of new Set(searches)) {
+        assert.isFalse(yield* fs.exists(path.dirname(directory)));
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 
   it.effect("refuses messages to a native subagent thread without touching it", () =>
     Effect.gen(function* () {

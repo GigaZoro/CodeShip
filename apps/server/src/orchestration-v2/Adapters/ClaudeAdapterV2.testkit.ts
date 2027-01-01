@@ -993,6 +993,18 @@ function layerClaudeAgentSdkReplay(
   );
 }
 
+// A CLAUDE_CONFIG_DIR override would change the login guidance and settings resolver under test.
+export const layerClaudeTestHome = Layer.effect(
+  HostProcess.HomeDirectory,
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "claude-test-home-" });
+    yield* fs.makeDirectory(path.join(home, ".claude", "projects"), { recursive: true });
+    return home;
+  }).pipe(Effect.orDie),
+).pipe(Layer.provide(NodeServices.layer));
+
 /** Replays write recorded Bash output to task_started files under a scenario-owned CLAUDE_CODE_TMPDIR. */
 const writeReplayTaskOutputFiles = Effect.fn("ClaudeReplay.writeTaskOutputFiles")(function* (
   transcript: ClaudeAgentSdkReplayTranscript,
@@ -1044,6 +1056,7 @@ function layerClaudeProviderAdapterRegistryReplay(
   options: {
     readonly replayGate?: ProviderReplayGate;
     readonly queryRunner?: ClaudeQueryRunner;
+    readonly fileSystem?: FileSystem.FileSystem;
     readonly onAuthenticationFailed?: ClaudeAdapterV2.ClaudeAdapterV2Options["onAuthenticationFailed"];
   } = {},
 ) {
@@ -1076,6 +1089,7 @@ function layerClaudeProviderAdapterRegistryReplay(
       Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     ),
   ).pipe(
+    Layer.updateService(FileSystem.FileSystem, (fs) => options.fileSystem ?? fs),
     Layer.provide(
       Layer.mergeAll(
         layerClaudeAgentSdkReplay(transcript, options),
@@ -2858,12 +2872,15 @@ const decodeClaudeAgentSdkReplayTranscript = Schema.decodeUnknownEffect(
 );
 
 export const makeClaudeOrchestratorReplayHarness = (
-  hooks: Pick<ClaudeAdapterV2.ClaudeAdapterV2Options, "onAuthenticationFailed"> = {},
+  hooks: Pick<ClaudeAdapterV2.ClaudeAdapterV2Options, "onAuthenticationFailed"> & {
+    readonly fileSystem?: FileSystem.FileSystem;
+  } = {},
 ): OrchestratorV2ProviderReplayHarness<
   ClaudeAgentSdkReplayTranscript,
   ClaudeOrchestratorReplayHarnessError
 > => ({
   driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+  layerHome: layerClaudeTestHome,
   decodeTranscript: (transcript) =>
     decodeClaudeAgentSdkReplayTranscript(transcript).pipe(
       Effect.mapError(

@@ -146,9 +146,9 @@ describe("recovery of a run its provider's API stopped", () => {
           replayGate,
           closeEndsProcess: true,
         });
-        const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
-          { name: SCENARIO },
-          replay.harness.makeProviderAdapterRegistryLayer(transcript),
+        const layerOrchestrator = ProviderReplayHarness.layerProviderReplay(
+          { name: SCENARIO, transcript, commands: [] },
+          replay.harness,
           { inMemoryCheckpoints: true },
         );
         let sweep: Effect.Effect<void> = Effect.die("the recovery worker did not register");

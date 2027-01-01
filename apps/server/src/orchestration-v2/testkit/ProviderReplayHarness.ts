@@ -106,6 +106,8 @@ export interface OrchestratorV2ProviderReplayHarness<
   Error = never,
 > {
   readonly driver: ProviderDriverKind;
+  /** Apply the home to the workers and callers too. Adapters may look up transcripts at resume. */
+  readonly layerHome?: Layer.Layer<never>;
   readonly decodeTranscript: (
     transcript: ProviderReplayTranscript,
   ) => Effect.Effect<Transcript, Error>;
@@ -256,21 +258,13 @@ export function layerProviderReplay<Transcript extends ProviderReplayTranscript,
     >;
     readonly inMemoryCheckpoints?: boolean;
   } = {},
-): Layer.Layer<
-  | Orchestrator.OrchestratorV2
-  | EffectWorker.OrchestrationEffectWorkerV2
-  | EffectOutbox.EffectOutboxV2
-  | EventSink.EventSinkV2
-  | CommandOutputRecorder.CommandOutputRecorder
-  | ProviderSessionManager.ProviderSessionManagerV2
-  | ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService,
-  Error | MigrationError | PlatformError.PlatformError | SqlError
-> {
+): ReturnType<typeof layerWithRegistry<Error>> {
   const layerRegistry = harness.makeProviderAdapterRegistryLayer(
     scenario.transcript,
     options.replayGate === undefined ? {} : { replayGate: options.replayGate },
   );
-  return layerWithRegistry(scenario, layerRegistry, options);
+  const runtime = layerWithRegistry(scenario, layerRegistry, options);
+  return harness.layerHome ? runtime.pipe(Layer.provideMerge(harness.layerHome)) : runtime;
 }
 
 export function layerWithRegistry<Error>(

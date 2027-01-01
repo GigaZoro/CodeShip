@@ -213,7 +213,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
 
-import { ClaudeOrchestratorReplayHarness } from "./ClaudeAdapterV2.testkit.ts";
+import { ClaudeOrchestratorReplayHarness, layerClaudeTestHome } from "./ClaudeAdapterV2.testkit.ts";
 
 import { withInlineContext } from "../ContextHandoffDelivery.ts";
 
@@ -4805,7 +4805,9 @@ const encodeProviderThreadJson = Schema.encodeEffect(providerThreadJson);
 
 const decodeProviderThreadJson = Schema.decodeUnknownEffect(providerThreadJson);
 
-describe("ClaudeAdapterV2 background wake turns", () => {
+const describeWake = it.layer(layerClaudeTestHome, { buildPerTest: true });
+
+describeWake("ClaudeAdapterV2 background wake turns", (it) => {
   const WAKE_NATIVE_SESSION = "native-thread-claude-wake";
 
   const WAKE_TASK_ID = "bdqirlcyw";
@@ -5402,6 +5404,31 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     });
 
   const makeWakeHarness = makeWakeHarnessWithOptions();
+
+  it.effect("resumes a wake without searching the host Claude projects folder", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* HostProcess.HomeDirectory;
+      assert.match(path.basename(home), /^claude-test-home-/);
+      const harness = yield* makeWakeHarness;
+      using reads = vi.spyOn(fs, "readDirectory");
+      yield* harness.runtime.resumeThread({ providerThread: harness.providerThread });
+      const searches = reads.mock.calls
+        .map(([directory]) => directory)
+        .filter((directory) => path.basename(directory) === "projects");
+      assert.deepEqual([...new Set(searches)], [path.join(home, ".claude", "projects")]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
 
   const REVIEW_SERVER = McpProviderSession.REVIEW_ASSIGNMENT_MCP_SERVER;
   const REVIEW_TOOL = `mcp__${REVIEW_SERVER}__${McpProviderSession.REVIEW_ASSIGNMENT_TOOL}`;
