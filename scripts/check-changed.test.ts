@@ -2920,6 +2920,255 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
       }),
   );
 
+  // Another program holds the only slot until the returned handle closes.
+  const heldSlot = Effect.fnUntraced(function* (directory: string) {
+    const db = yield* Effect.acquireRelease(
+      Effect.sync(() => new NodeSqlite.DatabaseSync(NodePath.join(directory, "slot-0.sqlite"))),
+      (held) => Effect.sync(() => held.isOpen && held.close()),
+    );
+    db.exec("BEGIN EXCLUSIVE;");
+    return db;
+  });
+  const passSeconds = Effect.fnUntraced(function* (seconds: number) {
+    for (let second = 0; second < seconds; second++) yield* TestClock.adjust("1 second");
+  });
+  interface StepOptions extends Pick<Step<never>, "early" | "slowTest"> {
+    readonly ok?: boolean;
+    readonly seconds?: number;
+  }
+  // Records when each step starts and on how many slots.
+  const startLog = () => {
+    const starts: Array<[name: string, second: number, slots: number]> = [];
+    const step = (
+      name: string,
+      { ok = true, seconds = 2, ...options }: StepOptions = {},
+    ): Step<never> => ({
+      name,
+      ...options,
+      run: (slots) =>
+        Effect.gen(function* () {
+          starts.push([name, (yield* Clock.currentTimeMillis) / 1000, slots]);
+          yield* Effect.sleep(`${seconds} seconds`);
+          return { ok, output: "" };
+        }),
+    });
+    return { starts, step };
+  };
+
+  it.effect.each([true, false])(
+    "ends a run that still waits for its first slot when an early step fails (landing: %s)",
+    (landing) =>
+      Effect.gen(function* () {
+        const directory = yield* slotDirectory;
+        yield* heldSlot(directory);
+        const { starts, step } = startLog();
+        const run = yield* runSteps(
+          [
+            step("release notes"),
+            step("typecheck a", { early: true, ok: false }),
+            step("typecheck b", { early: true }),
+            step("tests", { slowTest: true }),
+          ],
+          { concurrency: 1, timeoutSeconds: 60, slotDirectory: directory, landing },
+        ).pipe(Effect.forkChild);
+        yield* passSeconds(10);
+        assert.deepStrictEqual(
+          starts.map(([name, , slots]) => [name, slots]),
+          [["typecheck a", 0]],
+        );
+        const results = yield* Fiber.join(run);
+        assert.deepStrictEqual(
+          results.map(({ name, outcome }) => [name, outcome]),
+          [
+            ["release notes", "STOPPED"],
+            ["typecheck a", "FAIL"],
+            ["typecheck b", "STOPPED"],
+            ["tests", "STOPPED"],
+          ],
+        );
+      }),
+  );
+
+  it.effect(
+    "runs early steps one at a time during the first slot wait, and the others on a slot",
+    () =>
+      Effect.gen(function* () {
+        const directory = yield* slotDirectory;
+        const slot = yield* heldSlot(directory);
+        const { starts, step } = startLog();
+        const run = yield* runSteps(
+          [
+            step("release notes"),
+            step("format", { early: true }),
+            step("knip"),
+            step("typecheck", { early: true }),
+          ],
+          { concurrency: 1, timeoutSeconds: 60, slotDirectory: directory },
+        ).pipe(Effect.forkChild);
+        yield* passSeconds(10);
+        assert.deepStrictEqual(
+          starts.map(([name, , slots]) => [name, slots]),
+          [
+            ["format", 0],
+            ["typecheck", 0],
+          ],
+        );
+        assert.isAtLeast(starts[1]![1] - starts[0]![1], 2);
+
+        slot.close();
+        yield* passSeconds(10);
+        const results = yield* Fiber.join(run);
+        assert.deepStrictEqual(
+          results.map(({ outcome }) => outcome),
+          ["pass", "pass", "pass", "pass"],
+        );
+        assert.deepStrictEqual(
+          starts.slice(2).map(([name, , slots]) => [name, slots]),
+          [
+            ["release notes", 1],
+            ["knip", 1],
+          ],
+        );
+      }),
+  );
+
+  it.effect("gives an early step a slot like any other once the run has had one", () =>
+    Effect.gen(function* () {
+      const { starts, step } = startLog();
+      const run = yield* runSteps(
+        [
+          step("release notes"),
+          step("typecheck a", { early: true, ok: false }),
+          step("typecheck b", { early: true }),
+          step("knip"),
+        ],
+        { concurrency: 1, timeoutSeconds: 60, slotDirectory: yield* slotDirectory },
+      ).pipe(Effect.forkChild);
+      yield* passSeconds(10);
+      const results = yield* Fiber.join(run);
+      assert.deepStrictEqual(starts, [
+        ["release notes", 0, 1],
+        ["typecheck a", 2, 1],
+        ["typecheck b", 4, 1],
+        ["knip", 6, 1],
+      ]);
+      assert.deepStrictEqual(
+        results.map(({ outcome }) => outcome),
+        ["pass", "FAIL", "pass", "pass"],
+      );
+    }),
+  );
+
+  it.effect("finishes the static checks when an early step fails after the run got a slot", () =>
+    Effect.gen(function* () {
+      const directory = yield* slotDirectory;
+      const slot = yield* heldSlot(directory);
+      const { starts, step } = startLog();
+      const run = yield* runSteps(
+        [
+          step("release notes"),
+          step("typecheck", { early: true, ok: false, seconds: 5 }),
+          step("knip"),
+          step("tests", { slowTest: true }),
+        ],
+        { concurrency: 1, timeoutSeconds: 60, slotDirectory: directory },
+      ).pipe(Effect.forkChild);
+      yield* passSeconds(3);
+      assert.deepStrictEqual(
+        starts.map(([name, , slots]) => [name, slots]),
+        [["typecheck", 0]],
+      );
+      slot.close();
+      yield* passSeconds(10);
+      const results = yield* Fiber.join(run);
+      assert.deepStrictEqual(
+        results.map(({ name, outcome }) => [name, outcome]),
+        [
+          ["release notes", "pass"],
+          ["typecheck", "FAIL"],
+          ["knip", "pass"],
+          ["tests", "STOPPED"],
+        ],
+      );
+    }),
+  );
+
+  it.effect("runs one early step at a time on the machine, whichever run it belongs to", () =>
+    Effect.gen(function* () {
+      const directory = yield* slotDirectory;
+      const slot = yield* heldSlot(directory);
+      const { starts, step } = startLog();
+      const options = { concurrency: 1, timeoutSeconds: 60, slotDirectory: directory };
+      const runs = yield* Effect.forEach(["first", "second"], (name) =>
+        runSteps([step(`${name} notes`), step(`${name} early`, { early: true })], options).pipe(
+          Effect.forkChild,
+        ),
+      );
+      yield* passSeconds(10);
+      const early = starts.map(([, second]) => second);
+      assert.strictEqual(early.length, 2);
+      assert.isAtLeast(early[1]! - early[0]!, 2);
+      slot.close();
+      yield* passSeconds(10);
+      const results = yield* Effect.forEach(runs, Fiber.join);
+      assert.isTrue(results.flat().every(({ outcome }) => outcome === "pass"));
+    }),
+  );
+
+  it.effect("keeps a run's place in line, even when its first step is an early one", () =>
+    Effect.gen(function* () {
+      const directory = yield* slotDirectory;
+      const slot = yield* heldSlot(directory);
+      const { starts, step } = startLog();
+      const options = { concurrency: 1, timeoutSeconds: 60, slotDirectory: directory };
+      const older = yield* runSteps(
+        [step("older format", { early: true }), step("older knip")],
+        options,
+      ).pipe(Effect.forkChild);
+      yield* passSeconds(1);
+      const newer = yield* runSteps([step("newer notes")], options).pipe(Effect.forkChild);
+      yield* passSeconds(5);
+      slot.close();
+      yield* passSeconds(15);
+      yield* Fiber.join(older);
+      yield* Fiber.join(newer);
+      assert.strictEqual(starts[0]![0], "older format");
+      assert.deepStrictEqual(
+        starts.map(([, , slots]) => slots),
+        [1, 1, 1],
+      );
+    }),
+  );
+
+  it.effect("starts no early step beside another run's landing", () =>
+    Effect.gen(function* () {
+      const directory = yield* slotDirectory;
+      const { starts, step } = startLog();
+      const options = { concurrency: 1, timeoutSeconds: 60, slotDirectory: directory };
+      const landing = yield* runSteps([step("landing 1"), step("landing 2")], {
+        ...options,
+        landing: true,
+      }).pipe(Effect.forkChild);
+      yield* passSeconds(1);
+      const other = yield* runSteps(
+        [step("notes"), step("typecheck", { early: true })],
+        options,
+      ).pipe(Effect.forkChild);
+      yield* passSeconds(15);
+      yield* Fiber.join(landing);
+      yield* Fiber.join(other);
+      assert.deepStrictEqual(
+        starts.map(([name, , slots]) => [name, slots]),
+        [
+          ["landing 1", 1],
+          ["landing 2", 1],
+          ["notes", 1],
+          ["typecheck", 1],
+        ],
+      );
+    }),
+  );
+
   it.effect(
     "stops in-flight and waiting slowTest steps when a static check fails or times out while sibling static checks finish",
     () =>
@@ -7373,6 +7622,26 @@ it("keeps different --concurrency invocations inside one host-sized slot pool fr
     .filter((name) => /^slot-\d+\.sqlite$/.test(name))
     .toSorted();
   expect(slotFiles).toEqual(["slot-0.sqlite", "slot-1.sqlite", "slot-2.sqlite", "slot-3.sqlite"]);
+});
+
+it.each([
+  ["format", "fmt"],
+  ["lint", "lint"],
+  ["typecheck example", REPLAYABLE_TYPECHECK],
+])("ends a run that waits for its first slot when %s fails", (name, failStep) => {
+  using project = launcherFixture();
+  project.write(project.source, "export const value = 2;\n");
+  NodeFS.mkdirSync(project.budgetDir, { recursive: true });
+  using slot = new NodeSqlite.DatabaseSync(NodePath.join(project.budgetDir, "slot-0.sqlite"));
+  slot.exec("BEGIN EXCLUSIVE;");
+  const result = project.run(failStep, "", project.source, ["--concurrency", "1"]);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain(`FAIL  ${name}`);
+  expect(result.stdout).toContain("STOPPED  release notes");
+  expect(result.stdout).toContain("STOPPED: a check that needs no slot failed");
+  // The steps that need a slot never started.
+  const needSlot = project.calls().filter(({ args }) => /knip|release-notes/.test(args.join(" ")));
+  expect(needSlot).toEqual([]);
 });
 
 const windowsTests = (...files: Array<string>) => ({

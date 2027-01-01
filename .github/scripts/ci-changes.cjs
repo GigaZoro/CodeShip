@@ -136,9 +136,15 @@ function ownersOf(file, packages) {
   return extra.length > 0 ? extra : null;
 }
 
+/** The packages whose tests read one of `names` without declaring it. */
+const testReaders = (names) =>
+  Object.entries(TEST_ONLY_DEPS).flatMap(([name, deps]) =>
+    deps.some((dep) => names.has(dep)) ? [name] : [],
+  );
+
 function decide(files, packages, full) {
   const all = new Set(packages.map((pkg) => pkg.name));
-  let affected = new Set();
+  const owned = new Set();
   let everything = full || files === null;
   let rust = false;
 
@@ -149,15 +155,14 @@ function decide(files, packages, full) {
       everything = true;
       console.error(`Runs everything: ${file}`);
     } else {
-      for (const owner of owners) affected.add(owner);
+      for (const owner of owners) owned.add(owner);
     }
   }
 
+  const affected = everything ? all : new Set(owned);
   // Release smoke reads scripts/ itself, not what the scripts tests read.
   let scriptsChanged = everything;
-  if (everything) {
-    affected = all;
-  } else {
+  if (!everything) {
     let grew = true;
     while (grew) {
       grew = false;
@@ -169,9 +174,7 @@ function decide(files, packages, full) {
       }
     }
     scriptsChanged = affected.has("@t3tools/scripts");
-    for (const [name, deps] of Object.entries(TEST_ONLY_DEPS)) {
-      if (deps.some((dep) => affected.has(dep))) affected.add(name);
-    }
+    for (const name of testReaders(affected)) affected.add(name);
   }
 
   const tested = packages.filter(
@@ -186,6 +189,7 @@ function decide(files, packages, full) {
 
   return {
     affected: [...affected].sort(),
+    direct: [...new Set([...owned, ...testReaders(owned)])].sort(),
     outputs: {
       typecheck: affected.size > 0,
       build: has("@t3tools/desktop") || has("t3") || has("@t3tools/web") || desktopLaunch,
