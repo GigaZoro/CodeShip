@@ -79,7 +79,9 @@ Add a separate Antigravity instance in **Settings → Providers & models** for e
 | **Sign out** (or `/logout` in chat) | Stops sessions and removes saved login; keeps history.                  |
 | **Remove downloaded runtime**       | Deletes shared runtime after instances are disabled; keeps credentials. |
 
-Antigravity loads MCP servers from `~/.gemini/config/mcp_config.json` on the environment host at launch. If you gave a profile its own nonblank MCP config, that file takes precedence. While the active config lists any servers, T3.CodeShip uses another provider for thread titles and commit messages.
+Antigravity loads MCP servers from `~/.gemini/config/mcp_config.json` on the environment host at launch. While the active config lists any servers, T3.CodeShip uses another provider for thread titles and commit messages.
+
+A profile's own nonblank MCP config takes precedence. On Windows, a copy that matches the shared file follows future changes. A profile that lost its link before the upgrade may still use an older copy. To return to the shared config, delete or empty the profile's own `config/mcp_config.json` and start a new session.
 
 During browser sign-in, chats continue using the current Google account. CodeShip stops sessions using the previous login after saving its replacement. Canceling keeps them running.
 

@@ -23,6 +23,7 @@ import * as AcpErrors from "effect-acp/errors";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { acquireFileLock } from "./FileLock.ts";
 import { isHardLinkTo, linkPath } from "./Drivers/ClaudeAccountHome.ts";
 import {
   antigravityUserSkillDirectories,
@@ -716,11 +717,24 @@ const encodeRuleCopies = Schema.encodeSync(RuleCopiesJson);
 const ruleCopiesFile = ".t3-rule-copies.json";
 const mcpCopyKey = "config/mcp_config.json";
 
+// A launch replaces the copies before publishing their fingerprints. Readers and writers must
+// hold the same lock through classification, including servers that reach a profile via a junction.
 const readRuleCopies = Effect.fn("AntigravityAuth.readRuleCopies")(function* (profile: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const manifest = path.join(yield* fs.realPath(profile), ruleCopiesFile);
+  yield* acquireFileLock(manifest, {
+    realpath: false,
+    stale: 10_000,
+    retries: { retries: 120, factor: 1, minTimeout: 100, maxTimeout: 100 },
+    onCompromised: (error) =>
+      Effect.logWarning("Antigravity's profile copy lock was taken during setup.", {
+        profile,
+        error,
+      }),
+  });
   const text = yield* fs
-    .readFileString(path.join(profile, ruleCopiesFile))
+    .readFileString(manifest)
     .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
   const copies: Record<string, string> = {
     ...Option.getOrElse(decodeRuleCopies(text), () => ({})),
@@ -730,9 +744,9 @@ const readRuleCopies = Effect.fn("AntigravityAuth.readRuleCopies")(function* (pr
 
 // MCP definitions can contain secrets. Only their fingerprint belongs in the copy record.
 const mcpFingerprint = (text: string) =>
-  Effect.promise(() => crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))).pipe(
-    Effect.map((bytes) => Hex.encode(new Uint8Array(bytes))),
-  );
+  Digest.Digest.use((digest) =>
+    digest.digestHex(Digest.sha256, new TextEncoder().encode(text)),
+  ).pipe(Effect.provide(Digest.layerWebCrypto));
 
 /** Staging, launch and passive helper checks must agree on which config the next runtime loads. */
 export const inspectAntigravityMcpConfig = Effect.fn("AntigravityAuth.inspectMcpConfig")(function* (
@@ -744,6 +758,15 @@ export const inspectAntigravityMcpConfig = Effect.fn("AntigravityAuth.inspectMcp
   const path = yield* Path.Path;
   const link = path.join(profileDirectory, mcpCopyKey);
   const target = path.join(userHome, ".gemini", mcpCopyKey);
+  let copies = options.copies;
+  if (
+    !copies &&
+    ((yield* HostProcess.isWindows) ||
+      (yield* fs.exists(path.join(profileDirectory, ruleCopiesFile))))
+  ) {
+    if (!(yield* fs.exists(profileDirectory))) return { link, target, kind: "missing" } as const;
+    copies = yield* readRuleCopies(profileDirectory);
+  }
   const info = yield* fs
     .lstat(link)
     .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
@@ -756,14 +779,27 @@ export const inspectAntigravityMcpConfig = Effect.fn("AntigravityAuth.inspectMcp
     return { link, target, kind: "hardlink" } as const;
   }
   const current = yield* fs.readFileString(link);
-  const copies = options.copies ?? (yield* readRuleCopies(profileDirectory));
-  const previous = copies[mcpCopyKey];
+  const previous = copies?.[mcpCopyKey];
   if (previous !== undefined && previous === (yield* mcpFingerprint(current))) {
     return { link, target, kind: "managed", current } as const;
   }
   // CLI 1.5.8+ creates an empty file when launched before the user has configured servers.
-  return { link, target, kind: current.trim() ? "local" : "placeholder" } as const;
-});
+  if (!current.trim()) return { link, target, kind: "placeholder" } as const;
+  // A crash between renames or a lost record can leave an intact Windows copy untracked.
+  if (copies) {
+    const source = yield* fs
+      .stat(target)
+      .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+    if (
+      source?.type === "File" &&
+      source.size === info.size &&
+      current === (yield* fs.readFileString(target))
+    ) {
+      return { link, target, kind: "managed", current } as const;
+    }
+  }
+  return { link, target, kind: "local" } as const;
+}, Effect.scoped);
 
 /** Copies refresh each launch; the recorded copy keeps a file the profile owns or edited untouched. */
 const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles")(
@@ -810,6 +846,7 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
       mode: 0o600,
     });
   },
+  Effect.scoped,
   Effect.catch((error) =>
     Effect.logWarning("Antigravity's configuration copy record could not be updated.", { error }),
   ),
@@ -854,9 +891,10 @@ const linkAntigravityUserMcpServers = Effect.fn("linkAntigravityUserMcpServers")
     if (copies) {
       // Replacing a hard link by rename detaches the copy without writing through to the user.
       const source = yield* fs.readFileString(target);
-      if (kind === "managed" && mcp.current === source) return;
-      if (kind === "symlink") yield* fs.remove(link);
-      yield* writeFileStringAtomically({ filePath: link, contents: source, mode: 0o600 });
+      if (kind !== "managed" || mcp.current !== source) {
+        if (kind === "symlink") yield* fs.remove(link);
+        yield* writeFileStringAtomically({ filePath: link, contents: source, mode: 0o600 });
+      }
       copies[mcpCopyKey] = yield* mcpFingerprint(source);
       return;
     }

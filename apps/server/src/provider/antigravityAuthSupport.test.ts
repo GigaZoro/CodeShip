@@ -958,6 +958,7 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       user,
       local,
       hooks,
+      manifest: path.join(profileDirectory, ".t3-rule-copies.json"),
       profileDirectory,
       prepare: prepareAntigravityProfile({ profileDirectory, userHome }),
       prepareWindows: prepareAntigravityProfile({ profileDirectory, userHome, platform: "win32" }),
@@ -1074,7 +1075,8 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
     "replaces a Windows MCP %s with a private copy that follows atomic saves and deletion",
     (kind) =>
       Effect.gen(function* () {
-        const { fs, path, user, local, profileDirectory, prepareWindows } = yield* mcpFixture();
+        const { fs, path, user, local, manifest, profileDirectory, prepareWindows } =
+          yield* mcpFixture();
         yield* fs.writeFileString(user, sharedServers);
         if (kind === "hard link") yield* fs.link(user, local);
         else yield* fs.writeFileString(local, " \n");
@@ -1082,7 +1084,6 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         expect(yield* fs.readFileString(local)).toBe(sharedServers);
         expect((yield* fs.lstat(local)).type).toBe("File");
         expect((yield* fs.stat(local)).ino).not.toEqual((yield* fs.stat(user)).ino);
-        const manifest = path.join(profileDirectory, ".t3-rule-copies.json");
         expect(yield* fs.readFileString(manifest)).not.toContain("shared-tool");
         const pending = path.join(profileDirectory, "replacement.json");
         yield* fs.writeFileString(pending, '{"mcpServers":{}}');
@@ -1092,6 +1093,83 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         yield* fs.remove(user);
         yield* prepareWindows;
         expect(yield* fs.exists(local)).toBe(false);
+      }),
+  );
+
+  const checkWindowsRefresh = Effect.fn(function* (
+    fixture: Effect.Success<ReturnType<typeof mcpFixture>>,
+  ) {
+    const { fs, user, local, prepareWindows } = fixture;
+    yield* fs.writeFileString(user, '{"mcpServers":{}}');
+    yield* prepareWindows;
+    expect(yield* fs.readFileString(local)).toBe('{"mcpServers":{}}');
+    yield* fs.remove(user);
+    yield* prepareWindows;
+    expect(yield* fs.exists(local)).toBe(false);
+  });
+
+  it.effect.each(["user update", "legacy hard link"])(
+    "keeps Windows copies managed across overlapping preparations after a %s",
+    (kind) =>
+      Effect.gen(function* () {
+        const fixture = yield* mcpFixture();
+        const { fs, path, user, local, manifest, profileDirectory, prepareWindows } = fixture;
+        const rules = path.join(path.dirname(user), "..", "AGENTS.md");
+        yield* fs.writeFileString(rules, "original");
+        if (kind === "user update") yield* fs.writeFileString(user, "{}");
+        yield* prepareWindows;
+        yield* fs.writeFileString(rules, "updated");
+        yield* fs.writeFileString(user, sharedServers);
+        if (kind === "legacy hard link") yield* fs.link(user, local);
+
+        // Start both copies together. A second reader that got the old manifest must see
+        // the first launch's new files before it decides whether they are profile edits.
+        const ready = yield* Deferred.make<void>();
+        const published = yield* Deferred.make<void>();
+        let arrivals = 0;
+        let reads = 0;
+        const racing = FileSystem.FileSystem.of({
+          ...fs,
+          writeFileString: (file, text, options) =>
+            fs.writeFileString(file, text, options).pipe(
+              Effect.tap(() => {
+                if (path.basename(file) !== "settings.json") return Effect.void;
+                return ++arrivals === 1
+                  ? Deferred.await(ready)
+                  : Deferred.succeed(ready, undefined);
+              }),
+            ),
+          readFileString: (file, encoding) => {
+            const read = fs.readFileString(file, encoding);
+            return file === manifest && ++reads === 2
+              ? read.pipe(Effect.tap(() => Deferred.await(published)))
+              : read;
+          },
+        });
+        const launch = prepareWindows.pipe(
+          Effect.provideService(FileSystem.FileSystem, racing),
+          Effect.ensuring(Deferred.succeed(published, undefined)),
+        );
+        yield* Effect.all([launch, launch], { concurrency: "unbounded" });
+        expect(yield* fs.readFileString(local)).toBe(sharedServers);
+        yield* fs.remove(rules);
+        yield* checkWindowsRefresh(fixture);
+        expect(yield* fs.exists(path.join(profileDirectory, "AGENTS.md"))).toBe(false);
+      }),
+  );
+
+  it.effect.each(["missing", "truncated"])(
+    "recovers a matching Windows MCP copy with a %s manifest",
+    (state) =>
+      Effect.gen(function* () {
+        const fixture = yield* mcpFixture();
+        const { fs, user, manifest, prepareWindows } = fixture;
+        yield* fs.writeFileString(user, sharedServers);
+        yield* prepareWindows;
+        if (state === "missing") yield* fs.remove(manifest);
+        else yield* fs.writeFileString(manifest, '{"config/mcp_config.json":');
+        yield* prepareWindows;
+        yield* checkWindowsRefresh(fixture);
       }),
   );
 
