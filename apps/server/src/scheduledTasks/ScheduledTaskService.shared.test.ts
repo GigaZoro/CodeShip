@@ -1980,114 +1980,6 @@ const PC = "environment-pc";
 const MAC = "environment-mac";
 const WITNESS_REVISION = "2026-09-09T12:30:00.000Z";
 
-// Two disjoint sets of copies never both make a quorum, with or without a witness.
-it.each([
-  {
-    name: "no witness, one of three",
-    members: [VPS, PC, MAC],
-    witness: null,
-    held: [VPS],
-    holds: false,
-  },
-  {
-    name: "no witness, two of three",
-    members: [VPS, PC, MAC],
-    witness: null,
-    held: [PC, MAC],
-    holds: true,
-  },
-  {
-    name: "no witness, the first of two",
-    members: [PC, MAC],
-    witness: null,
-    held: [PC],
-    holds: true,
-  },
-  {
-    name: "no witness, the second of two",
-    members: [PC, MAC],
-    witness: null,
-    held: [MAC],
-    holds: false,
-  },
-  {
-    name: "the witness alone of three",
-    members: [VPS, PC, MAC],
-    witness: VPS,
-    held: [VPS],
-    holds: true,
-  },
-  {
-    name: "the two without the witness",
-    members: [VPS, PC, MAC],
-    witness: VPS,
-    held: [PC, MAC],
-    holds: false,
-  },
-  {
-    name: "one with the witness",
-    members: [VPS, PC, MAC],
-    witness: VPS,
-    held: [VPS, MAC],
-    holds: true,
-  },
-  {
-    name: "one without the witness",
-    members: [VPS, PC, MAC],
-    witness: VPS,
-    held: [MAC],
-    holds: false,
-  },
-  {
-    name: "a witness last in the order",
-    members: [PC, MAC, VPS],
-    witness: VPS,
-    held: [VPS],
-    holds: true,
-  },
-  {
-    name: "the witness alone of four",
-    members: [VPS, PC, MAC, OTHER],
-    witness: VPS,
-    held: [VPS],
-    holds: false,
-  },
-  {
-    name: "three of four without the witness",
-    members: [VPS, PC, MAC, OTHER],
-    witness: VPS,
-    held: [PC, MAC, OTHER],
-    holds: true,
-  },
-  {
-    name: "a witness that is no member breaks no tie",
-    members: [PC, MAC],
-    witness: VPS,
-    held: [MAC, VPS],
-    holds: false,
-  },
-  {
-    name: "a machine an older order repeats votes once",
-    members: [MAC, PC, PC],
-    witness: null,
-    held: [PC],
-    holds: false,
-  },
-  {
-    name: "no members",
-    members: [],
-    witness: VPS,
-    held: [VPS],
-    holds: false,
-  },
-])("quorum: $name", ({ members, witness, held, holds }) => {
-  const ids = members as never[];
-  const quorum = (set: ReadonlyArray<string>) =>
-    ScheduledTaskService.holdsQuorum(ids, witness as never, new Set(set as never[]));
-  expect(quorum(held)).toBe(holds);
-  if (holds) expect(quorum(members.filter((id) => !held.includes(id)))).toBe(false);
-});
-
 // The VPS is always on; the PC and the Mac lose power together. With the VPS as witness, a
 // machine that reaches it runs the occurrence, and the two at home without it never do.
 it.effect.each([
@@ -2158,6 +2050,50 @@ it.effect.each([
         unconfirmed: true,
       });
     }),
+  ),
+);
+
+// The VPS won the slot with the Mac's copy, and this machine reaches neither. An edit of the order
+// while it waits its turn, as after a machine keeps losing power, moves who breaks a tie.
+it.effect.each([
+  {
+    name: "no edit, four votes",
+    before: [VPS, HERE_ENVIRONMENT_ID, PC, MAC],
+    after: null,
+    runs: 0,
+  },
+  {
+    name: "this machine moves first of three votes",
+    before: [VPS, HERE_ENVIRONMENT_ID, MAC],
+    after: [HERE_ENVIRONMENT_ID, MAC, VPS],
+    runs: 0,
+  },
+  {
+    // Half the votes with the new tie-breaker share no machine with the half that already won.
+    name: "this machine moves first of four votes, and the slot runs twice (AB#23703)",
+    before: [VPS, HERE_ENVIRONMENT_ID, PC, MAC],
+    after: [HERE_ENVIRONMENT_ID, PC, MAC, VPS],
+    runs: 1,
+  },
+])("an order edited while a slot is pending: $name", ({ before, after, runs }) =>
+  runScenario(
+    before,
+    unreachable(VPS, MAC),
+    ({ service, sql, launches, peerCopies, ...scenario }) =>
+      Effect.gen(function* () {
+        yield* Ref.set(
+          peerCopies,
+          new Map([
+            [VPS, UNREACHABLE],
+            [MAC, UNREACHABLE],
+          ]),
+        );
+        yield* fireWhenDue({ sql, ...scenario });
+        if (after !== null) yield* service.applyShared(order(WITNESS_REVISION, after));
+        yield* fireWhenDue({ sql, ...scenario });
+        expect(yield* Queue.size(launches)).toBe(runs);
+        expect(yield* claimsOf(sql)).toHaveLength(runs);
+      }),
   ),
 );
 

@@ -161,6 +161,8 @@ export const T3_CLI_COMMANDS: ReadonlyArray<string> = [
   "t3 provider claude-token set",
   "t3 provider claude-token status",
   "t3 provider sign-in",
+  "t3 schedule",
+  "t3 schedule machines",
   "t3 thread",
   "t3 thread list",
   "t3 thread start",
