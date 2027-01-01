@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
@@ -168,6 +169,14 @@ export const makeDriverHoldingIndexRefresh = Effect.gen(function* () {
 });
 
 export const makeNonRepositoryHandle = () => makeFailedGitHandle("fatal: not a git repository");
+
+export function collectWarnings() {
+  const warnings: Array<unknown> = [];
+  const logger = Logger.make<unknown, void>(({ logLevel, message }) => {
+    if (logLevel === "Warn") warnings.push(message);
+  });
+  return { logger, warnings };
+}
 
 /** For a fake that stands in for Git: its trace, or else that of a run that started no hook. */
 export const writeTrace = (

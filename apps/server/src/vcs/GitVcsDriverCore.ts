@@ -760,8 +760,8 @@ function classifyGitFailure(stderr: string): GitCommandFailureReason | null {
   return null;
 }
 
-// Run twice, these leave nothing twice, whatever they start. They are also the frequent ones, so only
-// the others get a trace.
+// The frequent commands, which get no trace. They can still start a program of the user's, such as a
+// filter.
 const READING_COMMANDS: ReadonlySet<string | undefined> = new Set([
   "cat-file",
   "check-attr",
@@ -791,6 +791,20 @@ const READING_COMMANDS: ReadonlySet<string | undefined> = new Set([
 
 const isReading = (args: ReadonlyArray<string>) => READING_COMMANDS.has(gitSubcommand(args));
 
+// On Windows, Git warns about the file first.
+const ONE_FATAL_LINE = /^(?:warning: [^\r\n]*\r?\n)*fatal: [^\r\n]*\r?\n$/;
+
+/**
+ * Whether Git died before it did anything, so that the reason it gave is its own. When a program it
+ * started makes it fail, Git adds a line to what that program printed, and `git diff --quiet` ends
+ * with an exit code that is no failure.
+ */
+const diedAtOnce = (result: GitVcsDriver.ExecuteGitResult) =>
+  result.exitCode === 128 &&
+  result.stdout === "" &&
+  !result.stderrTruncated &&
+  ONE_FATAL_LINE.test(result.stderr);
+
 /** The one rule for whether a run that failed on what another Git was writing starts again. */
 const canStartAgain = (
   input: Pick<GitVcsDriver.ExecuteGitInput, "args" | "leftNothing">,
@@ -798,8 +812,9 @@ const canStartAgain = (
 ): boolean | Effect.Effect<boolean> => {
   const { reason } = gitFailureFacts(result);
   if (reason !== "config_unreadable" && reason !== "worktree_registration_incomplete") return false;
-  // A hook can print the same and end Git with it, so Git's own words prove nothing.
-  if (!result.repeatable && !isReading(input.args)) return false;
+  // A hook can print the same and end Git with it, so Git's output proves something only for a
+  // command that runs none.
+  if (!result.repeatable && !(isReading(input.args) && diedAtOnce(result))) return false;
   return input.leftNothing ?? reason === "config_unreadable";
 };
 
@@ -1382,25 +1397,42 @@ function isRepeatable(trace: string): boolean {
   return seen.size > 0 && seen.size === ended.size;
 }
 
-/** The working trees whose file system monitor (`core.fsmonitor`) Git started under this trace. */
-function tracedMonitors(trace: string): ReadonlySet<string> {
-  const worktrees = new Map<unknown, unknown>();
-  const monitored = new Set<string>();
-  for (const line of trace.split("\n")) {
-    if (!/"(?:def_repo|fsmonitor)"/.test(line)) continue;
-    const decoded = decodeTrace2Record(line);
-    if (Result.isFailure(decoded)) continue;
-    const { event, sid, child_class: childClass, worktree } = decoded.success;
-    if (event === "def_repo") worktrees.set(sid, worktree);
-    const repository = worktrees.get(sid);
-    if (event === "child_start" && childClass === "fsmonitor" && typeof repository === "string")
-      monitored.add(repository);
+/**
+ * The working trees whose file system monitor (`core.fsmonitor`) still writes to this trace: the one
+ * that started it found it ready, and it has not ended. So a monitor that could not start, or that
+ * another Git started, is not among them.
+ */
+const tracedMonitors = Effect.fnUntraced(function* <E>(trace: Stream.Stream<Uint8Array, E>) {
+  const monitors = new Map<string, unknown>();
+  const foundReady = new Set<string>();
+  yield* trace.pipe(
+    Stream.decodeText(),
+    Stream.splitLines,
+    // A hook can make the trace long, and most of its lines are about something else.
+    Stream.filter((line) => /"(?:fsmonitor--daemon|def_repo|child_ready|atexit)"/.test(line)),
+    Stream.runForEach((line) =>
+      Effect.sync(() => {
+        const decoded = decodeTrace2Record(line);
+        if (Result.isFailure(decoded) || typeof decoded.success.sid !== "string") return;
+        const { event, sid, argv, ready, worktree } = decoded.success;
+        if (event === "start" && Array.isArray(argv)) {
+          if (argv[1] === "fsmonitor--daemon") monitors.set(sid, undefined);
+        } else if (event === "def_repo" && monitors.has(sid)) monitors.set(sid, worktree);
+        else if (event === "child_ready" && ready === "ready") foundReady.add(sid);
+        else if (event === "atexit") monitors.delete(sid);
+      }),
+    ),
+  );
+  const worktrees = new Set<string>();
+  for (const [sid, worktree] of monitors) {
+    const starter = sid.slice(0, sid.lastIndexOf("/"));
+    if (typeof worktree === "string" && foundReady.has(starter)) worktrees.add(worktree);
   }
-  return monitored;
-}
+  return worktrees;
+});
 
 const makeTrace2File = Effect.fnUntraced(function* (
-  stopMonitor: (worktree: string) => Effect.Effect<unknown, GitCommandError>,
+  stopMonitor: (worktree: string) => Effect.Effect<number | null>,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const makeTrace = Effect.gen(function* () {
@@ -1408,24 +1440,23 @@ const makeTrace2File = Effect.fnUntraced(function* (
     const file = yield* fs
       .makeTempFileScoped({ prefix: `t3code-git-trace2-${process.pid}-`, suffix: ".json" })
       .pipe(Scope.provide(scope));
-    const read = yield* Effect.cached(
-      Effect.gen(function* () {
-        const size = Number((yield* fs.stat(file)).size);
-        const offset = Math.max(0, size - TRACE_TAIL_READ_BYTES);
-        const chunks = yield* Stream.runCollect(fs.stream(file, { offset }));
-        return { text: decodeGitText(Buffer.concat(chunks)), whole: offset === 0 };
-      }),
-    );
-    return { scope, file, read };
+    return { scope, file };
   });
   // A monitor that Git started outlives the command and keeps the trace open: it writes to it at
   // each `git status`, for as long as it runs, and Windows does not remove the file. The next
   // `git status` starts another one, without a trace. The command neither waits for this nor fails
   // on it.
-  const trace = yield* Effect.acquireRelease(makeTrace, ({ scope, read }) =>
-    read.pipe(
-      Effect.flatMap(({ text }) =>
-        Effect.forEach(tracedMonitors(text), stopMonitor, { discard: true }),
+  const { file } = yield* Effect.acquireRelease(makeTrace, ({ scope, file }) =>
+    tracedMonitors(fs.stream(file)).pipe(
+      Effect.flatMap((worktrees) => Effect.forEach(worktrees, stopMonitor)),
+      Effect.map((exitCodes) => exitCodes.filter((exitCode) => exitCode !== 0)),
+      // Without the folder, which is known from Git's trace only.
+      Effect.tap((exitCodes) =>
+        exitCodes.length === 0
+          ? Effect.void
+          : Effect.logWarning("could not stop a file system monitor that Git started", {
+              exitCodes,
+            }),
       ),
       Effect.ensuring(Scope.close(scope, Exit.void)),
       Effect.catchCause((cause) =>
@@ -1434,14 +1465,21 @@ const makeTrace2File = Effect.fnUntraced(function* (
       Effect.forkDetach({ startImmediately: true }),
     ),
   );
-  const readFailure = Effect.map(trace.read, ({ text, whole }) => ({
-    errorShapes: gitErrorShapes(text),
-    repeatable: whole && isRepeatable(text),
-  }));
+  const readFailure = Effect.gen(function* () {
+    const size = Number((yield* fs.stat(file)).size);
+    const offset = Math.max(0, size - TRACE_TAIL_READ_BYTES);
+    const text = decodeGitText(
+      Buffer.concat(yield* Stream.runCollect(fs.stream(file, { offset }))),
+    );
+    return {
+      errorShapes: gitErrorShapes(text),
+      repeatable: offset === 0 && isRepeatable(text),
+    };
+  });
   return {
-    traceFilePath: trace.file,
+    traceFilePath: file,
     env: {
-      GIT_TRACE2_EVENT: trace.file,
+      GIT_TRACE2_EVENT: file,
       // Brief events leave out `file`, which tells Git's own errors from another tool's.
       GIT_TRACE2_EVENT_BRIEF: "0",
     },
@@ -1458,7 +1496,7 @@ const makeTrace2File = Effect.fnUntraced(function* (
 const createTrace2Monitor = Effect.fnUntraced(function* (
   input: Pick<GitVcsDriver.ExecuteGitInput, "operation" | "cwd" | "args">,
   progress: GitVcsDriver.ExecuteGitProgress | undefined,
-  stopMonitor: (worktree: string) => Effect.Effect<unknown, GitCommandError>,
+  stopMonitor: (worktree: string) => Effect.Effect<number | null>,
 ): Effect.fn.Return<
   Trace2Monitor,
   PlatformError.PlatformError,
@@ -1940,7 +1978,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     for (const record of listed.stdout.split("\0")) {
       if (record === "") continue;
       const end = record.indexOf("\n");
-      const key = /^hook\.(.+)\.(command|event|enabled)$/s.exec(
+      const key = /^hook\.(.*)\.(command|event|enabled)$/s.exec(
         end === -1 ? record : record.slice(0, end),
       );
       if (key === null) continue;
@@ -2183,12 +2221,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     });
   });
 
-  const stopFileSystemMonitor = (cwd: string): Effect.Effect<unknown, GitCommandError> =>
+  /** The exit code of Git, null when it did not run, as in a folder that is gone. */
+  const stopFileSystemMonitor = (cwd: string): Effect.Effect<number | null> =>
     executeRaw({
       operation: "GitVcsDriver.stopFileSystemMonitor",
       cwd,
       args: ["fsmonitor--daemon", "stop"],
-    }).pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }));
+    }).pipe(
+      Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }),
+      Effect.map((result): number => result.exitCode),
+      Effect.orElseSucceed(() => null),
+    );
 
   /** Runs Git once and returns the result of any exit code, whatever `allowNonZeroExit` says. */
   const executeRaw: GitVcsDriver.GitVcsDriver["Service"]["execute"] = Effect.fnUntraced(

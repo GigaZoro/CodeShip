@@ -57,6 +57,7 @@ import {
   gitHasReftable,
   withGitFileProtocol,
   commitInitialRepo,
+  collectWarnings,
 } from "./GitVcsDriverCore.testkit.ts";
 
 import * as NodePath from "node:path";
@@ -521,10 +522,7 @@ it.effect.each([
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
     const cwd = yield* makeTmpDir();
-    const warnings: Array<unknown> = [];
-    const logger = Logger.make<unknown, void>(({ logLevel, message }) => {
-      if (logLevel === "Warn") warnings.push(message);
-    });
+    const { logger, warnings } = collectWarnings();
 
     const lookup = yield* driver
       .fetchWorktreeBaseCommit({
@@ -5668,7 +5666,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
     it.effect.each([
       ["the hooks directory", "--git-path", []],
       ["the configured hooks", "--null", []],
-      ["the configured hooks beside those of the user", "--null", ["mine"]],
+      ["the configured hooks beside those of the user", "--null", ["mine", "", "a.enabled"]],
     ] as const)("reads %s again when another git was replacing the config", ([, read, mine]) =>
       Effect.gen(function* () {
         const { cwd } = yield* repoToPush();

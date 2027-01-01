@@ -6,12 +6,14 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { VcsRef, VcsListRefsResult } from "@t3tools/contracts/git";
@@ -37,6 +39,7 @@ import {
   makeSuccessfulHandle,
   unreadableConfigMessage,
   gitHasMonitor,
+  collectWarnings,
 } from "./GitVcsDriverCore.testkit.ts";
 
 const decodeVcsRef = Schema.decodeUnknownSync(VcsRef);
@@ -794,6 +797,21 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       2,
     ],
     [
+      "does not repeat a diff that found a difference with a filter that printed the same",
+      "diff",
+      makeFailedHandle(`${unreadableConfigMessage}\n`),
+      1,
+    ],
+    [
+      "does not repeat a read that had printed something before it died",
+      "diff",
+      ChildProcessSpawner.makeHandle({
+        ...makeUnreadableConfigHandle(),
+        stdout: Stream.encodeText(Stream.make("diff --git a/a.json b/a.json\n")),
+      }),
+      1,
+    ],
+    [
       "does not repeat a restore that left no trace to tell its hook's death from Git's",
       "restore",
       makeUnreadableConfigHandle(),
@@ -1016,6 +1034,39 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       }),
   );
 
+  it.effect.each([
+    ["", {}],
+    [
+      ", with output that ends at its limit",
+      { maxOutputBytes: `${unreadableConfigMessage}\n`.length, appendTruncationMarker: true },
+    ],
+  ] as const)(
+    "does not repeat a status that ran a filter which died reading the config%s",
+    ([, limit]) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const scripts = yield* makeTmpDir("git-hooks-");
+        const filter = NodePath.join(scripts, "filter").replaceAll("\\", "/");
+        writeHookDyingLikeGit(filter);
+        yield* writeTextFile(cwd, ".gitattributes", "README.md filter=mine\n");
+        yield* git(cwd, ["config", "filter.mine.clean", `'${filter}'`]);
+        yield* git(cwd, ["config", "filter.mine.required", "true"]);
+        // With another date than the index has, Git reads the file again, through the filter.
+        NodeFS.utimesSync(NodePath.join(cwd, "README.md"), 1, 1);
+        const args = ["status", "--porcelain"];
+        const { driver, starts } = yield* countStarts(args);
+
+        const failed = yield* driver
+          .execute({ operation: "test.status", cwd, args, ...limit })
+          .pipe(Effect.flip);
+
+        assert.equal(failed.exitCode, 128);
+        assert.equal(failed.reason, "config_unreadable");
+        assert.equal(starts(), 1);
+      }),
+  );
+
   it.effect("does not repeat a restore that failed after a file system monitor printed that", () =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();
@@ -1036,6 +1087,145 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
     }),
   );
 
+  /** File access that tells which traces were removed, and a wait for one of them. */
+  const watchTraces = Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const removed = new Set<string>();
+    const removals = yield* Queue.unbounded<void>();
+    const traces: FileSystem.FileSystem = {
+      ...fileSystem,
+      makeTempFileScoped: (options) =>
+        Effect.gen(function* () {
+          let file = "";
+          yield* Effect.addFinalizer(() => {
+            removed.add(file);
+            return Queue.offer(removals, undefined);
+          });
+          file = yield* fileSystem.makeTempFileScoped(options);
+          return file;
+        }),
+    };
+    const untilRemoved = (trace: () => string): Effect.Effect<void> =>
+      Effect.suspend(() =>
+        removed.has(trace())
+          ? Effect.void
+          : Effect.andThen(Queue.take(removals), untilRemoved(trace)),
+      );
+    return { traces, untilRemoved };
+  });
+
+  // What Git 2.56 writes when a command starts a file system monitor through a second Git.
+  const monitorStart = (worktree: string, name: string, outcome = "ready") => [
+    { event: "start", sid: name, argv: ["git", "reset"] },
+    { event: "def_repo", sid: name, worktree },
+    {
+      event: "child_start",
+      sid: name,
+      child_id: 0,
+      child_class: "fsmonitor",
+      use_shell: false,
+      argv: ["git", "fsmonitor--daemon", "start"],
+    },
+    { event: "start", sid: `${name}/starter`, argv: ["git", "fsmonitor--daemon", "start"] },
+    { event: "def_repo", sid: `${name}/starter`, worktree },
+    {
+      event: "start",
+      sid: `${name}/starter/monitor`,
+      argv: ["/usr/lib/git-core/git", "fsmonitor--daemon", "run", "--detach", "--ipc-threads=8"],
+    },
+    { event: "def_repo", sid: `${name}/starter/monitor`, worktree },
+    { event: "child_ready", sid: `${name}/starter`, child_id: 0, ready: outcome },
+    { event: "atexit", sid: `${name}/starter`, code: outcome === "ready" ? 0 : 1 },
+  ];
+  const monitorEnd = { event: "atexit", sid: "own/starter/monitor", code: 0 };
+  const longTrace = Array.from({ length: 1100 }, () => ({
+    event: "data",
+    sid: "own",
+    value: "x".repeat(1024),
+  }));
+  it.effect.each([
+    ["stops a monitor that started long before the end of the trace", true, longTrace],
+    ["leaves a monitor that could not start", false, [monitorEnd], "error"],
+    ["leaves a monitor whose start Git gave up on", false, [], "error"],
+    ["leaves what runs in the place of a monitor that has ended", false, [monitorEnd]],
+  ] as ReadonlyArray<
+    readonly [name: string, stops: boolean, rest: ReadonlyArray<object>, outcome?: string]
+  >)("%s", ([, stops, rest, outcome]) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { traces, untilRemoved } = yield* watchTraces;
+      const stopped: Array<string | undefined> = [];
+      let trace = "";
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.sync(() => {
+          if (!ChildProcess.isStandardCommand(command)) return makeSuccessfulHandle("");
+          if (command.args[0] === "fsmonitor--daemon") stopped.push(command.options.cwd);
+          if (command.args[0] !== "reset") return makeSuccessfulHandle("");
+          trace = String(command.options.env?.GIT_TRACE2_EVENT);
+          const events = [...monitorStart(cwd, "own", outcome), ...rest];
+          writeTrace(command, `${events.map((event) => JSON.stringify(event)).join("\n")}\n`);
+          return makeSuccessfulHandle("");
+        }),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(FileSystem.FileSystem, traces),
+        Effect.provide(layerServerConfig),
+      );
+
+      yield* driver.execute({ operation: "test.reset", cwd, args: ["reset"] });
+
+      yield* untilRemoved(() => trace);
+      assert.deepEqual(stopped, stops ? [cwd] : []);
+    }),
+  );
+
+  it.effect("stops each monitor although others cannot be stopped, and logs no path", () =>
+    Effect.gen(function* () {
+      const gone = NodePath.join(yield* makeTmpDir(), "private-folder");
+      const refused = yield* makeTmpDir();
+      const cwd = yield* makeTmpDir();
+      const { traces, untilRemoved } = yield* watchTraces;
+      const { logger, warnings } = collectWarnings();
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const stopped: Array<string | undefined> = [];
+      let trace = "";
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (!ChildProcess.isStandardCommand(command)) return delegate.spawn(command);
+        if (command.args[0] === "fsmonitor--daemon") {
+          stopped.push(command.options.cwd);
+          if (command.options.cwd === gone) return delegate.spawn(command);
+          return Effect.succeed(
+            command.options.cwd === refused
+              ? makeFailedGitHandle("fatal: fsmonitor--daemon is not running\n")
+              : makeSuccessfulHandle(""),
+          );
+        }
+        trace = String(command.options.env?.GIT_TRACE2_EVENT);
+        const events = [gone, refused, cwd].flatMap((worktree, index) =>
+          monitorStart(worktree, `own/${index}`),
+        );
+        writeTrace(command, `${events.map((event) => JSON.stringify(event)).join("\n")}\n`);
+        return Effect.succeed(makeSuccessfulHandle(""));
+      });
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(FileSystem.FileSystem, traces),
+        Effect.provide(layerServerConfig),
+      );
+
+      yield* driver
+        .execute({ operation: "test.reset", cwd, args: ["reset"] })
+        .pipe(Effect.provide(Logger.layer([logger])));
+
+      yield* untilRemoved(() => trace);
+      assert.deepEqual(stopped, [gone, refused, cwd]);
+      assert.deepEqual(warnings, [
+        ["could not stop a file system monitor that Git started", { exitCodes: [null, 128] }],
+      ]);
+    }),
+  );
+
   it.effect.skipIf(!gitHasMonitor)(
     "ends the file system monitor that a traced command started, which would write to the trace for good",
     () =>
@@ -1051,15 +1241,17 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
             ),
           );
         yield* Effect.addFinalizer(() => Effect.ignore(monitor("stop")));
-        const fileSystem = yield* FileSystem.FileSystem;
-        const removedTraces = yield* Queue.unbounded<void>();
+        const { traces, untilRemoved } = yield* watchTraces;
         const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
         let stops = 0;
         let trace = "";
+        let stopTrace = "";
         const spawner = ChildProcessSpawner.make((command) => {
           if (!ChildProcess.isStandardCommand(command)) return delegate.spawn(command);
-          if (command.args[0] === "reset") trace = String(command.options.env?.GIT_TRACE2_EVENT);
+          const own = String(command.options.env?.GIT_TRACE2_EVENT);
+          if (command.args[0] === "reset") trace = own;
           if (command.args[0] !== "fsmonitor--daemon") return delegate.spawn(command);
+          stopTrace = own;
           stops += 1;
           // Windows removes the trace only when no monitor holds it.
           assert.isTrue(NodeFS.existsSync(trace));
@@ -1067,24 +1259,17 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
         });
         const driver = yield* makeGitVcsDriverCore().pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fileSystem,
-            makeTempFileScoped: (options) =>
-              Effect.addFinalizer(() => Queue.offer(removedTraces, undefined)).pipe(
-                Effect.andThen(fileSystem.makeTempFileScoped(options)),
-              ),
-          }),
+          Effect.provideService(FileSystem.FileSystem, traces),
           Effect.provide(layerServerConfig),
         );
 
         yield* driver.execute({ operation: "test.reset", cwd, args: ["reset", "--hard"] });
 
-        yield* Queue.take(removedTraces);
+        yield* untilRemoved(() => trace);
+        // The stop has a trace too, which must not end in another stop.
+        yield* untilRemoved(() => stopTrace);
         assert.equal(stops, 1);
         assert.equal(yield* monitor("status"), 1);
-        // The stop has a trace too, which must not end in another stop.
-        yield* Queue.take(removedTraces);
-        assert.equal(stops, 1);
       }),
   );
 

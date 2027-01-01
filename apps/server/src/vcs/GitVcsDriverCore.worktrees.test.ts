@@ -72,17 +72,10 @@ import {
   unreadableConfigMessage,
   writeHookDyingLikeGit,
   writeTrace,
+  collectWarnings,
 } from "./GitVcsDriverCore.testkit.ts";
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
-
-function collectWarnings() {
-  const warnings: Array<unknown> = [];
-  const logger = Logger.make<unknown, void>(({ logLevel, message }) => {
-    if (logLevel === "Warn") warnings.push(message);
-  });
-  return { logger, warnings };
-}
 
 const traceErrorEvent = (msg: string, fmt: string, file = "usage.c") =>
   `${JSON.stringify({ event: "error", sid: "1/2", thread: "main", file, line: 92, msg, fmt })}\n`;
