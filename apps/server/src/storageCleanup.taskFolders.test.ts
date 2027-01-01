@@ -294,7 +294,10 @@ const taskFolderFixture = Effect.fnUntraced(function* (
   const { fs, repo, command } = fixture;
   const trackedFolders = folders(repo);
   for (const { path } of trackedFolders) {
-    yield* fs.makeDirectory(path, { recursive: true });
+    // A folder beside the project is outside the project's own temporary folder.
+    yield* Effect.acquireRelease(fs.makeDirectory(path, { recursive: true }), () =>
+      fs.remove(path, { recursive: true, force: true }).pipe(Effect.orDie),
+    );
     yield* command(path, ["init", "-b", "main"]);
     yield* command(path, ["config", "user.email", "cleanup@example.test"]);
     yield* command(path, ["config", "user.name", "Cleanup test"]);
