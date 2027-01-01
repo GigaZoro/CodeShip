@@ -40,6 +40,7 @@ import * as PullRequestService from "./PullRequestService.ts";
 import { ownPullRequestRepositories, pullRequestSyncKey } from "./pullRequestSyncKey.ts";
 import { reviewGuideInputFromPullRequest } from "./pullRequestReviewGuideInput.ts";
 import { normalizeReviewGuide, parseReviewGuideChange } from "./pullRequestReviewGuideNormalize.ts";
+import { temporaryTree } from "../process/removeTree.ts";
 
 const COMMIT_HASH_PATTERN = /^[0-9a-f]{7,64}$/;
 
@@ -315,7 +316,7 @@ const make = Effect.gen(function* () {
       },
       { concurrency: 4 },
     );
-    const directory = yield* fileSystem.makeTempDirectoryScoped({
+    const directory = yield* temporaryTree(fileSystem, {
       directory: config.worktreesDir,
       prefix: "review-guide-",
     });

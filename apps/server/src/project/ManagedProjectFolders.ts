@@ -24,6 +24,7 @@ import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { gitErrorLines } from "../vcs/GitVcsDriverCore.ts";
 import * as ProjectService from "./ProjectService.ts";
+import { removeTree } from "../process/removeTree.ts";
 
 export class ScratchUnavailableError extends Schema.TaggedError<ScratchUnavailableError>()(
   "ScratchUnavailableError",
@@ -482,7 +483,7 @@ const make = Effect.gen(function* () {
     "ManagedProjectFolders.createNamedProject",
   )(function* (input) {
     const workspaceRoot = yield* claimNamedFolder(input.name);
-    const removeFolder = fileSystem.remove(workspaceRoot, { recursive: true }).pipe(Effect.ignore);
+    const removeFolder = removeTree(workspaceRoot).pipe(Effect.ignore);
     const prepared = yield* Effect.all([
       scaffoldRepository(workspaceRoot, input.name).pipe(
         Effect.mapError((cause) => new NamedProjectFolderError({ folder: workspaceRoot, cause })),

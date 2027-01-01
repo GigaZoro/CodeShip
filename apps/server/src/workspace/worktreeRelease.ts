@@ -123,6 +123,7 @@ import {
   settleFamilyCheckoutHook,
   supportsFamilyCheckoutHook,
 } from "../vcs/familyWorktreeCheckout.ts";
+import { temporaryTree } from "../process/removeTree.ts";
 
 /** Only a complete subagent or side chat chain within this worktree shares ownership. */
 export function worktreeOwner<T extends Pick<OrchestrationV2ThreadShell, "id" | "lineage">>(
@@ -3334,9 +3335,7 @@ const checkSavedTree = Effect.fn("WorktreeRelease.checkSavedTree")(function* (
   if (!names.length) return "The saved tree has no tracked files.";
   // When resuming, the project's index belongs to an unrelated branch.
   const dir =
-    operation !== "inspect"
-      ? yield* fs.makeTempDirectoryScoped({ prefix: "codeship-verify-" })
-      : null;
+    operation !== "inspect" ? yield* temporaryTree(fs, { prefix: "codeship-verify-" }) : null;
   const indexFile = dir ? NodePath.join(dir, "index") : undefined;
   if (indexFile) yield* readGit(cwd, ["read-tree", head], { indexFile });
   const attributes = yield* readGit(

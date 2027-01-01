@@ -97,6 +97,7 @@ import {
   listWindowsRemovalStages,
   missingWorktreeRegistration,
   prepareLinkedWorktreeRemoval,
+  isLinkedWorktree,
 } from "./worktreeRemoval.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import {
@@ -107,6 +108,7 @@ import {
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
+import { removeTree, temporaryTree } from "../process/removeTree.ts";
 
 /** T3's record of the branch, named as on the host, that a branch was cut from. */
 const branchBaseConfigKey = (branch: string) => `branch.${branch}.t3-merge-base`;
@@ -2905,16 +2907,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         );
       }),
       (privateObjects) =>
-        fileSystem
-          .remove(privateObjects, { recursive: true, force: true })
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning(
-                "Could not remove a background Git fetch's object directory",
-                cause,
-              ),
-            ),
+        removeTree(privateObjects, { force: true }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Could not remove a background Git fetch's object directory", cause),
           ),
+        ),
     ).pipe(
       Effect.mapError((error) =>
         error._tag === "GitCommandError"
@@ -8328,7 +8325,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // A merge driver, or a setting such as merge.renormalize, can drop a side and report success. So
     // the merges run in an empty repository that borrows only the objects: its own attributes win over
     // the user's and the system's, and `env` below shuts out their settings and inherited ones.
-    const scratch = yield* fileSystem.makeTempDirectoryScoped({
+    const scratch = yield* temporaryTree(fileSystem, {
       prefix: "t3code-landing-",
     });
     yield* runGit(operation, scratch, [
@@ -8518,20 +8515,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       // the driver names a checkout-relative path.
       const merged = yield* Effect.scoped(
         Effect.gen(function* () {
-          const scratch = yield* fileSystem
-            .makeTempDirectoryScoped({ prefix: "t3code-merge-check-" })
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new GitCommandError({
-                    operation: "GitVcsDriver.countUnmergedCommits.mergeTree",
-                    command: "git",
-                    cwd,
-                    detail: "Could not create a scratch directory for the merge check.",
-                    cause,
-                  }),
-              ),
-            );
+          const scratch = yield* temporaryTree(fileSystem, { prefix: "t3code-merge-check-" }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new GitCommandError({
+                  operation: "GitVcsDriver.countUnmergedCommits.mergeTree",
+                  command: "git",
+                  cwd,
+                  detail: "Could not create a scratch directory for the merge check.",
+                  cause,
+                }),
+            ),
+          );
           return yield* executeGit(
             "GitVcsDriver.countUnmergedCommits.mergeTree",
             scratch,
@@ -9230,7 +9225,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ),
     );
     if (!(yield* present)) return yield* pruneWorktrees({ cwd: input.cwd, path: target });
+    const stagedRemoval =
+      (yield* HostProcess.isWindows) &&
+      (yield* isLinkedWorktree(target).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.orElseSucceed(() => false),
+      ));
     const result = yield* prepareLinkedWorktreeRemoval({
+      stateDir,
       operation: "GitVcsDriver.removeWorktree",
       cwd: input.cwd,
       worktreePath: target,
@@ -9249,6 +9252,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.provideService(Path.Path, path),
     );
     if (result.exitCode === 0) {
+      // A staged removal already verified the directory was gone. Anything there now is new.
+      if (stagedRemoval) return;
       // Git for Windows reports success without removing NTFS junctions or their parent directories.
       // Log leftover cleanup failures: Git already unregistered the worktree, so removal cannot be retried.
       if (yield* fileSystem.exists(target).pipe(Effect.orElseSucceed(() => false))) {

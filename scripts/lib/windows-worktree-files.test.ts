@@ -743,6 +743,34 @@ describe("Windows worktree inspection", () => {
     });
   });
 
+  it("does not deliver the first busy file until the other workers have exited", async () => {
+    const removal = launchMockChild(() =>
+      removeWindowsDependencyStage(root, 42n, undefined, { keepGitFile: true }),
+    );
+    removal.stdout.write("ready\n");
+    expect(removal.readPayload().keepGitFile).toBe(true);
+    const result = removal.result.catch((error: unknown) => error);
+    removal.stdout.write('{"type":"refusal","check":"open-entry/32","path":"held.txt"}\n');
+    removal.child.emit("exit", 0, null);
+    expect(await Promise.race([result, Promise.resolve().then(() => "pending")])).toBe("pending");
+    removal.close(0);
+    await expect(result).resolves.toMatchObject({ check: "open-entry/32", entryPath: "held.txt" });
+  });
+
+  it("keeps a cancelled removal pending until its process closes", async () => {
+    const controller = new AbortController();
+    const removal = launchMockChild(() =>
+      removeWindowsDependencyStage(root, 42n, undefined, { signal: controller.signal }),
+    );
+    removal.stdout.write("ready\n");
+    const result = removal.result.catch((error: unknown) => error);
+    controller.abort();
+    expect(removal.kill).toHaveBeenCalledOnce();
+    expect(await Promise.race([result, Promise.resolve().then(() => "pending")])).toBe("pending");
+    removal.close(null, "SIGTERM");
+    await expect(result).resolves.toMatchObject({ check: "scan-aborted" });
+  });
+
   it("passes removal volume serial, budget, expected entries, concurrency namespace, and worker config to PowerShell", async () => {
     const { stdout, result, readPayload, close } = launchMockChild(() =>
       removeWindowsDependencyStage(root, 42n, 1_700_000_000_000_000_000n, {

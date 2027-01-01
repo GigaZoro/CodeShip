@@ -20,6 +20,7 @@ import * as NodeCrypto from "node:crypto";
 
 import * as ServerConfig from "../config.ts";
 import { openZipArchive } from "../zipArchive.ts";
+import { removeTree, temporaryTree } from "../process/removeTree.ts";
 
 // Update the version, sizes and hashes from each chrome-headless-shell zip listed at
 // https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json
@@ -310,7 +311,7 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
       yield* Effect.gen(function* () {
         yield* fs.makeDirectory(installRoot, { recursive: true });
         // Staging shares the install root's filesystem so publishing is one rename.
-        const staging = yield* fs.makeTempDirectoryScoped({
+        const staging = yield* temporaryTree(fs, {
           directory: installRoot,
           prefix: ".install-",
         });
@@ -320,7 +321,7 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
         progress.unpacking = true;
         yield* extract(release, archivePath, unpacked);
         const destination = path.join(installRoot, release.version);
-        yield* fs.remove(destination, { recursive: true, force: true });
+        yield* removeTree(destination, { force: true });
         yield* fs.rename(unpacked, destination);
       }).pipe(Effect.scoped);
       // Shared homes may still use the newest other version or staging directories touched within the last hour.
@@ -342,7 +343,7 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
               });
               if (now - modifiedAt < STAGING_STALE_AFTER_MS) return;
             }
-            yield* fs.remove(target, { recursive: true, force: true });
+            yield* removeTree(target, { force: true });
           }).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("Could not remove an old preview browser.", { name, cause }),

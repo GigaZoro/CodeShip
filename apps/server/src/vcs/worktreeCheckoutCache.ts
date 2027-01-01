@@ -15,6 +15,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 import { indexEntryStat, parseIndex, restatIndex, type IndexEntryStat } from "./gitIndexStat.ts";
+import { removeTree } from "../process/removeTree.ts";
 
 const KEEP_PER_REPOSITORY = 3;
 // Moving a cached checkout costs about 0.1 ms per changed file when a worktree is created, while
@@ -485,7 +486,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     function* (target: string) {
       const trashed = `${target}.trash-${NodeCrypto.randomUUID()}`;
       yield* fileSystem.rename(target, trashed);
-      yield* fileSystem.remove(trashed, { recursive: true });
+      yield* removeTree(trashed);
     },
     // Uninterruptible: deleting is not resumable, and a half-deleted folder must not be left named.
     (effect) => Effect.ignore(Effect.uninterruptible(effect)),
@@ -693,7 +694,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
       const info = yield* fileSystem.stat(target);
       const modified = Option.getOrUndefined(info.mtime)?.getTime() ?? 0;
       if ((yield* Clock.currentTimeMillis) - modified > maxAgeMs) {
-        yield* fileSystem.remove(target, { recursive: true });
+        yield* removeTree(target);
       }
     },
     (effect) => Effect.ignore(effect),
@@ -760,7 +761,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
           return (yield* withIndex(["read-tree", "-m", "-u", from.tree, target.tree])) !== null;
         }).pipe(Effect.orElseSucceed(() => false));
         if (!built) {
-          yield* fileSystem.remove(stagingFiles, { recursive: true }).pipe(Effect.ignore);
+          yield* removeTree(stagingFiles).pipe(Effect.ignore);
           yield* fileSystem.remove(stagingIndex).pipe(Effect.ignore);
         }
       }

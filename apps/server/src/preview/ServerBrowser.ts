@@ -99,6 +99,7 @@ import * as HostSandboxProfiles from "../hostSandboxProfiles.ts";
 import { presentAsChrome, ServerBrowserContexts } from "./ServerBrowserContexts.ts";
 import { BrowserControlInterrupted, refuseExpired, SessionControl } from "./SessionControl.ts";
 import { installPdfDocumentNavigation, isPdfAssetUrl } from "./PdfDocumentNavigation.ts";
+import { removeTree } from "../process/removeTree.ts";
 
 const SERVER_HOST_CLIENT_ID = SERVER_BROWSER_AUTOMATION_CLIENT_ID;
 const RENDER_SCALE = 2;
@@ -1229,7 +1230,7 @@ const make = Effect.gen(function* () {
       if (tab.isolatedContext) void closed.then(() => page.context().close()).catch(constVoid);
     }
     void tab.recording?.encoder.close().catch(constVoid);
-    void NodeFSP.rm(downloadDir(tab), { recursive: true, force: true }).catch(constVoid);
+    void runPromise(removeTree(downloadDir(tab), { force: true })).catch(constVoid);
     reportLiveTabs();
     if (closeSession) {
       runFork(manager.close({ threadId: tab.threadId, tabId: tab.tabId }).pipe(Effect.ignore));
@@ -1656,10 +1657,8 @@ const make = Effect.gen(function* () {
 
   const downloadsRoot = NodePath.join(config.stateDir, "server-browser", "downloads");
   // Saved downloads are indexed in memory, so an earlier run's files can never be opened again.
-  yield* Effect.tryPromise({
-    try: () => NodeFSP.rm(downloadsRoot, { recursive: true, force: true }),
-    catch: (cause) => new ServerBrowserDownloadsCleanupError({ cause }),
-  }).pipe(
+  yield* removeTree(downloadsRoot, { force: true }).pipe(
+    Effect.mapError((cause) => new ServerBrowserDownloadsCleanupError({ cause })),
     Effect.catch((cause) =>
       Effect.logWarning("server preview could not clear earlier downloads", { cause }),
     ),
