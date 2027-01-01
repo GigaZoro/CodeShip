@@ -1009,6 +1009,7 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
         expect(chat.dispatched).toMatchObject([
           { modelSelection: { instanceId: chat.first, model: newest, options } },
         ]);
+        expect(chat.dispatched[0]).not.toHaveProperty("autoRoute.requiredOptions");
       }),
     );
   });
@@ -1034,7 +1035,10 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
             },
           });
           expect(chat.dispatched).toMatchObject([
-            { modelSelection: { instanceId: chat.first, model: newest, options: high } },
+            {
+              modelSelection: { instanceId: chat.first, model: newest, options: high },
+              autoRoute: { requiredOptions: high },
+            },
           ]);
         }),
       );
@@ -1143,7 +1147,7 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
         [older]: ["xhigh", "fast"],
         [newest]: ["high"],
       },
-      "a new version on Auto's own effort": { [newer]: ["xhigh"] },
+      "a new version on extra-high effort": { [newer]: ["xhigh"] },
       "two new versions, each on one effort": { [newer]: ["xhigh"], [newest]: ["high"] },
       "the saved version without a word on its options and two new ones": {
         [older]: null,
@@ -1167,21 +1171,23 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
       ),
     );
 
-    /** The newest version there that runs one of the efforts the chat can go on with. */
+    /** Keep a compatible effort first. Otherwise prefer a version that meets the standard tier. */
     const goesOn = (catalog: Catalog, chat: Chat) => {
-      const kept = chat.keeps ? ["high"] : [];
-      const efforts = chat.asks
-        ? ["high"]
-        : chat.proven || chat.sender === "recovery"
-          ? [...kept, "xhigh"]
-          : ["xhigh", ...kept];
-      for (const effort of efforts)
-        for (const model of [newest, newer, older])
-          if (catalog[model]?.includes(effort)) {
-            const keepsBoth = chat.keeps && effort === "high" && catalog[model].includes("fast");
-            return `${model} ${effort}${keepsBoth ? " false" : ""}`;
-          }
-      return null;
+      const versions = [newest, newer, older];
+      if (chat.keeps || chat.asks) {
+        const kept = versions.find((model) => catalog[model]?.includes("high"));
+        if (kept) {
+          const keepsFast = chat.keeps && catalog[kept]?.includes("fast");
+          return `${kept} high${keepsFast ? " false" : ""}`;
+        }
+        if (chat.asks) return null;
+      }
+      for (const model of versions) {
+        const effort = catalog[model]?.find((value) => value === "high" || value === "xhigh");
+        if (effort) return `${model} ${effort}`;
+      }
+      const fallback = versions.find((model) => catalog[model]?.includes("low"));
+      return fallback ? `${fallback} low` : null;
     };
     /** The account and model the message runs on, or that Auto refuses it. */
     const expected = (own: Catalog, peer: Catalog, chat: Chat) => {
@@ -1194,7 +1200,7 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
       if (onPeer) return `claude_first ${onPeer}`;
       // Only the other family is left: its own account refuses it, another one takes it on.
       if (own[sonnet]) return "refused";
-      return peer[sonnet] ? `claude_first ${sonnet}${chat.asks ? " high" : ""}` : "refused";
+      return peer[sonnet] ? `claude_first ${sonnet} high` : "refused";
     };
 
     const pairs = Object.keys(catalogs).flatMap((own) =>
@@ -1310,6 +1316,7 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
             },
           },
         ]);
+        expect(chat.dispatched[0]).not.toHaveProperty("autoRoute.requiredOptions");
       }),
     );
   });
@@ -1399,7 +1406,7 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
     );
   });
 
-  const kept = [{ id: "effort", value: "high" }];
+  const kept = [{ id: "effort", value: "max" }];
   it.effect.each([
     { what: "keeps Auto picked again without options", options: undefined, saves: true },
     { what: "keeps the options its route proved", options: kept, saves: true },
@@ -1408,7 +1415,7 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
     const chat = setup({
       saved: newer,
       options: kept,
-      models: [{ slug: newer, efforts: ["high"] }],
+      models: [{ slug: newer, efforts: ["max"] }],
       proven: true,
     });
     return chat.run(
@@ -3137,7 +3144,7 @@ describe("a person's message in an Auto chat", () => {
           return Effect.succeed(
             input.moved
               ? { kind: "same_provider", selection: input.moved }
-              : { kind: "stay", selection: input.current },
+              : { kind: "stay", selection },
           );
         },
       }),
@@ -3398,6 +3405,7 @@ describe("a person's message in an Auto chat", () => {
         ...(turn && { turn }),
       });
       expect(result.checked).toEqual([expected]);
+      expect(result.dispatched).toMatchObject([{ modelSelection: expected }]);
     }),
   );
 

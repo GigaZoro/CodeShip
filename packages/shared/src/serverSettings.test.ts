@@ -1465,6 +1465,22 @@ describe("quotaAwareAutoProfiles", () => {
   );
 
   it.each(nativeFamilies)(
+    "keeps the saved %s effort on the version that can reach the requested tier",
+    (driver, id, older, newer) => {
+      const destination = account(driver, [
+        model(older, [select(id, ["medium", "xhigh"])]),
+        model(newer, [select(id, ["medium", "high"])]),
+      ]);
+      const options = [{ id, value: "medium" }];
+      expect(resolveQuotaAwareAutoProfile(destination, undefined, options, "frontier")).toEqual({
+        instanceId: destination.instanceId,
+        model: older,
+        options,
+      });
+    },
+  );
+
+  it.each(nativeFamilies)(
     "requires the advertised family and native option for %s",
     (driver, id, older, newer) => {
       const lookalike = { ...select("anotherOption", ["xhigh"]), role: "reasoning" as const };

@@ -7948,6 +7948,7 @@ describe("judgeAutoContinuation (AB#21592)", () => {
       })),
     });
   const high = [{ id: "effort", value: "high" }];
+  const max = [{ id: "effort", value: "max" }];
   const fast = [...high, { id: "fastMode", value: true }];
   const on = (model: string, options?: ModelSelection["options"]): ModelSelection => ({
     instanceId: primary,
@@ -8131,9 +8132,9 @@ describe("judgeAutoContinuation (AB#21592)", () => {
     },
     {
       what: "only the saved effort, when Auto has no other for that model",
-      account: listing([{ slug: opus, capabilities: effort("high") }]),
-      saved: on(older, high),
-      options: [high],
+      account: listing([{ slug: opus, capabilities: effort("max") }]),
+      saved: on(older, max),
+      options: [max],
     },
     {
       what: "only the options the message asked for",
@@ -8269,7 +8270,7 @@ describe("judgeAutoContinuation (AB#21592)", () => {
       what: "leaves an account without room",
       saved: "opus-next",
       accounts: [{ ...listing([opus]), ...usage(100) }, peer([opus])],
-      route: { kind: "reroute" },
+      route: { kind: "reroute", driver: claudeDriver },
     },
     {
       what: "moves to a new version on another account when its own offers Auto nothing",
@@ -8281,7 +8282,7 @@ describe("judgeAutoContinuation (AB#21592)", () => {
       what: "leaves an account that offers Auto nothing when no other account has a version",
       saved: older,
       accounts: [listing([sonnet]), peer([sonnet])],
-      route: { kind: "reroute" },
+      route: { kind: "reroute", driver: claudeDriver },
     },
     {
       what: "moves to a new version on another account before a model only its work's tier brings in",
@@ -8707,7 +8708,7 @@ describe("judgeAutoContinuation (AB#21592)", () => {
         const routing = yield* AccountRouting.AccountRouting;
         assert.deepEqual(
           yield* routing.routeStartedAuto!({ ...launch, unproven, selection: on(older) }),
-          { kind: "reroute" },
+          { kind: "reroute", driver: claudeDriver },
         );
       }).pipe(
         Effect.provide(

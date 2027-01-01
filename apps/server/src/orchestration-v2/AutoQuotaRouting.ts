@@ -115,7 +115,7 @@ export interface QuotaDestinationRequest {
   readonly workClass: AutoRouteDecision["workClass"];
   readonly background?: boolean;
   readonly requiredOptions?: ModelSelection["options"];
-  /** The ways to go on with a started chat, instead of `requiredOptions`. */
+  /** A continuation may reuse more options than the ones explicitly picked in `requiredOptions`. */
   readonly continuation?: ReturnType<typeof AccountRouting.autoContinuationWays>;
   readonly routingConstraints?: AutoRouteConstraints | undefined;
   readonly role?: DelegatedTaskRole;

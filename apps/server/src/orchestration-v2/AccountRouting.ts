@@ -56,6 +56,7 @@ import {
   acceptedOptionSelections,
   modelPicksEqual,
   modelsBySlug,
+  pickedModelOptions,
   pinnedModelSelection,
   resolveSelectableModel,
   withLegacyThinkingLevelOption,
@@ -2316,7 +2317,7 @@ function searchLimitFailover(
         ? selectionForAccount(input.providers, target, profile.options)
         : withModelSelectionOptions(
             { instanceId: target.instanceId, model: target.model },
-            sameFamily
+            sameFamily && pickedModelOptions(input.selection.options)
               ? input.selection.options
               : (profiles?.get(target.instanceId)?.options ?? profile.options),
           )),

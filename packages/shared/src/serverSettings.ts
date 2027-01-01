@@ -510,12 +510,11 @@ function nativeAutoProfile(
     const match = identity === undefined ? null : profile.family.exec(identity);
     if (match === null || !supportsNativeAutoOptions(model, required)) return [];
     const version = (match[1] ?? match[2] ?? "").replaceAll("-", ".");
-    if (requested !== undefined) return [{ model, effort: undefined, version }];
     const selector = profile.optionIds
       .map((id) => model.capabilities?.optionDescriptors?.find((entry) => entry.id === id))
       .find((entry) => entry !== undefined);
     const effort = tierEffortOption(model, selector, effortTier);
-    return effort || profile.effort === "offered" ? [{ model, effort, version }] : [];
+    return requested || effort || profile.effort === "offered" ? [{ model, effort, version }] : [];
   });
   const [preferred] = eligible.sort((left, right) => {
     const newer = compareModelVersions(right.version, left.version);
@@ -532,7 +531,9 @@ function nativeAutoProfile(
   return createModelSelection(
     account.instanceId,
     preferred.model.slug,
-    preferred.effort ? [preferred.effort.option, ...normalizedRequired] : normalizedRequired,
+    !requested && preferred.effort
+      ? [preferred.effort.option, ...normalizedRequired]
+      : normalizedRequired,
   );
 }
 
