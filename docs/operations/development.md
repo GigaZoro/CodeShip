@@ -238,7 +238,7 @@ That run covers the combined changes, so an intermediate commit can have no suit
 The suite uses the same temp folder depth as the landing check so both expose overlong Windows paths.
 Its Upgrade under load job is the only run of the test that updates and crashes a real server mid-turn.
 Its Scripts job also runs `prove:family-release`, which checks that related chats can release and resume a shared checkout.
-It runs there after every push because `check:changed` runs the proof only for the files most likely to break it.
+Every suite runs it because `check:changed` runs the proof only for the files most likely to break it.
 Run `vp run prove:family-release` from `scripts` to repeat the check with a disposable server and repository.
 For a change to desktop packaging, the same run also calls
 [desktop-package-fork.yml](../../.github/workflows/desktop-package-fork.yml), which stages, packages
