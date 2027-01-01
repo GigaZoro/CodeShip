@@ -5922,6 +5922,8 @@ function cachedGroupFixture() {
         pool: "threads",
         // The outer test bounds the run; vitest's 5 s default fails fixture tests that start git under load.
         testTimeout: 0,
+        // Vitest hides what a passing test prints when an AI agent's shell runs it.
+        reporters: ["default"],
         maxWorkers: Number(process.env.T3CODE_TEST_MAX_WORKERS) || undefined,
         setupFiles: [${JSON.stringify(providerEnv)}],
       },
@@ -6127,6 +6129,8 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
         pool: "threads",
         // The outer test bounds the run; vitest's 5 s default fails fixture tests that start git under load.
         testTimeout: 0,
+        // Vitest hides what a passing test prints when an AI agent's shell runs it.
+        reporters: ["default"],
         maxWorkers: Number(process.env.T3CODE_TEST_MAX_WORKERS) || undefined,
         setupFiles: [${JSON.stringify(providerEnv)}],
       },
