@@ -1,9 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off -- resets the proxy of Node's own HTTP clients.
 import * as NodeHttp from "node:http";
 
-import { GitTraceProbeTimeoutFloor } from "@t3tools/provider-core/server/threadGitTrace";
-import { WindowsJobStartTimeout } from "@t3tools/shared/windowsJobSpawner";
-import { ProcessLimitsApply } from "@t3tools/shared/processDeadline";
+import {
+  GitTraceProbeTimeoutFloor,
+  ProcessLimitsApply,
+  WindowsJobStartTimeout,
+} from "@t3tools/shared/processDeadline";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

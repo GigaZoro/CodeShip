@@ -7,6 +7,7 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { GitTraceProbeTimeoutFloor } from "@t3tools/shared/processDeadline";
 import {
   gitForWindowsBash,
   resolveSpawnExecutableWithNode,
@@ -39,7 +40,6 @@ import {
   buildCanaryScripts,
   discardThreadGitTraceRun,
   inspectThreadGitTraceForScratchSettle,
-  GitTraceProbeTimeoutFloor,
   prepareThreadGitTrace,
   recordAttributedThreadGitTraceRun as recordRun,
   threadGitTraceKey,

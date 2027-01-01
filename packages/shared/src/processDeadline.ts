@@ -27,6 +27,27 @@ export const ProcessLimitsApply = Context.Reference<Effect.Effect<boolean>>(
   { defaultValue: () => Effect.succeed(true) },
 );
 
+/** Awake time a Windows job host has to create its job and report the suspended child. */
+export const WINDOWS_JOB_START_TIMEOUT_SECONDS = 30;
+
+/**
+ * The job host start limit, read at each launch. Live tests lift it to `Duration.infinity`: Windows
+ * servicing can hold every process start for more than 30 s, and that must not change their answer.
+ */
+export const WindowsJobStartTimeout = Context.Reference<Duration.Duration>(
+  "@t3tools/shared/processDeadline/WindowsJobStartTimeout",
+  { defaultValue: () => Duration.seconds(WINDOWS_JOB_START_TIMEOUT_SECONDS) },
+);
+
+/**
+ * The least time a probe of Git's traces gets. Live tests lift it to `Duration.infinity`, so that a
+ * stalled host cannot change their answer.
+ */
+export const GitTraceProbeTimeoutFloor = Context.Reference<Duration.Duration>(
+  "@t3tools/shared/processDeadline/GitTraceProbeTimeoutFloor",
+  { defaultValue: () => Duration.zero },
+);
+
 /** Has a worker tell all it knows of its children. Ends once it has. */
 type HearWorker = Effect.Effect<void>;
 
