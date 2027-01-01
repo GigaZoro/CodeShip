@@ -1,5 +1,6 @@
 // @test-input ../../../../.github/workflows/*.yml
 // @effect-diagnostics nodeBuiltinImport:off - Reads the workflow files as GitHub does.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
@@ -35,18 +36,54 @@ const givenToTests = NodeFS.readdirSync(workflows)
   .flatMap((step) => Object.keys(step.env ?? {}))
   .filter((name) => name.startsWith("T3CODE_") && !READ_BY_CONFIG.has(name));
 
-describe("provider test setup", () => {
-  it("clears the agent's own T3 state but keeps what a workflow gives its tests", async () => {
-    onTestFinished(() => {
-      vi.unstubAllEnvs();
-    });
-    expect(givenToTests).toContain("T3CODE_UPGRADE_CHAOS_ARTIFACTS");
-    vi.stubEnv("T3CODE_TEST_KEEP_PROVIDER_ENV", undefined);
-    vi.stubEnv("T3CODE_THREAD_ID", "the agent's thread");
-    for (const name of givenToTests) vi.stubEnv(name, "set by the workflow");
+const loadSetupWith = async (env: Readonly<Record<string, string>>) => {
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  vi.stubEnv("T3CODE_TEST_KEEP_PROVIDER_ENV", undefined);
+  for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+  vi.resetModules();
+  await import("./providerEnv.ts");
+};
 
-    vi.resetModules();
-    await import("./providerEnv.ts");
+/** The reporter Vitest picks when a test starts it: "minimal" when it sees an AI agent. */
+const nestedReporter = () =>
+  NodeChildProcess.execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      'import { configDefaults } from "vite-plus/test/config";' +
+        "process.stdout.write(String(configDefaults.reporters[0]));",
+    ],
+    {
+      cwd: import.meta.dirname,
+      encoding: "utf8",
+      // Vitest knows some agents by these three, which a test setup has to leave alone.
+      env: { ...process.env, PATH: "", TERM_PROGRAM: "", EDITOR: "" },
+    },
+  );
+
+describe("provider test setup", () => {
+  it.each(["AI_AGENT", "CLAUDECODE", "CURSOR_AGENT", "GEMINI_CLI", "OPENCODE"])(
+    "a tool that a test starts does not learn of the agent from %s",
+    async (name) => {
+      await loadSetupWith({ [name]: "1" });
+      expect(nestedReporter()).toBe("default");
+    },
+  );
+
+  it("a tool that a test starts does not learn of the agent whose shell runs this test", async () => {
+    await loadSetupWith({});
+    expect(nestedReporter()).toBe("default");
+  });
+
+  it("clears the agent's own T3 state but keeps what a workflow gives its tests", async () => {
+    expect(givenToTests).toContain("T3CODE_UPGRADE_CHAOS_ARTIFACTS");
+    await loadSetupWith({
+      T3CODE_THREAD_ID: "the agent's thread",
+      ...Object.fromEntries(givenToTests.map((name) => [name, "set by the workflow"])),
+    });
 
     expect(process.env).not.toHaveProperty("T3CODE_THREAD_ID");
     expect(givenToTests.filter((name) => process.env[name] === undefined)).toEqual([]);
