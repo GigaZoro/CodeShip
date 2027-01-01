@@ -9534,6 +9534,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   THEN json_type(claim.payload_json, '$.delegatedCompletion.delivery') = 'object'
                   ELSE 0 END
                 AND json_extract(claim.payload_json, '$.delegatedCompletion.disposition') = 'open'
+                AND json_type(claim.payload_json, '$.delegatedCompletion.delivery.held') IS NULL
                 AND claim.provider_thread_id IS NOT NULL
                 AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
                 AND claim.thread_id NOT IN (SELECT value FROM json_each(${excludedJson}))

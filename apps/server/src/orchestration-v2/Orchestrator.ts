@@ -12902,16 +12902,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const { parentRun, cohort, delivery } = unsent;
       wakeMissedByRunId = delivery.missedByRunId;
       if (delivery.held !== undefined || wakeMissedByRunId !== undefined) {
-        const { generation, messageId, taskIds } = delivery;
+        const { held: _held, missedByRunId: _missedByRunId, ...sent } = delivery;
         const released = yield* emit(
           events,
           command,
         )(
-          delegatedCompletionUpdated(
-            parentRun,
-            { ...cohort, delivery: { generation, messageId, taskIds } },
-            yield* DateTime.now,
-          ),
+          delegatedCompletionUpdated(parentRun, { ...cohort, delivery: sent }, yield* DateTime.now),
         );
         projection = applyToProjection(projection, released);
       }
