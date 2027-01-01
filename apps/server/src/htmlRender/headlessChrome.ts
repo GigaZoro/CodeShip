@@ -12,6 +12,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { publicProxy } from "./publicProxy.ts";
+import { removeTree } from "../process/removeTree.ts";
 
 export class HtmlRenderBrowserError extends Schema.TaggedError<HtmlRenderBrowserError>()(
   "HtmlRenderBrowserError",
@@ -560,7 +561,7 @@ const scratchDirectory = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   return yield* Effect.acquireRelease(
     fileSystem.makeTempDirectory({ prefix: "t3-html-preview-" }),
-    (directory) => fileSystem.remove(directory, { recursive: true }).pipe(Effect.ignore),
+    (directory) => removeTree(directory).pipe(Effect.ignore),
   ).pipe(
     Effect.mapError(
       (cause) =>

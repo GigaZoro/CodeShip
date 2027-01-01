@@ -4,6 +4,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { inspectPosixMetadata } from "../../../../scripts/lib/posix-worktree-metadata.ts";
+import { temporaryTree } from "../process/removeTree.ts";
 
 const trackedFile = Schema.Struct({
   path: Schema.NonEmptyString.check(
@@ -106,7 +107,7 @@ export const reproduceTrackedModes = Effect.fn("WorktreeRelease.reproduceTracked
   const path = yield* Path.Path;
   yield* modeRows(cwd, files, index);
   const temporary = () =>
-    fs.makeTempDirectoryScoped({ directory: path.dirname(cwd), prefix: ".t3-restore-" });
+    temporaryTree(fs, { directory: path.dirname(cwd), prefix: ".t3-restore-" });
   const stage = yield* temporary();
   const destination = trial ? yield* temporary() : cwd;
   yield* checkout(

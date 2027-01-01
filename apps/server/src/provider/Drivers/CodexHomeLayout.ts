@@ -20,6 +20,7 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import { fileSystemFailure } from "@t3tools/shared/systemErrorTag";
 import { acquireFileLock } from "../FileLock.ts";
+import { removeTree } from "../../process/removeTree.ts";
 
 export interface CodexHomeLayout {
   readonly mode: "direct" | "authOverlay";
@@ -910,7 +911,7 @@ const ensureSymlink = Effect.fn("CodexHomeLayout.ensureSymlink")(function* (inpu
       }
     }
 
-    yield* input.fileSystem.remove(link, { recursive: true }).pipe(
+    yield* removeTree(link).pipe(
       Effect.catchTags({
         PlatformError: (cause) =>
           new CodexShadowHomeFileSystemError({

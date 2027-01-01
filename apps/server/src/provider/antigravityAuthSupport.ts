@@ -29,6 +29,7 @@ import {
   antigravityUserSkillDirectories,
   resolveAntigravityUserHome,
 } from "./Drivers/AntigravitySkills.ts";
+import { removeTree } from "../process/removeTree.ts";
 
 export const ANTIGRAVITY_AUTH_STDOUT_PREFIX =
   "Open the following link to authenticate the ACP server: ";
@@ -508,7 +509,7 @@ export const acquireAntigravityRuntimeTemp = Effect.fn("AntigravityAuth.acquireR
     return yield* Effect.acquireRelease(
       fs.makeTempDirectory({ directory: root, prefix: "run-" }),
       (directory) => {
-        const remove = fs.remove(directory, { recursive: true, force: true });
+        const remove = removeTree(directory, { force: true });
         const warn = (error: PlatformError.PlatformError) =>
           Effect.logWarning("Could not remove an Antigravity runtime temp directory.", {
             reason: error.reason._tag,

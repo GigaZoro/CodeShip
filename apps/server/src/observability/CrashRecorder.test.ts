@@ -1278,6 +1278,38 @@ describe("crash recorder store", () => {
       0,
     );
 
+  it.effect("reports an unresolved write once, with the step at submission, before flush", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* makeHost;
+      let step = "cleanWorktrees";
+      const reports: Array<[string, number]> = [];
+      const store = yield* Effect.promise(() =>
+        openCrashStore(directory, {
+          captureWrite: () => {
+            const submitted = step;
+            return (ms) => reports.push([submitted, ms]);
+          },
+        }),
+      );
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      try {
+        // Keep the real append unresolved until this synchronous turn ends.
+        store.append("samples", { index: 0 }, 1);
+        step = "idle";
+        vi.advanceTimersByTime(30_000);
+        assert.deepEqual(reports, []);
+        vi.advanceTimersByTime(1);
+        assert.deepEqual(reports, [["cleanWorktrees", 30_001]]);
+        vi.advanceTimersByTime(60_000);
+        yield* Effect.promise(store.flush);
+        assert.lengthOf(reports, 1);
+        assert.equal(store.takeSlowestWriteMs(), 90_001);
+      } finally {
+        vi.useRealTimers();
+      }
+    }),
+  );
+
   it.effect("stays under its size cap and drops records older than its age limit", () =>
     Effect.gen(function* () {
       const { directory } = yield* makeHost;

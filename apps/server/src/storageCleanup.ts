@@ -73,7 +73,6 @@ import { checkpointRefForScopeOrdinal } from "./orchestration-v2/CheckpointServi
 import { threadHasQueuedTurnStart } from "./orchestration-v2/ThreadSettlementService.ts";
 import { MAX_OVERDUE_ARM_MS } from "./orchestration-v2/LimitRecoveryDecision.ts";
 import * as WorktreeBranchSync from "./orchestration-v2/WorktreeBranchSync.ts";
-import { failNamingFolderHolders } from "./process/windowsFolderHolders.ts";
 import { forkParked } from "./serverActivation.ts";
 import * as Settings from "./serverSettings.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
@@ -88,6 +87,7 @@ import { gitErrorLines, isNonRepositoryGitStderr } from "./vcs/GitVcsDriverCore.
 import {
   isLinkedWorktree,
   prepareLinkedWorktreeRemoval,
+  resumeOrdinaryRemovals,
   windowsRemovalStages,
 } from "./vcs/worktreeRemoval.ts";
 import { gitOutputLine } from "@t3tools/shared/git";
@@ -136,6 +136,9 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { isNetworkPath } from "@t3tools/shared/path";
 import { setupStageName } from "../../../scripts/lib/worktree-setup-proof.ts";
+import { CrashRecorder } from "./observability/CrashRecorder.ts";
+import { removeTree } from "./process/removeTree.ts";
+import { failNamingFolderHolders } from "./process/windowsFolderHolders.ts";
 
 const decodeCleanupThread = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2AppThreadJson),
@@ -782,6 +785,34 @@ const make = Effect.gen(function* () {
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const sql = yield* SqlClient.SqlClient;
+  // Sweeps share a single worker. Snapshot the step when a write starts, even if the
+  // worker moves on before the recorder's deadline. SQLite has its own execution queue.
+  let currentStep = "idle";
+  const during =
+    (step: string) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          const previous = currentStep;
+          currentStep = step;
+          return previous;
+        }),
+        () => effect,
+        (previous) =>
+          Effect.sync(() => {
+            currentStep = previous;
+          }),
+      );
+  yield* (yield* CrashRecorder).observeDiskWrites(() => {
+    const cleanupStep = currentStep;
+    return (elapsedMs) =>
+      Effect.gen(function* () {
+        const at = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
+        VALUES('disk-write:' || lower(hex(randomblob(16))), 'codeship', 'crash_recorder', 'timeout',
+          'disk_write_stalled', ${at}, json_object('cleanupStep', ${cleanupStep}, 'diskWriteMs', ${elapsedMs}))`;
+      }).pipe(Effect.ignore({ log: true }));
+  });
   const git = yield* GitVcsDriver.GitVcsDriver;
   const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
   const gitManager = yield* GitManager.GitManager;
@@ -2262,6 +2293,23 @@ const make = Effect.gen(function* () {
     requestsOnly: boolean,
     trigger: StorageCleanupReport["trigger"],
   ) {
+    const interrupted = new Set<string>();
+    if (!requestsOnly && (yield* HostProcess.isWindows)) {
+      for (const intent of yield* resumeOrdinaryRemovals(config.stateDir, git.execute)) {
+        interrupted.add(pathKey(intent.worktreePath));
+        entries.push({
+          kind: "worktree",
+          outcome: "kept",
+          reason: "Interrupted removal could not verify the checkout or Git registration",
+          path: intent.worktreePath,
+          projectPath: intent.cwd,
+          threadId: null,
+          threadTitle: null,
+          bytes: null,
+          files: null,
+        });
+      }
+    }
     const leftoverPaths = new Set(
       entries.flatMap((entry) =>
         entry.outcome === "kept" && entry.path ? [pathKey(entry.path)] : [],
@@ -2515,6 +2563,7 @@ const make = Effect.gen(function* () {
       const settings = resolveWorktreeCleanup(serverSettings, thread.projectId);
       const storedPath = path.resolve(thread.worktreePath!);
       const worktreePath = groupPath(thread.worktreePath!);
+      if (interrupted.has(pathKey(worktreePath))) continue;
       if (!hasRequests && (requestsOnly || !worktreeCleanupEnabled(settings))) continue;
       const releaseRoot = hasRequests
         ? yield* (
@@ -3284,9 +3333,10 @@ const make = Effect.gen(function* () {
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
               const admissionHold = yield* beginRemoval;
               if (admissionHold !== null) return keep(admissionHold);
-              yield* fs
-                .remove(worktreePath, { recursive: true })
-                .pipe(Effect.catch(failNamingFolderHolders(worktreePath)));
+              yield* removeTree(worktreePath).pipe(
+                during("removeScratchFolder"),
+                Effect.catch(failNamingFolderHolders(worktreePath)),
+              );
               entries.push({
                 ...entry,
                 outcome: "removed",
@@ -3620,6 +3670,7 @@ const make = Effect.gen(function* () {
             const repository = yield* worktreeRepository(worktreePath);
             const adminDir = yield* worktreeAdminDir(worktreePath);
             const prepareRemoval = prepareLinkedWorktreeRemoval({
+              stateDir: config.stateDir,
               operation: "StorageCleanup.cleanupGit",
               ...(release
                 ? {
@@ -3723,6 +3774,7 @@ const make = Effect.gen(function* () {
               if (removed !== null) return keep(removed);
             } else
               yield* Effect.flatten(prepareRemoval).pipe(
+                during("releaseWorktreeRegistration"),
                 Effect.tapError(() => noteLeftover(adminDir, entry)),
               );
             entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });
@@ -4069,13 +4121,13 @@ const make = Effect.gen(function* () {
       const stat = yield* fs.lstat(target);
       if (stat.type === "SymbolicLink") continue;
       if (deletedKeys.has(entry)) {
-        yield* fs.remove(target, { recursive: true, force: true });
+        yield* removeTree(target, { force: true });
         continue;
       }
       if (logsAfterDays === null) continue;
       const modified = Option.getOrNull(stat.mtime);
       if (modified !== null && modified.getTime() < now - logsAfterDays * DAY_MS) {
-        yield* fs.remove(target, { recursive: true, force: true });
+        yield* removeTree(target, { force: true });
       }
     }
   });
@@ -4096,12 +4148,15 @@ const make = Effect.gen(function* () {
     const entries: StorageCleanupReportEntry[] = [];
     if (!requestsOnly) {
       yield* cleanCheckpointRefs().pipe(
+        during("cleanCheckpointRefs"),
         Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
       );
       yield* cleanThreadGitTraces(now, settings.logsAfterDays).pipe(
+        during("cleanThreadGitTraces"),
         Effect.catch((cause) => Effect.logWarning("git trace2 cleanup failed", { cause })),
       );
       yield* reportLeftovers(entries).pipe(
+        during("reportLeftovers"),
         Effect.catch((error) =>
           Effect.gen(function* () {
             entries.push({
@@ -4129,6 +4184,7 @@ const make = Effect.gen(function* () {
       requestsOnly,
       trigger,
     ).pipe(
+      during("cleanWorktrees"),
       Effect.catch((error) =>
         Effect.gen(function* () {
           entries.push({
@@ -4169,6 +4225,7 @@ const make = Effect.gen(function* () {
       if (requestsOnly || category.days === null) continue;
       const removed = { files: 0, bytes: 0 };
       yield* cleanFiles(category.root, category.days, now, category.kind === "logs", removed).pipe(
+        during(category.kind),
         Effect.map(({ files, bytes }) =>
           entries.push({
             kind: category.kind,
