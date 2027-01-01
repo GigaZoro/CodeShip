@@ -248,6 +248,7 @@ const layerUnusedScheduledTaskStub = Layer.succeed(
     applyShared: () => Effect.die("unused in this test"),
     knownMachineIds: () => Effect.die("unused in this test"),
     claimOccurrence: () => Effect.die("unused in this test"),
+    applyClaimPolicy: () => Effect.die("unused in this test"),
     sharedCopies: () => Effect.die("unused in this test"),
     sharedActivity: () => Effect.die("unused in this test"),
     deleteForThread: () => Effect.die("unused in this test"),

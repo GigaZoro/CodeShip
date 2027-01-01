@@ -33,6 +33,7 @@ import {
 import {
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   OrchestratorMcpCapabilitiesResult,
+  type OrchestratorMcpClaimScheduledTaskOccurrenceInput,
   OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpFailure,
   type OrchestratorMcpListScheduledTasksInput,
@@ -10225,7 +10226,18 @@ describe("OrchestratorMcpService provider resolution", () => {
                   {},
                   {
                     claimOccurrence: (input) =>
-                      Ref.update(claims, (all) => [...all, input]).pipe(Effect.as(input.holder)),
+                      Ref.update(claims, (all) => [...all, input]).pipe(
+                        Effect.as({
+                          holder: input.holder,
+                          ...(input.policyRevision && {
+                            vote: {
+                              policyRevision: input.policyRevision,
+                              incarnation: "voter-1",
+                              grant: 8,
+                            },
+                          }),
+                        }),
+                      ),
                   },
                 ),
               ),
@@ -10238,12 +10250,17 @@ describe("OrchestratorMcpService provider resolution", () => {
               scope: McpInvocationScope,
               holder: EnvironmentId,
               replaces: EnvironmentId | null,
+              underPolicy?: Pick<
+                OrchestratorMcpClaimScheduledTaskOccurrenceInput,
+                "policyRevision" | "grant"
+              >,
             ) =>
               mcp.claimScheduledTaskOccurrence(scope, {
                 scheduledTaskId: existing.id,
                 occurrence: "2026-11-12T07:35:00.000Z",
                 holder,
                 replaces,
+                ...underPolicy,
               });
             const refused = yield* Effect.all([
               claim(client, work, null).pipe(Effect.flip),
@@ -10258,17 +10275,32 @@ describe("OrchestratorMcpService provider resolution", () => {
             assert.deepEqual(yield* claim(peer(cpc), work, cpc), { holder: work });
             // Taking over from another machine tells the service whether this one's last run failed.
             assert.deepEqual(yield* claim(peer(cpc), cpc, work), { holder: cpc });
+            const underPolicy = {
+              policyRevision: { at: "2026-11-12T07:00:00.000Z", environmentId: work },
+              grant: 7,
+            };
+            assert.deepEqual(yield* claim(peer(cpc), work, cpc, underPolicy), {
+              holder: work,
+              vote: {
+                policyRevision: underPolicy.policyRevision,
+                incarnation: "voter-1",
+                grant: 8,
+              },
+            });
             const asked = (holder: EnvironmentId, replaces: EnvironmentId | null) => ({
               taskId: existing.id,
               occurrence: "2026-11-12T07:35:00.000Z",
               holder,
               replaces,
               by: cpc,
+              policyRevision: undefined,
+              grant: undefined,
             });
             assert.deepEqual(yield* Ref.get(claims), [
               { ...asked(cpc, null), lastRunFailed: false },
               { ...asked(work, cpc), lastRunFailed: false },
               { ...asked(cpc, work), lastRunFailed: true },
+              { ...asked(work, cpc), ...underPolicy, lastRunFailed: false },
             ]);
           }),
       );

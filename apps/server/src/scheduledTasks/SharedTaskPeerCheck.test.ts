@@ -136,11 +136,16 @@ const claim = (
     readonly answer: (call: {
       readonly arguments: unknown;
     }) => Effect.Effect<Option.Option<unknown>, OrchestratorMcpFailure>;
+    readonly underPolicy?: Pick<
+      Parameters<SharedTaskPeerCheck.SharedTaskPeerCheck["Service"]["claim"]>[0],
+      "policyRevision" | "grant"
+    >;
   },
 ) =>
   Effect.gen(function* () {
     const service = yield* SharedTaskPeerCheck.SharedTaskPeerCheck;
     return yield* service.claim({
+      ...input.underPolicy,
       taskId: TASK,
       occurrence: SINCE,
       holder: HERE,
@@ -776,6 +781,35 @@ it.effect("a claim records the holder the peer answers with", () =>
       { scheduledTaskId: TASK, occurrence: SINCE, holder: HERE, replaces: null },
     ]);
     expect(result).toEqual({ answered: [{ environmentId: PEER, holder: PEER }], unchecked: [] });
+  }),
+);
+
+it.effect("a claim under a policy names it, and brings back the vote", () =>
+  Effect.gen(function* () {
+    const asked: Array<unknown> = [];
+    const policyRevision = { at: SINCE, environmentId: PEER };
+    const vote = { policyRevision, incarnation: "records-of-peer", grant: 8 };
+    const result = yield* claim({
+      underPolicy: { policyRevision, grant: 7 },
+      answer: (call) => {
+        asked.push(call.arguments);
+        return Effect.succeedSome({ holder: HERE, vote });
+      },
+    });
+    expect(asked).toEqual([
+      {
+        scheduledTaskId: TASK,
+        occurrence: SINCE,
+        holder: HERE,
+        replaces: null,
+        policyRevision,
+        grant: 7,
+      },
+    ]);
+    expect(result).toEqual({
+      answered: [{ environmentId: PEER, holder: HERE, vote }],
+      unchecked: [],
+    });
   }),
 );
 

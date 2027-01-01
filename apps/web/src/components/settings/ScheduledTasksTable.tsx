@@ -245,7 +245,7 @@ function SharedTaskBadge({
             <p>
               {view.oneMachine
                 ? t(
-                    "Each run happens on one machine: the first in the order that is online and finishes it.",
+                    "Each run happens on one online machine: the one with the most free capacity. The order breaks ties.",
                   )
                 : t("Runs on every machine, each on its own schedule.")}
             </p>

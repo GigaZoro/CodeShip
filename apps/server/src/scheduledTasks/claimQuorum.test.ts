@@ -7,6 +7,7 @@ import {
   type ClaimRoster,
   claimRoster,
   holdsQuorum,
+  policyRoster,
 } from "./claimQuorum.ts";
 
 const VPS = EnvironmentId.make("environment-vps");
@@ -186,6 +187,19 @@ describe("three equal votes: both servers and one Mac", () => {
     }
     for (const id of FLEET) expect(canRunWith(THREE_VOTES, new Set([id]))).toBe(false);
     expect(claimDependence(THREE_VOTES).machines.filter((machine) => machine.required)).toEqual([]);
+  });
+
+  it("is what a claim policy names, whatever the task leaves out", () => {
+    const voters = [VPS, VPS2, MAC].map((environmentId) => ({
+      environmentId,
+      incarnation: `records-of-${environmentId}`,
+    }));
+    expect(policyRoster({ voters, runners: [VPS, VPS2] }, [VPS2, PC])).toEqual({
+      order: [VPS],
+      // A machine the task leaves out runs nothing, and its vote still counts.
+      members: [VPS, VPS2, MAC],
+      witness: null,
+    });
   });
 
   it("with both Macs asleep, both servers run it and one alone does not", () => {

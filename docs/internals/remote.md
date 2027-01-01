@@ -332,6 +332,31 @@ ahead of it in the order, never behind, so two machines never hand copies to
 each other, then watches that holder; seeing no other holder, it releases its
 own copy.
 
+A **claim policy** (`ScheduledTaskClaimPolicy`) replaces all of that for one task: it fixes the
+voters, an odd number of at least three with one vote each, and the runners, the only machines that
+may run it. The machine order, the witness and the links then decide nothing, so a machine that is
+often off can be kept out of the decision, and a laptop can vote without ever running the task.
+`OccurrenceClaims.ts` holds the rules:
+
+- Policies travel with the shared copies (`claimPolicies`), also to a machine that keeps no copy of
+  the task, and the highest revision wins. No client or tool writes one yet.
+- A voter answers only a claim that names the revision it holds, and only when both the machine
+  asking and the holder are runners. A machine without the policy, or with another revision, gives
+  no vote, and a claim that names no policy is refused once there is one.
+- An answer is a vote only when it says so (`vote`). The voter commits the claim with a full disk
+  sync first, so a power cut can't take back a vote it gave.
+- Each vote has a number. A machine hands on the vote it names, so a request that arrives late can't
+  move a newer one. A machine also wins only while its own record names it.
+- Every voter has an identity (`incarnation`) that the policy names. It counts its votes both in the
+  database and in `scheduled-task-claim-voter.json` beside it. When the file is ahead, the database
+  was restored to an earlier state and may have lost votes, so the machine takes a new identity. Its
+  votes count again once a newer policy names that one. Restoring the whole state folder takes both
+  back together and can't be noticed: delete the file before starting such a machine.
+- Records are removed 30 days after their run came due, and a claim for an older run is refused. So
+  is one for a run that was due before the voter took its identity.
+- With more than half the voters out of reach, no machine runs the task. A holder that goes silent
+  keeps its run.
+
 Every machine waits its rank times a grace period, asks the machines in the
 order (`list_scheduled_tasks`, which also finds a run started without a claim,
 such as one on an older version), then claims. The check decodes only the

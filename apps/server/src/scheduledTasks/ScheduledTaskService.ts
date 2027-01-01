@@ -47,6 +47,7 @@ import {
   type ScheduledTaskApplySharedInput,
   type ScheduledTaskApplySharedResult,
   ScheduledTaskCapExemption,
+  type ScheduledTaskClaimPolicy,
   scheduledTaskCapExemptionForPeer,
   ScheduledTaskChangedBy,
   ScheduledTaskDelegateProviders,
@@ -146,10 +147,11 @@ import {
 import * as NetworkRecoveryWorker from "../orchestration-v2/NetworkRecoveryWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import { type ClaimRoster, claimRoster, holdsQuorum } from "./claimQuorum.ts";
+import { type ClaimRoster, claimRoster, policyRoster } from "./claimQuorum.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
 import { typedByPersonInClient } from "../orchestration-v2/CommandPolicy.ts";
 import { originalDemandId } from "../orchestration-v2/demandId.ts";
+import * as OccurrenceClaims from "./OccurrenceClaims.ts";
 import * as SharedTaskPeerCheck from "./SharedTaskPeerCheck.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import { intentOfThread, scheduledTaskIntent } from "../peer/ThreadIntent.ts";
@@ -316,8 +318,6 @@ const ONE_MACHINE_SKIP_LOGS = {
       "Skipping a one-machine task run: a machine that may run it follows another claim protocol",
   },
 } as const;
-// Occurrence claims outlive every watch of their occurrence: a slow machine may still ask about one.
-const ONE_MACHINE_CLAIM_RETENTION_MS = 30 * 24 * 60 * MINUTE_MS;
 const WEBHOOK_DELIVERY_RETENTION = 50;
 // A machine that has not pulled shared tasks for this long no longer counts as one they reach.
 const SHARED_PULLER_RETENTION_MS = 30 * 24 * 60 * MINUTE_MS;
@@ -959,22 +959,21 @@ export class ScheduledTaskService extends Context.Service<
       projectId: ProjectId,
     ) => Effect.Effect<ReadonlyArray<EnvironmentId>, ScheduledTaskError>;
     /**
-     * This machine's record of which machine holds one occurrence of a one-machine task. `by`
-     * claims it for itself when free, or from `replaces` when that is another machine whose own
-     * copy agreed first, or this machine that gave the occurrence up or whose run of it failed in
-     * a chat. `by` hands on only a claim it holds here. Returns the holder after the call.
+     * `by` claims an occurrence on this machine's record: a free one, or one of `replaces` when
+     * that machine's own record agreed first, or this one gave it up or its run failed in a chat.
+     * `by` hands on only its own claim. Under a claim policy, only a claim that names it and its
+     * runners is answered, and only one recorded here is a vote.
      */
-    readonly claimOccurrence: (input: {
-      readonly taskId: ScheduledTaskId;
-      /** An ISO time; a fixed time's has no offset and is read in this machine's zone. */
-      readonly occurrence: string;
-      readonly holder: EnvironmentId;
-      readonly replaces: EnvironmentId | null;
-      /** The machine asking. */
-      readonly by: EnvironmentId;
-      /** This machine's last run failed and nobody stopped it. */
-      readonly lastRunFailed?: boolean;
-    }) => Effect.Effect<EnvironmentId, ScheduledTaskError>;
+    readonly claimOccurrence: (
+      input: OccurrenceClaims.OccurrenceClaim,
+    ) => Effect.Effect<OccurrenceClaims.OccurrenceClaimAnswer, ScheduledTaskError>;
+    /**
+     * Stores a task's claim policy from a linked machine, whether or not this machine has the task:
+     * false when it knows this revision or a newer one.
+     */
+    readonly applyClaimPolicy: (
+      policy: ScheduledTaskClaimPolicy,
+    ) => Effect.Effect<boolean, ScheduledTaskError>;
     /** Brings this machine's copy of a shared task up to a newer revision; an older one changes nothing. */
     readonly applyShared: (
       input: ScheduledTaskApplySharedInput,
@@ -1075,11 +1074,6 @@ interface OneMachineWatch {
   readonly environmentId: EnvironmentId;
   /** Its run ended unfinished, and this machine waits for nearer machines to take over. */
   readonly ended: boolean;
-}
-
-interface OneMachinePlan extends ClaimRoster {
-  /** Where this machine stands in `order`; its length when the task leaves this machine out. */
-  readonly rank: number;
 }
 
 type NextRunTask = Pick<ScheduledTask, "enabled" | "schedule"> &
@@ -1606,24 +1600,10 @@ export const layer = Layer.effect(
         yield* sql`ALTER TABLE scheduled_task_one_machine_decision ADD COLUMN ${sql(column)} TEXT`;
       }
     }
-    // Which machine holds an occurrence of a one-machine task. Every machine keeps a copy, so one
-    // that cannot reach the holder still learns of it from the others.
-    yield* sql`
-      CREATE TABLE IF NOT EXISTS scheduled_task_occurrence_claims (
-        task_id TEXT NOT NULL,
-        occurrence_at TEXT NOT NULL,
-        holder_environment_id TEXT NOT NULL,
-        claimed_at TEXT NOT NULL,
-        offered_at TEXT,
-        PRIMARY KEY (task_id, occurrence_at)
-      )
-    `;
-    const claimColumns = (yield* sql<{
-      name: string;
-    }>`PRAGMA table_info(scheduled_task_occurrence_claims)`).map((column) => column.name);
-    if (!claimColumns.includes("offered_at")) {
-      yield* sql`ALTER TABLE scheduled_task_occurrence_claims ADD COLUMN offered_at TEXT`;
-    }
+    const occurrenceClaims = yield* OccurrenceClaims.make({
+      here: hereEnvironmentId,
+      askPeers: peerCheck.claim,
+    });
     // The latest time a fixed-time run came due while an update drained; it holds the occurrence at
     // or before then. The install restarts the server, so the hold outlives the drain and the run
     // starts after it however late. It lasts while the task's next_run_at is next_run_at: a check a
@@ -2712,13 +2692,14 @@ export const layer = Layer.effect(
     if (heldAtStart === null) yield* restoreFleetPausedTasks;
     yield* Ref.set(fleetHeldSince, heldAtStart);
 
+    // Its occurrence claims stay until they expire: this machine may still vote on a task that now
+    // leaves it out, and a vote it forgot could be given twice.
     const deleteLocalRows = (id: ScheduledTaskId) =>
       sql`DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ${id}`.pipe(
         Effect.andThen(sql`DELETE FROM scheduled_task_sidebar WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_default_model WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_shared WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_one_machine_decision WHERE task_id = ${id}`),
-        Effect.andThen(sql`DELETE FROM scheduled_task_occurrence_claims WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_catch_up WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_drain_holds WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_run_conditions WHERE task_id = ${id}`),
@@ -4254,9 +4235,6 @@ export const layer = Layer.effect(
             details: { startedAt: checked.startedAt, check: checked.check },
           };
 
-    // For a run that ended before any chat could start: another machine may take the occurrence over
-    // until this one claims it again. The claim stays, since a deleted one would let a machine win
-    // while its own copy, which every takeover trusts, still names this machine.
     const offerFiredOccurrence = (
       taskId: ScheduledTaskId,
       fire: ScheduledFire | undefined,
@@ -4264,19 +4242,7 @@ export const layer = Layer.effect(
     ) =>
       fire?.oneMachineSlot === undefined
         ? Effect.void
-        : sql`
-            UPDATE scheduled_task_occurrence_claims SET offered_at = ${iso(now)}
-            WHERE task_id = ${taskId}
-              AND occurrence_at = ${iso(DateTime.makeUnsafe(Date.parse(fire.oneMachineSlot)))}
-              AND holder_environment_id = ${hereEnvironmentId}
-          `.pipe(
-            Effect.mapError((cause) =>
-              taskError("Could not offer the scheduled task run to other machines.", {
-                taskId,
-                cause,
-              }),
-            ),
-          );
+        : occurrenceClaims.offer(taskId, fire.oneMachineSlot, now);
 
     // Nothing ran, so the run columns stay. The skip's record, its claim and the schedule change
     // together, and only while `unmoved` still holds.
@@ -5430,11 +5396,25 @@ export const layer = Layer.effect(
         ? Math.min(schedule.everyMs / 2, ONE_MACHINE_WINDOW_CAP_MS)
         : ONE_MACHINE_WINDOW_CAP_MS;
 
-    // Where this machine stands in the project's order. Joining an order that lacks this machine
-    // stores it, and the change reaches the other machines like any order edit.
+    const placedIn = (
+      roster: ClaimRoster,
+      policy: ScheduledTaskClaimPolicy | null,
+    ): OccurrenceClaims.OneMachinePlan => {
+      const index = roster.order.indexOf(hereEnvironmentId);
+      return { ...roster, policy, rank: index === -1 ? roster.order.length : index };
+    };
+
+    // Where this machine stands in the task's claim policy, or without one in the project's order.
+    // Joining an order that lacks this machine stores it, and the change reaches the other machines
+    // like any order edit. A policy is never joined.
     const oneMachinePlan = Effect.fn("ScheduledTaskService.oneMachinePlan")(function* (
+      taskId: ScheduledTaskId,
       sharing: ScheduledTaskSharing,
     ) {
+      const policy = yield* occurrenceClaims.readPolicy(taskId);
+      if (policy !== null) {
+        return placedIn(policyRoster(policy, sharing.excludedEnvironmentIds), policy);
+      }
       const key = scheduledTaskSharedProjectKey(sharing.project);
       const linked = yield* peerCheck.linkedEnvironmentIds;
       const roster = yield* sql.withTransaction(
@@ -5460,18 +5440,14 @@ export const layer = Layer.effect(
           return roster;
         }),
       );
-      const index = roster.order.indexOf(hereEnvironmentId);
-      return {
-        ...roster,
-        rank: index === -1 ? roster.order.length : index,
-      } satisfies OneMachinePlan;
+      return placedIn(roster, null);
     });
 
     // How many machines go before this one. The machine with the most free seats goes first, so a
     // run lands on an idle laptop rather than the busy server (AB#9763); a machine that did not
     // answer goes last. The stored order breaks ties and still decides who keeps a contested claim.
     const oneMachineWaitRank = Effect.fn("ScheduledTaskService.oneMachineWaitRank")(function* (
-      plan: OneMachinePlan,
+      plan: OccurrenceClaims.OneMachinePlan,
     ) {
       const seatShares = Option.isSome(repoConcurrencyAdmission)
         ? repoConcurrencyAdmission.value.seatShares
@@ -5664,193 +5640,6 @@ export const layer = Layer.effect(
         ),
       );
 
-    // A takeover changes the holder's own copy first, so every other copy may trust it; that copy
-    // agrees only while this machine offers the occurrence, once it left it to others, or once its
-    // run failed after reaching a chat. Age never counts: a run being claimed or started looks idle
-    // to watchers, and one cut off while starting may have started its chat.
-    const claimOccurrence: ScheduledTaskService["Service"]["claimOccurrence"] = Effect.fn(
-      "ScheduledTaskService.claimOccurrence",
-    )(function* (input) {
-      const occurrenceMs = Date.parse(input.occurrence);
-      if (!Number.isFinite(occurrenceMs)) {
-        return yield* taskError("The occurrence is not a valid time.", { taskId: input.taskId });
-      }
-      const handingOn = input.holder !== input.by;
-      if (handingOn && input.replaces !== input.by) {
-        return yield* taskError("A machine may only claim a run for itself or hand on its own.", {
-          taskId: input.taskId,
-        });
-      }
-      const occurrence = iso(DateTime.makeUnsafe(occurrenceMs));
-      const now = yield* DateTime.now;
-      const nowMs = DateTime.toEpochMillis(now);
-      const takenFromHere = input.replaces === hereEnvironmentId && input.by !== hereEnvironmentId;
-      const agrees = !takenFromHere
-        ? Effect.succeed(true)
-        : sql<{ readonly gave_up: number; readonly failed_in_chat: number }>`
-            SELECT
-              EXISTS (
-                SELECT 1 FROM scheduled_task_occurrence_claims
-                WHERE task_id = ${input.taskId} AND occurrence_at = ${occurrence}
-                  AND holder_environment_id = ${hereEnvironmentId} AND offered_at IS NOT NULL
-              ) OR EXISTS (
-                SELECT 1 FROM scheduled_task_runs r
-                WHERE r.task_id = ${input.taskId} AND r.scheduled_for = ${occurrence}
-                  AND r.outcome = 'skipped'
-                  AND r.skip_reason IN (
-                    'unconfirmed', 'ran_elsewhere', 'outcome_unknown', 'other_version'
-                  )
-              ) AS gave_up,
-              COALESCE((
-                SELECT scheduled_for = ${occurrence} AND thread_id IS NOT NULL
-                FROM scheduled_task_runs
-                WHERE task_id = ${input.taskId} AND outcome <> 'skipped'
-                ORDER BY started_at DESC, run_id DESC LIMIT 1
-              ), 0) AS failed_in_chat
-          `.pipe(
-            Effect.map(
-              ([row]) =>
-                row !== undefined &&
-                (row.gave_up === 1 || (input.lastRunFailed === true && row.failed_in_chat === 1)),
-            ),
-          );
-      const [row] = yield* sql
-        .withTransaction(
-          agrees.pipe(
-            Effect.flatMap((agreed) =>
-              handingOn
-                ? sql`
-                UPDATE scheduled_task_occurrence_claims
-                SET holder_environment_id = ${input.holder}, claimed_at = ${iso(now)},
-                  offered_at = NULL
-                WHERE task_id = ${input.taskId} AND occurrence_at = ${occurrence}
-                  AND holder_environment_id = ${input.by}
-              `
-                : sql`
-                INSERT INTO scheduled_task_occurrence_claims
-                  (task_id, occurrence_at, holder_environment_id, claimed_at)
-                VALUES (${input.taskId}, ${occurrence}, ${input.holder}, ${iso(now)})
-                ON CONFLICT (task_id, occurrence_at) DO UPDATE SET
-                  holder_environment_id = excluded.holder_environment_id,
-                  claimed_at = excluded.claimed_at,
-                  offered_at = NULL
-                WHERE holder_environment_id = excluded.holder_environment_id
-                  OR (holder_environment_id = ${input.replaces} AND ${agreed ? 1 : 0} = 1)
-              `,
-            ),
-            Effect.andThen(sql`
-              DELETE FROM scheduled_task_occurrence_claims
-              WHERE claimed_at < ${iso(DateTime.makeUnsafe(nowMs - ONE_MACHINE_CLAIM_RETENTION_MS))}
-            `),
-            Effect.andThen(sql<{ readonly holder_environment_id: EnvironmentId }>`
-              SELECT holder_environment_id FROM scheduled_task_occurrence_claims
-              WHERE task_id = ${input.taskId} AND occurrence_at = ${occurrence}
-            `),
-          ),
-        )
-        .pipe(
-          Effect.mapError((cause) =>
-            taskError("Could not record who holds the scheduled task run.", {
-              taskId: input.taskId,
-              cause,
-            }),
-          ),
-        );
-      if (row === undefined) {
-        return yield* taskError(
-          handingOn
-            ? "This machine holds no claim on that run to hand on."
-            : "That run is too old to claim.",
-          { taskId: input.taskId },
-        );
-      }
-      return row.holder_environment_id;
-    });
-
-    // Gives up this machine's own claim, so a machine that reaches a quorum may take it.
-    const releaseOccurrence = (taskId: ScheduledTaskId, occurrence: string) =>
-      sql`
-        DELETE FROM scheduled_task_occurrence_claims
-        WHERE task_id = ${taskId} AND occurrence_at = ${iso(DateTime.makeUnsafe(Date.parse(occurrence)))}
-          AND holder_environment_id = ${hereEnvironmentId}
-      `.pipe(
-        Effect.mapError((cause) =>
-          taskError("Could not release the scheduled task run.", { taskId, cause }),
-        ),
-      );
-
-    // Claims an occurrence on this machine's copy and the members', taking it from `replaces` only
-    // once that machine's own copy agreed. `holder` is this machine only with a quorum of copies;
-    // otherwise the machine to watch, or null when it saw none. Without a quorum it hands what it
-    // took to a holder ahead of it, never behind, so two machines never hand to each other.
-    const claimOneMachineOccurrence = Effect.fn("ScheduledTaskService.claimOneMachineOccurrence")(
-      function* (
-        taskId: ScheduledTaskId,
-        occurrence: string,
-        plan: OneMachinePlan,
-        replaces: EnvironmentId | null,
-      ) {
-        const here = hereEnvironmentId;
-        const unchecked: Array<ScheduledTaskOneMachineDecision["unchecked"][number]> = [];
-        const held = new Set<EnvironmentId>();
-        const others: Array<EnvironmentId> = [];
-        if (replaces !== null) {
-          const consent = yield* peerCheck.claim({
-            taskId,
-            occurrence,
-            holder: here,
-            replaces,
-            peers: [replaces],
-          });
-          unchecked.push(...consent.unchecked);
-          const agreed = consent.answered[0]?.holder;
-          if (agreed !== here) return { holder: agreed ?? replaces, unchecked };
-          held.add(replaces);
-        }
-        const local = yield* claimOccurrence({
-          taskId,
-          occurrence,
-          holder: here,
-          replaces,
-          by: here,
-        });
-        if (local === here) held.add(here);
-        else others.push(local);
-        const answer = yield* peerCheck.claim({
-          taskId,
-          occurrence,
-          holder: here,
-          replaces,
-          peers: plan.members.filter((id) => id !== here && id !== replaces),
-        });
-        unchecked.push(...answer.unchecked);
-        for (const peer of answer.answered) {
-          if (peer.holder === here) held.add(peer.environmentId);
-          else others.push(peer.holder);
-        }
-        if (holdsQuorum(plan, held)) return { holder: here, unchecked };
-        const placeOf = (id: EnvironmentId) => {
-          const index = plan.order.indexOf(id);
-          return index === -1 ? plan.order.length : index;
-        };
-        const holder = others.toSorted((a, b) => placeOf(a) - placeOf(b))[0];
-        if (holder === undefined) {
-          yield* releaseOccurrence(taskId, occurrence);
-          return { holder: null, unchecked };
-        }
-        if (placeOf(holder) < plan.rank) {
-          if (held.has(here)) {
-            yield* claimOccurrence({ taskId, occurrence, holder, replaces: here, by: here });
-          }
-          const gaveTo = [...held].filter((id) => id !== here);
-          if (gaveTo.length > 0) {
-            yield* peerCheck.claim({ taskId, occurrence, holder, replaces: here, peers: gaveTo });
-          }
-        }
-        return { holder, unchecked };
-      },
-    );
-
     // One occurrence of a task that runs on one machine: wait for this machine's turn, then claim
     // it unless a machine ahead already has it. A machine runs it only with a quorum of the
     // members' claim copies, so machines that can't reach each other never both run it.
@@ -5868,7 +5657,7 @@ export const layer = Layer.effect(
         const catchingUp = resumed ? deferral.catchUp : catchUp;
         const windowMs = oneMachineWindowMs(task.schedule);
         const graceMs = Math.min(ONE_MACHINE_GRACE_CAP_MS, windowMs / 2);
-        const plan = yield* oneMachinePlan(sharing);
+        const plan = yield* oneMachinePlan(task.id, sharing);
         const shared = { ...task, shared: sharing };
         const occurrenceDueMs = resumed
           ? deferral.occurrenceDueMs
@@ -6047,7 +5836,7 @@ export const layer = Layer.effect(
           if (yield* skippedForMemoryBeforeCheck(shared, fire)) return;
           if (yield* skippedForUsage(shared, fire)) return;
           if (shared.runCondition == null && (yield* skippedForRepoCapacity(shared, fire))) return;
-          const claim = yield* claimOneMachineOccurrence(task.id, slot, plan, replaces);
+          const claim = yield* occurrenceClaims.claimRound(task.id, slot, plan, replaces);
           yield* logUnchecked(claim.unchecked);
           if (claim.holder !== null && claim.holder !== hereEnvironmentId) {
             // A machine already judged ended needs no second wait for the machines before this one.
@@ -6719,6 +6508,7 @@ export const layer = Layer.effect(
         sharedDeletions: readSharedDeletions,
         peerLinks: peerCheck.linkStatus,
         projectMachineOrders: readMachineOrders,
+        claimPolicies: occurrenceClaims.policies,
         timeZone: Effect.sync(() => DateTime.zoneToString(DateTime.zoneMakeLocal())),
         fleetPausedSince: Ref.get(fleetHeldSince),
       }).pipe(Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })));
@@ -6826,6 +6616,8 @@ export const layer = Layer.effect(
           projectMachineOrders: (yield* readMachineOrders).filter((order) =>
             projectKeys.has(scheduledTaskSharedProjectKey(order.project)),
           ),
+          // All of them: a machine that only votes keeps no copy, and the next one learns from it.
+          claimPolicies: yield* occurrenceClaims.policies,
         };
       },
       Effect.mapError((cause) => taskError("Could not read the shared schedule tasks.", { cause })),
@@ -9612,7 +9404,8 @@ export const layer = Layer.effect(
       sharedCopies,
       sharedActivity,
       knownMachineIds,
-      claimOccurrence,
+      claimOccurrence: occurrenceClaims.claim,
+      applyClaimPolicy: occurrenceClaims.applyPolicy,
       deleteForThread,
       reportRunResult,
       moveThreadTasks,

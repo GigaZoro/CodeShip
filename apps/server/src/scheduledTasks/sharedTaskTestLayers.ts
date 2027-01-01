@@ -8,6 +8,7 @@ import * as Stream from "effect/Stream";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as ClaimVoterFile from "./ClaimVoterFile.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
 import * as PromptFileReader from "./PromptFileReader.ts";
 import type { ScheduledTaskService } from "./ScheduledTaskService.ts";
@@ -86,6 +87,7 @@ export const layerSharedTaskIdentities = (
     peerCheck,
     runConditionCheck,
     promptFiles,
+    ClaimVoterFile.layerMemory,
     IdAllocator.layer,
     Layer.mock(ServerEnvironment.ServerEnvironmentIdentity)({
       getEnvironmentId: Effect.succeed(HERE_ENVIRONMENT_ID),

@@ -1,5 +1,8 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { defaultScheduledTaskMachineOrder } from "@t3tools/contracts/scheduledTask";
+import {
+  defaultScheduledTaskMachineOrder,
+  type ScheduledTaskClaimPolicy,
+} from "@t3tools/contracts/scheduledTask";
 
 /** Who may run a one-machine task's occurrences, and who keeps the claims that decide it. */
 export interface ClaimRoster {
@@ -42,6 +45,16 @@ export const claimRoster = (input: {
     joinedOrder,
   };
 };
+
+/** The roster of a task with a claim policy: what is linked, online or in the order plays no part. */
+export const policyRoster = (
+  policy: Pick<ScheduledTaskClaimPolicy, "voters" | "runners">,
+  excluded: ReadonlyArray<EnvironmentId>,
+): ClaimRoster => ({
+  order: policy.runners.filter((id) => !excluded.includes(id)),
+  members: policy.voters.map((voter) => voter.environmentId),
+  witness: null,
+});
 
 // An order an older version stored may repeat a machine; each machine votes once.
 const claimVotes = ({ members, witness }: Pick<ClaimRoster, "members" | "witness">) =>

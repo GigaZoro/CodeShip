@@ -11,14 +11,14 @@ import { WS_METHODS } from "@t3tools/contracts/wsMethods";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 
-import { claimDependence, claimRoster } from "../scheduledTasks/claimQuorum.ts";
+import { claimDependence, claimRoster, policyRoster } from "../scheduledTasks/claimQuorum.ts";
 import * as RunningServer from "./runningServer.ts";
 
 /** What each one-machine task's runs depend on, as the server at `here` counts its votes. */
 export const machineDependence = (
   here: PeerLinkName,
   links: ReadonlyArray<PeerLinkName>,
-  list: Pick<ScheduledTaskListResult, "projectMachineOrders" | "peerLinks"> & {
+  list: Pick<ScheduledTaskListResult, "projectMachineOrders" | "peerLinks" | "claimPolicies"> & {
     readonly tasks: ReadonlyArray<Pick<ScheduledTask, "id" | "title" | "enabled" | "shared">>;
   },
 ) => {
@@ -30,6 +30,7 @@ export const machineDependence = (
   const orders = new Map(
     list.projectMachineOrders?.map((row) => [scheduledTaskSharedProjectKey(row.project), row]),
   );
+  const policies = new Map(list.claimPolicies?.map((policy) => [policy.taskId, policy]));
   return {
     machine: named(here.environmentId),
     // Only these are claimed: a task of this machine, or of every machine, runs without a vote.
@@ -37,12 +38,19 @@ export const machineDependence = (
       const { shared } = task;
       if (shared?.runOn !== "one") return [];
       const stored = orders.get(scheduledTaskSharedProjectKey(shared.project));
-      const roster = claimRoster({
-        here: here.environmentId,
-        linked: list.peerLinks?.links.map((link) => link.environmentId) ?? [],
-        stored: { order: stored?.order ?? [], witness: scheduledTaskMachineOrderWitness(stored) },
-        excluded: shared.excludedEnvironmentIds,
-      });
+      const policy = policies.get(task.id);
+      const roster =
+        policy === undefined
+          ? claimRoster({
+              here: here.environmentId,
+              linked: list.peerLinks?.links.map((link) => link.environmentId) ?? [],
+              stored: {
+                order: stored?.order ?? [],
+                witness: scheduledTaskMachineOrderWitness(stored),
+              },
+              excluded: shared.excludedEnvironmentIds,
+            })
+          : { ...policyRoster(policy, shared.excludedEnvironmentIds), joinedOrder: null };
       const { cases, machines } = claimDependence(roster);
       return [
         {

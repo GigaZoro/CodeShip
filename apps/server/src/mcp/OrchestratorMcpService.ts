@@ -4208,13 +4208,15 @@ const make = Effect.gen(function* () {
                   ),
                 )).tasks.find((candidate) => candidate.id === input.scheduledTaskId);
         const lastRun = task === undefined ? null : yield* lastRunOf(task);
-        const holder = yield* scheduledTasks
+        return yield* scheduledTasks
           .claimOccurrence({
             taskId: input.scheduledTaskId,
             occurrence: input.occurrence,
             holder: input.holder,
             replaces: input.replaces,
             by: caller,
+            policyRevision: input.policyRevision,
+            grant: input.grant,
             lastRunFailed: lastRun?.outcome === "failed" && lastRun.stopped !== true,
           })
           .pipe(
@@ -4225,7 +4227,6 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-        return { holder };
       },
     ),
     reportScheduledRun: Effect.fn("OrchestratorMcpService.reportScheduledRun")(

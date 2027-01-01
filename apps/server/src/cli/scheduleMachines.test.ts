@@ -53,6 +53,7 @@ vi.mock("../auth/EnvironmentAuth.ts", async (importOriginal) => {
 
 const machine = (id: string, label: string) => ({ environmentId: EnvironmentId.make(id), label });
 const VPS = machine("environment-vps", "VPS");
+const VPS2 = machine("environment-vps-2", "VPS 2");
 const MAC = machine("environment-mac", "MacBook");
 const PC = machine("environment-pc", "PC");
 const revision = { at: "2026-12-31T00:00:00.000Z", environmentId: VPS.environmentId };
@@ -159,6 +160,35 @@ Cleanup  [paused]
       expect(output).toContain("MacBook is not in the project's machine order.");
       // A linked machine without a name here still shows up as a voter.
       expect(output).toMatch(/environment-pc +runs it, 1 vote, decides 2 of 4 cases/);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("counts a claim policy's voters, not the machine order's", () =>
+    Effect.gen(function* () {
+      const run = yield* fixture();
+      const doctor = task("Doctor", { runOn: "one" });
+      const runners = [VPS.environmentId, VPS2.environmentId];
+      const voters = [...runners, MAC.environmentId].map((environmentId) => ({
+        environmentId,
+        incarnation: `records-of-${environmentId}`,
+      }));
+      using _request = vi.spyOn(ScheduleMachines, "request").mockReturnValue(
+        Effect.succeed(
+          ScheduleMachines.machineDependence(MAC, [VPS, VPS2, PC], {
+            tasks: [doctor],
+            claimPolicies: [{ taskId: doctor.id, voters, runners, revision }],
+            peerLinks: { enabled: true, links: [link(VPS), link(VPS2), link(PC)] },
+          }),
+        ) as never,
+      );
+      yield* run();
+      const output = (yield* TestConsole.logLines).join("\n");
+      expect(output).not.toContain("is not in the project's machine order");
+      expect(output.slice(output.indexOf("\nDoctor"))).toBe(`
+Doctor
+  VPS      runs it, 1 vote, decides 2 of 4 cases
+  VPS 2    runs it, 1 vote, decides 2 of 4 cases
+  MacBook  only votes, 1 vote, decides 2 of 4 cases`);
     }).pipe(Effect.scoped),
   );
 

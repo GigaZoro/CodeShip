@@ -80,6 +80,7 @@ import * as ThreadFolderService from "./ThreadFolderService.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as ClaimVoterFile from "../scheduledTasks/ClaimVoterFile.ts";
 import * as RunConditionCheck from "../scheduledTasks/RunConditionCheck.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as PromptFileReader from "../scheduledTasks/PromptFileReader.ts";
@@ -380,6 +381,7 @@ const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
       layerManagedProjectFoldersProvided,
       layerSecretRequestsProvided,
       PromptFileReader.layer.pipe(Layer.provide(GitVcsDriver.layer)),
+      ClaimVoterFile.layer,
       IdAllocator.layer,
     ).pipe(Layer.provideMerge(layerProjectService)),
   ),

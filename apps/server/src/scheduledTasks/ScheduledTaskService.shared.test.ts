@@ -1,6 +1,11 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
-import { ProjectId, type ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  EnvironmentId,
+  ProjectId,
+  type ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
@@ -1372,6 +1377,9 @@ it.effect("reports a shared check in progress until its skip is recorded at comp
   }),
 );
 
+/** The name a linked machine votes by. */
+const recordsOf = (environmentId: string) => `records-of-${environmentId}`;
+
 // The task is due one hour after NOW. A list of answers is given out in turn, the last one
 // repeating. Peers record claims as a real copy would: one gives its own claim away only
 // when it is in `failed`, its run of the occurrence having failed.
@@ -1450,7 +1458,18 @@ const runScenario = <A, E>(
                   (held !== environmentId || failedThere.has(environmentId));
                 const holder = held === undefined || takesOver ? input.holder : held;
                 next.set(environmentId, holder);
-                answer.answered.push({ environmentId, holder: holder as never });
+                answer.answered.push({
+                  environmentId,
+                  holder: holder as never,
+                  ...(input.policyRevision !== undefined &&
+                    holder === input.holder && {
+                      vote: {
+                        policyRevision: input.policyRevision,
+                        incarnation: recordsOf(environmentId),
+                        grant: 1,
+                      },
+                    }),
+                });
               }
               return [answer, next];
             }),
@@ -1670,7 +1689,7 @@ it.effect(
               replaces: null,
               by: OTHER as never,
             }),
-          ).toBe(HERE_ENVIRONMENT_ID);
+          ).toEqual({ holder: HERE_ENVIRONMENT_ID });
         }),
       { type: "fixed_time", timeOfDay: `${two(dueLocal.hour)}:${two(dueLocal.minute)}` },
     ),
@@ -2097,6 +2116,138 @@ it.effect.each([
   ),
 );
 
+/** Fixes who votes on the shared task and who runs it, as the policy arrives from a linked machine. */
+const fixVoters = Effect.fn("test.fixVoters")(function* (
+  { service, sql }: Pick<Parameters<Parameters<typeof runScenario>[2]>[0], "service" | "sql">,
+  voters: ReadonlyArray<string>,
+  runners: ReadonlyArray<string>,
+) {
+  const [here] = yield* sql<{ readonly incarnation: string }>`
+    SELECT incarnation FROM scheduled_task_claim_voter
+  `;
+  const policy = {
+    taskId: "scheduled-task:shared" as ScheduledTaskId,
+    voters: voters.map((id) => ({
+      environmentId: EnvironmentId.make(id),
+      incarnation: id === HERE_ENVIRONMENT_ID ? here!.incarnation : recordsOf(id),
+    })),
+    runners: runners.map((id) => EnvironmentId.make(id)),
+    revision: { at: WITNESS_REVISION, environmentId: EnvironmentId.make(OTHER) },
+  };
+  expect(yield* service.applyClaimPolicy(policy)).toBe(true);
+  return policy;
+});
+
+// This machine is the second server. The PC leads the project's order, and its copy would decide
+// half of these cases under the order's own vote.
+it.effect.each([
+  { name: "every machine is on", off: [], runs: true },
+  { name: "only the PC is off", off: [PC], runs: true },
+  { name: "the PC and the other server are off", off: [PC, VPS], runs: true },
+  { name: "the PC and the Mac are off", off: [PC, MAC], runs: true },
+  { name: "only the PC is on", off: [VPS, MAC], runs: false },
+])("with fixed voters, the PC and the order decide nothing when $name", ({ off, runs }) =>
+  runScenario([PC, VPS, HERE_ENVIRONMENT_ID, MAC], unreachable(...off), (scenario) =>
+    Effect.gen(function* () {
+      const fixed = [VPS, HERE_ENVIRONMENT_ID, MAC];
+      yield* fixVoters(scenario, fixed, fixed);
+      yield* Ref.set(scenario.peerCopies, new Map(off.map((id) => [id, UNREACHABLE] as const)));
+      // Second of the runners: one turn to wait, with no place for the PC.
+      yield* fireWhenDue(scenario);
+      expect(yield* nextRunAtOf(scenario.sql)).toBe(iso(DUE + 5 * MINUTE_MS));
+      yield* scenario.service.applyShared(
+        order(WITNESS_REVISION, [PC, MAC, VPS, HERE_ENVIRONMENT_ID], { type: "none" }, PC),
+      );
+      yield* scenario.tick(DUE + 5 * MINUTE_MS + 1_000);
+      yield* runs ? Queue.take(scenario.launches) : scenario.settled;
+
+      expect(yield* Queue.size(scenario.launches)).toBe(0);
+      expect(yield* claimsOf(scenario.sql)).toEqual(
+        runs ? [{ occurrence_at: iso(DUE), holder_environment_id: HERE_ENVIRONMENT_ID }] : [],
+      );
+      expect((yield* taskOf(scenario.service))?.lastOneMachineDecision?.unconfirmed).toBe(
+        runs ? undefined : true,
+      );
+      const copies = yield* Ref.get(scenario.peerCopies);
+      expect(copies.get(PC)).toBe(off.includes(PC) ? UNREACHABLE : undefined);
+      for (const call of yield* Ref.get(scenario.peerCalls)) expect(call.peers).not.toContain(PC);
+    }),
+  ),
+);
+
+it.effect("with fixed voters, a machine that only votes runs nothing and claims nothing", () =>
+  Effect.gen(function* () {
+    const checks = yield* Ref.make(0);
+    yield* runScenario(
+      [HERE_ENVIRONMENT_ID, VPS, PC],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          yield* fixVoters(scenario, [VPS, PC, HERE_ENVIRONMENT_ID], [VPS, PC]);
+          yield* fireWhenDue(scenario);
+          // It waits for both runners, then leaves the slot to them.
+          expect(yield* nextRunAtOf(scenario.sql)).toBe(iso(DUE + 10 * MINUTE_MS));
+          yield* fireWhenDue(scenario);
+          expect(yield* nextRunAtOf(scenario.sql)).toBe(iso(DUE + HOUR_MS));
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+          expect(yield* Ref.get(checks)).toBe(0);
+          expect(yield* Ref.get(scenario.peerClaims)).toEqual([]);
+          expect(yield* claimsOf(scenario.sql)).toEqual([]);
+          const { runs } = yield* scenario.service.listRuns({
+            id: "scheduled-task:shared" as ScheduledTaskId,
+          });
+          expect(runs).toMatchObject([
+            { outcome: "skipped", skipReason: "unconfirmed", ranOn: null, scheduledFor: iso(DUE) },
+          ]);
+        }),
+      { type: "interval", everyMs: HOUR_MS },
+      checks,
+    );
+  }),
+);
+
+it.effect("with fixed voters, a machine the task now leaves out keeps the votes it gave", () =>
+  runScenario([VPS, HERE_ENVIRONMENT_ID, MAC], NO_RUN_THERE, ({ service, sql }) =>
+    Effect.gen(function* () {
+      const fixed = [VPS, HERE_ENVIRONMENT_ID, MAC];
+      const { taskId, revision } = yield* fixVoters({ service, sql }, fixed, [VPS, MAC]);
+      const claimBy = (id: string) =>
+        service.claimOccurrence({
+          taskId,
+          occurrence: iso(DUE),
+          holder: EnvironmentId.make(id),
+          replaces: null,
+          by: EnvironmentId.make(id),
+          policyRevision: revision,
+        });
+      expect((yield* claimBy(VPS)).vote?.grant).toBe(1);
+      yield* service.applyShared(
+        copy("2026-09-10T00:00:00.000Z", { runOn: "one" }, [HERE_ENVIRONMENT_ID]),
+      );
+      expect(yield* taskOf(service)).toBeUndefined();
+      expect(yield* claimBy(MAC)).toEqual({ holder: VPS });
+    }),
+  ),
+);
+
+it.effect("lists claim policies, and passes them on to every machine that pulls shared tasks", () =>
+  runScenario([VPS, HERE_ENVIRONMENT_ID, MAC], NO_RUN_THERE, ({ service, sql }) =>
+    Effect.gen(function* () {
+      const fixed = [VPS, HERE_ENVIRONMENT_ID, MAC];
+      const policy = yield* fixVoters({ service, sql }, fixed, [VPS]);
+      // The task leaves this voter out, so only the policy reaches it.
+      yield* service.upsert(
+        upsertInput({ shared: { excludedEnvironmentIds: [MAC], runOn: "one" } }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      expect((yield* service.list()).claimPolicies).toEqual([policy]);
+      const pulled = yield* service.sharedCopies(EnvironmentId.make(MAC), { recordPuller: false });
+      expect(pulled.claimPolicies).toEqual([policy]);
+      expect(pulled.tasks).toEqual([]);
+    }),
+  ),
+);
+
 // The other side of a split that cuts off the first machine, which runs nothing on its own.
 it.effect(
   "with the first machine down, the next one runs once the third machine's copy makes a majority",
@@ -2373,7 +2524,7 @@ it.effect.each([
                 replaces: HERE_ENVIRONMENT_ID,
                 by: OTHER as never,
               }),
-            ).toBe(OTHER);
+            ).toEqual({ holder: OTHER });
             expect(yield* Ref.get(checks)).toBe(1);
             expect(yield* Queue.size(scenario.launches)).toBe(0);
           }),
@@ -2411,7 +2562,7 @@ it.effect("a machine short of memory still runs a task's check, which settles th
               replaces: HERE_ENVIRONMENT_ID,
               by: OTHER as never,
             }),
-          ).toBe(HERE_ENVIRONMENT_ID);
+          ).toEqual({ holder: HERE_ENVIRONMENT_ID });
           expect(yield* Queue.size(scenario.launches)).toBe(0);
         }),
       { type: "interval", everyMs: HOUR_MS },
@@ -2483,7 +2634,7 @@ it.effect(
                 replaces: HERE_ENVIRONMENT_ID,
                 by: OTHER as never,
               }),
-            ).toBe(OTHER);
+            ).toEqual({ holder: OTHER });
           }),
         { type: "interval", everyMs: MINUTE_MS },
         checks,
@@ -2563,13 +2714,15 @@ it.effect.each([
             const retryAt = Date.parse((yield* nextRunAtOf(scenario.sql))!);
             expect(retryAt - Date.parse(runs[0]!.completedAt!)).toBe(retryMs);
             const claim = (replaces: typeof HERE_ENVIRONMENT_ID | null) =>
-              scenario.service.claimOccurrence({
-                taskId: SHARED_TASK_ID,
-                occurrence: iso(DUE),
-                holder: OTHER as never,
-                replaces,
-                by: OTHER as never,
-              });
+              scenario.service
+                .claimOccurrence({
+                  taskId: SHARED_TASK_ID,
+                  occurrence: iso(DUE),
+                  holder: OTHER as never,
+                  replaces,
+                  by: OTHER as never,
+                })
+                .pipe(Effect.map(({ holder }) => holder));
             // A free copy here would let OTHER win while its own copy still names this machine,
             // which could then take the occurrence back from it and run it too.
             expect(yield* claim(null)).toBe(HERE_ENVIRONMENT_ID);
@@ -2608,7 +2761,7 @@ it.effect("a refused machine leaves the occurrence to the one that took it over 
               replaces: HERE_ENVIRONMENT_ID,
               by: OTHER as never,
             }),
-          ).toBe(OTHER);
+          ).toEqual({ holder: OTHER });
           yield* Ref.set(scenario.peerCopies, new Map([[OTHER, OTHER]]));
 
           yield* Ref.set(refuses, false);
@@ -2674,13 +2827,15 @@ it.effect("a skip recorded before this machine claimed the occurrence keeps its 
       yield* scenario.settled;
       yield* TestClock.adjust("1 minute");
       const claim = (holder: string, replaces: string | null) =>
-        scenario.service.claimOccurrence({
-          taskId: SHARED_TASK_ID,
-          occurrence: iso(DUE),
-          holder: holder as never,
-          replaces: replaces as never,
-          by: holder as never,
-        });
+        scenario.service
+          .claimOccurrence({
+            taskId: SHARED_TASK_ID,
+            occurrence: iso(DUE),
+            holder: holder as never,
+            replaces: replaces as never,
+            by: holder as never,
+          })
+          .pipe(Effect.map(({ holder }) => holder));
       yield* claim(HERE_ENVIRONMENT_ID, null);
       expect(yield* claim(OTHER, HERE_ENVIRONMENT_ID)).toBe(HERE_ENVIRONMENT_ID);
     }),
@@ -2923,7 +3078,7 @@ it.effect.each([
                 replaces: null as never,
                 by: OTHER as never,
               }),
-            ).toBe(OTHER);
+            ).toEqual({ holder: OTHER });
           }),
         undefined,
         undefined,
@@ -3198,14 +3353,16 @@ it.effect(
           const claimAt =
             (occurrence: number) =>
             (holder: string, replaces: string | null, by: string, lastRunFailed?: boolean) =>
-              service.claimOccurrence({
-                taskId,
-                occurrence: iso(occurrence),
-                holder: holder as never,
-                replaces: replaces as never,
-                by: by as never,
-                ...(lastRunFailed === undefined ? {} : { lastRunFailed }),
-              });
+              service
+                .claimOccurrence({
+                  taskId,
+                  occurrence: iso(occurrence),
+                  holder: holder as never,
+                  replaces: replaces as never,
+                  by: by as never,
+                  ...(lastRunFailed === undefined ? {} : { lastRunFailed }),
+                })
+                .pipe(Effect.map(({ holder }) => holder));
           const claim = claimAt(DUE);
           const claimNext = claimAt(DUE + HOUR_MS);
           const recordRun = (
@@ -4309,7 +4466,7 @@ it.effect.each(["no_work", "machine_full", "older_retry"] as const)(
             expect(yield* Ref.get(checks)).toBe(1);
             expect(admissions).toEqual(outcome === "skip" ? [] : [1]);
             expect(yield* Queue.size(scenario.launches)).toBe(0);
-            const holder = yield* scenario.service.claimOccurrence({
+            const { holder } = yield* scenario.service.claimOccurrence({
               taskId: SHARED_TASK_ID,
               occurrence: iso(NOW + MINUTE_MS),
               holder: OTHER as never,
@@ -4644,6 +4801,23 @@ describe("one-machine tasks go first to the machine with the most free seats (AB
       }),
     );
   });
+
+  it.effect(
+    "with fixed voters, a machine that is no runner keeps no place however idle it is",
+    () => {
+      const admission = seatAdmission(3 / 9, [[PC, 0]]);
+      return scenarioWith([PC, VPS, HERE_ENVIRONMENT_ID, MAC], admission, (scenario) =>
+        Effect.gen(function* () {
+          const fixed = [VPS, HERE_ENVIRONMENT_ID, MAC];
+          yield* fixVoters(scenario, fixed, fixed);
+          yield* scenario.tick(DUE + 1_000);
+          yield* Queue.take(scenario.launches);
+          const copies = yield* Ref.get(scenario.peerCopies);
+          expect([...copies.keys()].toSorted()).toEqual([MAC, VPS]);
+        }),
+      );
+    },
+  );
 
   it.effect("machines with equal seat shares keep the stored order", () => {
     const admission = seatAdmission(0, [[OTHER, 0]]);

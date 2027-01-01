@@ -686,7 +686,7 @@ it.effect(
             by: other,
             lastRunFailed: true,
           }),
-        ).toBe(other);
+        ).toEqual({ holder: other });
       }),
     ),
 );

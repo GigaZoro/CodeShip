@@ -1593,7 +1593,7 @@ function TaskForm({
                 >
                   <Text className="text-sm text-foreground-muted">
                     {t(
-                      "Order for {project}, used by all its one-machine tasks. The first machine that's online runs each run; the next one runs it if the first is offline or its run fails.",
+                      "Order for {project}, used by all its one-machine tasks. It breaks ties when machines have equal free capacity. If a machine's run fails, another one may take it over.",
                       { project: draftProject?.title ?? t("this project") },
                     )}
                   </Text>

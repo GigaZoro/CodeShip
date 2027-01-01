@@ -336,6 +336,8 @@ it.effect("keeps previously published tool inputs available", () =>
           "requireReviewSetup",
           ...work,
         ]);
+      } else if (name === "t3_claim_scheduled_task_occurrence") {
+        publishedSchema = withoutOptionalFields(inputSchema, ["policyRevision", "grant"]);
       } else if (name === "create_threads") {
         publishedSchema = withoutOptionalFields(inputSchema, ["capPriority", "scopeKey", ...work]);
         const threads = publishedSchema.properties.threads as { items: PublishedInput };

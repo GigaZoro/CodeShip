@@ -8,7 +8,9 @@ import {
 import type { PeerLinkError } from "@t3tools/contracts/peerLink";
 import {
   SCHEDULED_TASK_CLAIM_PROTOCOL,
+  type ScheduledTaskClaimVote,
   ScheduledTaskNoWorkSkip,
+  type ScheduledTaskSharedRevision,
 } from "@t3tools/contracts/scheduledTask";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -112,10 +114,14 @@ export interface PeerCheckResult {
 }
 
 export interface PeerClaimResult {
-  /** The machines that answered, in the order asked, with the holder each one records after the call. */
+  /**
+   * The machines that answered, in the order asked, with the holder each one records after the call
+   * and, under a claim policy, the vote it gave.
+   */
   readonly answered: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly holder: EnvironmentId;
+    readonly vote?: ScheduledTaskClaimVote | undefined;
   }>;
   /** Machines that could not be asked, and why. */
   readonly unchecked: ReadonlyArray<{
@@ -169,6 +175,9 @@ export class SharedTaskPeerCheck extends Context.Service<
       readonly occurrence: string;
       readonly holder: EnvironmentId;
       readonly replaces: EnvironmentId | null;
+      /** The claim policy its votes are counted by, and the grant it hands on. */
+      readonly policyRevision?: ScheduledTaskSharedRevision | undefined;
+      readonly grant?: number | undefined;
       readonly peers: ReadonlyArray<EnvironmentId>;
     }) => Effect.Effect<PeerClaimResult>;
     /** The peers not confirmed to follow a claim protocol that counts the witness. */
@@ -527,6 +536,9 @@ const make = Effect.gen(function* () {
               occurrence: input.occurrence,
               holder: input.holder,
               replaces: input.replaces,
+              // Never ignorable: a version that does not know policies must refuse such a claim.
+              ...(input.policyRevision && { policyRevision: input.policyRevision }),
+              ...(input.grant !== undefined && { grant: input.grant }),
             },
             limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
             success: OrchestratorMcpClaimScheduledTaskOccurrenceResult,
@@ -538,7 +550,7 @@ const make = Effect.gen(function* () {
                 ? { environmentId, reason: "It did not answer in time." }
                 : Option.isNone(answer.value)
                   ? { environmentId, reason: "It does not offer the scheduled-task claim tool." }
-                  : { environmentId, holder: answer.value.value.holder },
+                  : { environmentId, ...answer.value.value },
             ),
             Effect.catch((error) => Effect.succeed({ environmentId, reason: error.message })),
           );

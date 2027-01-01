@@ -7488,8 +7488,8 @@ const catalog: MessageCatalog = {
     "Кожен запит запускає цей запит до агента. Використовуйте {{body.path}}, {{headers.name}}, {{query.name}}, {{body}} або {{request}} у запиті; до агента потрапляє лише те, що ви назвали.",
   "Each run continues this conversation, in its workspace and with its current model.":
     "Кожен запуск продовжує цю розмову в її робочому просторі та з її поточною моделлю.",
-  "Each run happens on one machine: the first in the order that is online and finishes it.":
-    "Кожен запуск відбувається на одному комп’ютері: першому за порядком, що в мережі й виконує його.",
+  "Each run happens on one online machine: the one with the most free capacity. The order breaks ties.":
+    "Кожен запуск відбувається на одному комп’ютері в мережі: на тому, де найбільше вільних ресурсів. Якщо порівну, вирішує порядок.",
   "Each run starts a fresh session in this thread, without earlier runs' context.":
     "Кожен запуск починає новий сеанс у цьому чаті без контексту попередніх запусків.",
   "Each run starts a new thread with the workspace and model below.":
@@ -12343,8 +12343,8 @@ const catalog: MessageCatalog = {
   "Or use your own credentials": "Або використайте власні облікові дані",
   "or, update manually using": "або оновіть вручну за допомогою",
   Orange: "Помаранчевий",
-  "Order for {project}, used by all its one-machine tasks. The first machine that's online runs each run; the next one runs it if the first is offline or its run fails.":
-    "Порядок для {project}, спільний для всіх його завдань на одному комп’ютері. Кожен запуск виконує перший комп’ютер у мережі; наступний виконує його, якщо перший не в мережі або запуск на ньому не вдався.",
+  "Order for {project}, used by all its one-machine tasks. It breaks ties when machines have equal free capacity. If a machine's run fails, another one may take it over.":
+    "Порядок для {project}, спільний для всіх його завдань на одному комп’ютері. Він вирішує, коли вільних ресурсів порівну. Якщо запуск на одному комп’ютері не вдався, його може перебрати інший.",
   "Order: {machines}": "Порядок: {machines}",
   organization: "організація",
   Organization: "Організація",

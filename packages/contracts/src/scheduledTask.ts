@@ -673,6 +673,60 @@ export function scheduledTaskMachineOrderWitness(
   return witness != null && order?.order.includes(witness) === true ? witness : null;
 }
 
+/** A voter's own name for its records; one whose records went back in time takes a new one. */
+export const ScheduledTaskClaimVoterIncarnation = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(64),
+);
+
+const unique = (ids: ReadonlyArray<string>) => new Set(ids).size === ids.length;
+
+/**
+ * Who decides and who runs one one-machine task, in place of its project's order, witness and
+ * links. More than half the voters decide an occurrence, whichever other machines are off. Synced
+ * like a machine order; each machine counts only its own copy, and a revision has one content.
+ */
+export const ScheduledTaskClaimPolicy = Schema.Struct({
+  taskId: ScheduledTaskId,
+  /** One vote each. An odd number, so no tie needs a machine that breaks it. */
+  voters: Schema.Array(
+    Schema.Struct({
+      environmentId: EnvironmentId,
+      /** Its votes count only while it still has the records this names. */
+      incarnation: ScheduledTaskClaimVoterIncarnation,
+    }),
+  ).check(
+    Schema.makeFilter(
+      (voters) =>
+        (voters.length >= 3 &&
+          voters.length % 2 === 1 &&
+          unique(voters.map((voter) => voter.environmentId))) ||
+        "A claim policy needs an odd number of different voters, at least three.",
+    ),
+  ),
+  /** The only machines that may run it. The first of two that compete for an occurrence keeps it. */
+  runners: Schema.Array(EnvironmentId).check(
+    Schema.makeFilter(
+      (runners) =>
+        (runners.length > 0 && unique(runners)) ||
+        "A claim policy needs at least one runner, each named once.",
+    ),
+  ),
+  revision: ScheduledTaskSharedRevision,
+});
+export type ScheduledTaskClaimPolicy = typeof ScheduledTaskClaimPolicy.Type;
+
+/** The number of a claim among all a voter ever recorded under its incarnation. */
+export const ScheduledTaskClaimGrant = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
+
+/** What makes a claim answer a vote: the policy revision the machine checked, and as which voter. */
+export const ScheduledTaskClaimVote = Schema.Struct({
+  policyRevision: ScheduledTaskSharedRevision,
+  incarnation: ScheduledTaskClaimVoterIncarnation,
+  /** Which of the voter's recorded claims this is: a later hand-over moves this one only. */
+  grant: ScheduledTaskClaimGrant,
+});
+export type ScheduledTaskClaimVote = typeof ScheduledTaskClaimVote.Type;
+
 /** How this machine last settled an occurrence of a one-machine task. */
 export const ScheduledTaskOneMachineDecision = Schema.Struct({
   at: IsoDateTime,
@@ -902,6 +956,8 @@ export const ScheduledTaskListResult = Schema.Struct({
   /** Shared tasks this machine deleted or unshared. Absent from servers without sharing. */
   sharedDeletions: Schema.optional(Schema.Array(ScheduledTaskSharedDeletion)),
   projectMachineOrders: Schema.optional(Schema.Array(ScheduledTaskProjectMachineOrder)),
+  /** The tasks with fixed voters and runners, which their project's machine order does not decide. */
+  claimPolicies: Schema.optional(Schema.Array(ScheduledTaskClaimPolicy)),
   /** This machine's links, so clients can warn about one-machine tasks it cannot check. */
   peerLinks: Schema.optional(
     Schema.Struct({

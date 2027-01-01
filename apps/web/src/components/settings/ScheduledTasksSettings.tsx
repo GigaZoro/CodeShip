@@ -2183,7 +2183,7 @@ function ScheduledTaskEditorForm({
                 <p className="text-sm text-muted-foreground">
                   {draft.sharedRunOn === "one"
                     ? t(
-                        "Order for {project}, used by all its one-machine tasks. The first machine that's online runs each run; the next one runs it if the first is offline or its run fails.",
+                        "Order for {project}, used by all its one-machine tasks. It breaks ties when machines have equal free capacity. If a machine's run fails, another one may take it over.",
                         { project: selectedProject?.title ?? t("this project") },
                       )
                     : t(

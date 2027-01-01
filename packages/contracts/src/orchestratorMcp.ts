@@ -32,6 +32,9 @@ import {
   RUN_CONDITION_FAILING_STREAK,
   ScheduledTaskCapExemption,
   ScheduledTaskChangedBy,
+  ScheduledTaskClaimGrant,
+  ScheduledTaskClaimPolicy,
+  ScheduledTaskClaimVote,
   ScheduledTaskDescription,
   ScheduledTaskGroupLabel,
   ScheduledTaskFailingCheck,
@@ -49,6 +52,7 @@ import {
   ScheduledTaskSchedule,
   ScheduledTaskSharedCopy,
   ScheduledTaskSharedDeletion,
+  ScheduledTaskSharedRevision,
   ScheduledTaskUpsertSchedule,
 } from "./scheduledTask.ts";
 import { ScheduledTaskPlacement } from "./settingsPrimitives.ts";
@@ -1855,6 +1859,8 @@ export const OrchestratorMcpSharedScheduledTasksResult = Schema.Struct({
   tasks: Schema.Array(ScheduledTaskSharedCopy),
   deletions: Schema.Array(ScheduledTaskSharedDeletion),
   projectMachineOrders: Schema.Array(ScheduledTaskProjectMachineOrder),
+  /** Also for a machine that keeps no copy of the task and only votes. Absent: none, or an older version. */
+  claimPolicies: Schema.optional(Schema.Array(ScheduledTaskClaimPolicy)),
 });
 export type OrchestratorMcpSharedScheduledTasksResult =
   typeof OrchestratorMcpSharedScheduledTasksResult.Type;
@@ -1870,13 +1876,19 @@ export const OrchestratorMcpClaimScheduledTaskOccurrenceInput = Schema.Struct({
   occurrence: OrchestratorMcpScheduledOccurrence,
   holder: EnvironmentId,
   replaces: Schema.NullOr(EnvironmentId),
+  /** The claim policy the caller counts votes by; absent for a task without one. */
+  policyRevision: Schema.optional(ScheduledTaskSharedRevision),
+  /** The caller's claim that it hands on, as the vote named it; a newer one stays. */
+  grant: Schema.optional(ScheduledTaskClaimGrant),
 });
 export type OrchestratorMcpClaimScheduledTaskOccurrenceInput =
   typeof OrchestratorMcpClaimScheduledTaskOccurrenceInput.Type;
 
-/** The machine that holds the occurrence after the call. */
 export const OrchestratorMcpClaimScheduledTaskOccurrenceResult = Schema.Struct({
+  /** The machine that holds the occurrence after the call. */
   holder: EnvironmentId,
+  /** Present for a task with a claim policy, where an answer without it is no vote. */
+  vote: Schema.optional(ScheduledTaskClaimVote),
 });
 export type OrchestratorMcpClaimScheduledTaskOccurrenceResult =
   typeof OrchestratorMcpClaimScheduledTaskOccurrenceResult.Type;

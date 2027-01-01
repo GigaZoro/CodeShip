@@ -8,7 +8,7 @@
   "git_config": { "core.hooksPath": ".vite-hooks", "gc.pruneExpire": "1.day.ago" },
   "$ignore_local": ".claude/settings.local.json is Claude Code's own per-checkout list of commands a person approved in a chat. It holds nothing to share, so it stays local.",
   "ignore_local": [".claude/settings.local.json"],
-  "$automation_order": "\"one\" runs each occurrence on the first machine that is up, in automation_order among the eligible machines, with Zoro-VPS as the always-on quorum witness (automation_witness). Each task's settings exclude the job machine (CPC-Andri-KOK38): the job machine is linked to the MacBook, so a shared task's copy reaches it, and personal projects never run there.",
+  "$automation_order": "\"one\" runs each occurrence at most once, on the eligible machine with the largest share of its implementation seats free; automation_order breaks ties. Zoro-VPS is the always-on quorum witness (automation_witness), so its vote counts twice. A machine that claims an occurrence and then goes silent keeps it. Each task's settings exclude the job machine (CPC-Andri-KOK38): the job machine is linked to the MacBook, so a shared task's copy reaches it, and personal projects never run there.",
   "automation_order": ["Zoro-VPS", "Luffy-VPS", "Zoro-PC", "MacBook-Pro-Andrii"],
   "automation_witness": "Zoro-VPS",
   "automations": {

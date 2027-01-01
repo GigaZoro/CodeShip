@@ -1,7 +1,10 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { OrchestratorMcpSharedScheduledTasksResult } from "@t3tools/contracts/orchestratorMcp";
 import type { PeerLink } from "@t3tools/contracts/peerLink";
-import type { ScheduledTaskApplySharedInput } from "@t3tools/contracts/scheduledTask";
+import type {
+  ScheduledTaskApplySharedInput,
+  ScheduledTaskError,
+} from "@t3tools/contracts/scheduledTask";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -44,8 +47,8 @@ const make = Effect.gen(function* () {
     peer: EnvironmentId,
     pulled: OrchestratorMcpSharedScheduledTasksResult,
   ) {
-    const apply = (label: string, id: string, input: ScheduledTaskApplySharedInput) =>
-      tasks.applyShared(input).pipe(
+    const report = <A>(label: string, id: string, applied: Effect.Effect<A, ScheduledTaskError>) =>
+      applied.pipe(
         Effect.catch((error) =>
           Effect.logDebug("Could not apply a shared scheduled task", {
             peer,
@@ -55,6 +58,8 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
+    const apply = (label: string, id: string, input: ScheduledTaskApplySharedInput) =>
+      report(label, id, tasks.applyShared(input));
     yield* Effect.forEach(
       pulled.projectMachineOrders,
       (order) =>
@@ -69,6 +74,11 @@ const make = Effect.gen(function* () {
     yield* Effect.forEach(
       pulled.deletions,
       (deletion) => apply("delete", deletion.id, { type: "delete", deletion }),
+      { discard: true },
+    );
+    yield* Effect.forEach(
+      pulled.claimPolicies ?? [],
+      (policy) => report("claimPolicy", policy.taskId, tasks.applyClaimPolicy(policy)),
       { discard: true },
     );
   });

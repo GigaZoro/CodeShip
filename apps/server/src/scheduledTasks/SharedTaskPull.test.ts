@@ -1,9 +1,10 @@
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
 import {
   OrchestratorMcpFailure,
   type OrchestratorMcpSharedScheduledTasksResult,
 } from "@t3tools/contracts/orchestratorMcp";
+import { ScheduledTaskError } from "@t3tools/contracts/scheduledTask";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -20,6 +21,8 @@ import { HERE_ENVIRONMENT_ID, layerSharedTaskIdentities } from "./sharedTaskTest
 const GOOD = EnvironmentId.make("environment-good");
 const DOWN = EnvironmentId.make("environment-down");
 const OLD = EnvironmentId.make("environment-expired");
+
+const REFUSED = ScheduledTaskId.make("scheduled-task:refused");
 
 const link = (environmentId: EnvironmentId, expiresAt: string) =>
   ({ environmentId, expiresAt: DateTime.makeUnsafe(expiresAt) }) as never;
@@ -101,6 +104,12 @@ const pull = (input: {
                   ...applied,
                   request.type === "upsert" ? request.task.title : request.type,
                 ]).pipe(Effect.as({ outcome: "applied" as const })),
+              applyClaimPolicy: ({ taskId }) =>
+                taskId === REFUSED
+                  ? Effect.fail(new ScheduledTaskError({ message: "The disk is full.", taskId }))
+                  : Ref.update(input.applied, (applied) => [...applied, `policy ${taskId}`]).pipe(
+                      Effect.as(true),
+                    ),
             }),
           ),
         ),
@@ -126,6 +135,36 @@ it.effect("pulls each live link with this machine's id and applies what it retur
       supportsDrainCapExemption: true,
     });
     expect(yield* Ref.get(applied)).toEqual(["Good"]);
+  }),
+);
+
+it.effect("applies each claim policy, also for a task it gets no copy of", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-09-09T12:00:00.000Z"));
+    const calls = yield* Ref.make<ReadonlyArray<{ environmentId: string; arguments: unknown }>>([]);
+    const applied = yield* Ref.make<ReadonlyArray<string>>([]);
+    const policy = (taskId: ScheduledTaskId) => ({
+      taskId,
+      voters: [GOOD, DOWN, OLD].map((environmentId) => ({ environmentId, incarnation: "records" })),
+      runners: [GOOD],
+      revision: { at: "2026-09-10T00:00:00.000Z", environmentId: GOOD },
+    });
+    yield* pull({
+      answers: {
+        [GOOD]: {
+          tasks: [],
+          deletions: [],
+          projectMachineOrders: [],
+          claimPolicies: [
+            policy(REFUSED),
+            policy(ScheduledTaskId.make("scheduled-task:only-votes-here")),
+          ],
+        },
+      },
+      calls,
+      applied,
+    });
+    expect(yield* Ref.get(applied)).toEqual(["policy scheduled-task:only-votes-here"]);
   }),
 );
 
