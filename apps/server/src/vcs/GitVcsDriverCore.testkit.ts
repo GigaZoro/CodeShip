@@ -346,6 +346,10 @@ export const gitHasReftable =
 export const gitHasAttrSource =
   Number(gitMajor) > 2 || (Number(gitMajor) === 2 && Number(gitMinor) >= 40);
 
+export const gitHasMonitor = NodeChildProcess.execFileSync("git", ["version", "--build-options"], {
+  encoding: "utf8",
+}).includes("fsmonitor--daemon");
+
 export const gitWithStdin = (
   cwd: string,
   args: ReadonlyArray<string>,

@@ -397,7 +397,6 @@ export const make = Effect.gen(function* () {
         args: ["clone", ...cloneArgs],
         // The failed result has Git's own shapes of its messages, which an error does not carry.
         allowNonZeroExit: true,
-        tracesErrors: true,
         // The deadline is applied below so a timeout is reported as one, not as git's last line.
         timeoutMs: null,
         // Buffered output is unused and progress can be huge; cap it while retaining line callbacks.

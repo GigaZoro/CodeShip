@@ -28,18 +28,15 @@ const GIT_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   "--attr-source",
 ]);
 
-/** The words after `git` from the subcommand on, past global options such as `-C repo`. */
-export function gitSubcommandWords(args: ReadonlyArray<string>): ReadonlyArray<string> {
+/** The subcommand in the words after `git`, past global options such as `-C repo`. */
+export function gitSubcommand(args: ReadonlyArray<string>): string | undefined {
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (GIT_VALUE_OPTIONS.has(arg)) index += 1;
-    else if (!arg.startsWith("-")) return args.slice(index);
+    else if (!arg.startsWith("-")) return arg;
   }
-  return [];
+  return undefined;
 }
-
-export const gitSubcommand = (args: ReadonlyArray<string>): string | undefined =>
-  gitSubcommandWords(args)[0];
 
 /** Give Git before 2.36 the same record separators as worktree list --porcelain -z. */
 export const normalizeLegacyWorktreeList = (stdout: string): string =>

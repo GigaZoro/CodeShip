@@ -831,6 +831,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
           // On Windows, reading .git/config while another Git replaces it kills the command.
           if (unreadableConfigs === 0) {
             unreadableConfigs += 1;
+            if (ChildProcess.isStandardCommand(command)) writeTrace(command);
             return makeUnreadableConfigHandle();
           }
           configWriters += 1;
@@ -1388,20 +1389,16 @@ it.layer(layerTest)("Git worktree creation", (it) => {
   );
 
   it.effect.each([
-    ["repeats a worktree add whose child died reading a config another git was replacing", "\n"],
-    [
-      "does not repeat a worktree add whose hook printed that after a progress update",
-      "\nHook progress 25%\r",
-    ],
-  ] as const)("%s", ([, separator]) =>
+    ["repeats a worktree add whose child died reading a config another git was replacing", false],
+    ["does not repeat a worktree add that died so and left its folder behind", true],
+  ] as const)("%s", ([, leavesFolder]) =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();
       const { initialBranch } = yield* initRepoWithCommit(cwd);
       const worktreePath = NodePath.join(yield* makeTmpDir("git-worktrees-"), "config");
-      const leavesFolder = separator !== "\n";
       const { driver, worktreeAdds } = yield* raceOnce(
         isWorktreeAdd,
-        `Preparing worktree (checking out 'feature/config')${separator}${unreadableConfigMessage}`,
+        `Preparing worktree (checking out 'feature/config')\n${unreadableConfigMessage}`,
         leavesFolder ? Effect.sync(() => NodeFS.mkdirSync(worktreePath)) : Effect.void,
       );
 

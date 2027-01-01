@@ -57,7 +57,6 @@ import {
   gitHasReftable,
   withGitFileProtocol,
   commitInitialRepo,
-  makeUnreadableConfigHandle,
 } from "./GitVcsDriverCore.testkit.ts";
 
 import * as NodePath from "node:path";
@@ -5664,35 +5663,80 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       return { ...repo, approve: driver.pushHooks(repo.cwd), push };
     });
 
+    // Git cannot open a folder as its config, as it cannot open the file while it is being replaced.
+    // `git config` then still answers, without the hooks of that file.
     it.effect.each([
-      ["the hooks directory", "--git-path"],
-      ["the configured hooks", "--get-regexp"],
-    ] as const)(
-      "reads %s again when another git was replacing the config, before a push and an approval",
-      ([, read]) =>
-        Effect.gen(function* () {
-          const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
-          const clash = { next: false, count: 0 };
-          const repo = yield* hookedRepoToPush({
-            fileSystem: yield* FileSystem.FileSystem,
-            spawner: ChildProcessSpawner.make((command) => {
-              if (!clash.next || !ChildProcess.isStandardCommand(command))
-                return delegate.spawn(command);
-              if (!command.args.includes(read)) return delegate.spawn(command);
-              clash.next = false;
-              clash.count += 1;
-              return Effect.succeed(makeUnreadableConfigHandle());
-            }),
+      ["the hooks directory", "--git-path", []],
+      ["the configured hooks", "--null", []],
+      ["the configured hooks beside those of the user", "--null", ["mine"]],
+    ] as const)("reads %s again when another git was replacing the config", ([, read, mine]) =>
+      Effect.gen(function* () {
+        const { cwd } = yield* repoToPush();
+        yield* git(cwd, ["config", "hook.checks.command", "true"]);
+        yield* git(cwd, ["config", "hook.checks.event", "pre-push"]);
+        const userConfig = NodePath.join(yield* makeTmpDir("git-config-user-"), "config");
+        NodeFS.writeFileSync(
+          userConfig,
+          mine.map((name) => `[hook "${name}"]\n\tcommand = true\n\tevent = pre-push\n`).join(""),
+        );
+        const config = NodePath.join(cwd, ".git", "config");
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        let replacesConfig = false;
+        let clashes = 0;
+        let lastEnv: object = {};
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command)) return delegate.spawn(command);
+          lastEnv = command.options.env ?? {};
+          if (!replacesConfig || !command.args.includes(read)) return delegate.spawn(command);
+          replacesConfig = false;
+          clashes += 1;
+          NodeFS.renameSync(config, `${config}.saved`);
+          NodeFS.mkdirSync(config);
+          const putBack = Effect.sync(() => {
+            NodeFS.rmdirSync(config);
+            NodeFS.renameSync(`${config}.saved`, config);
           });
+          return Effect.map(delegate.spawn(command), (handle) =>
+            ChildProcessSpawner.makeHandle({
+              ...handle,
+              exitCode: Effect.ensuring(handle.exitCode, putBack),
+            }),
+          );
+        });
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const env = { ...(yield* HostProcess.Environment), GIT_CONFIG_GLOBAL: userConfig };
+        const whileReplaced = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          Effect.suspend(() => {
+            replacesConfig = true;
+            return effect;
+          }).pipe(Effect.provideService(HostProcess.Environment, env));
+        const under = (policy: GitVcsDriver.RepositoryHooksPolicy) =>
+          Effect.provideService(GitVcsDriver.RepositoryHooks, policy);
 
-          clash.next = true;
-          assert.isNotNull(yield* repo.approve);
-          clash.next = true;
-          assert.deepInclude(yield* repo.push, { status: "pushed" });
+        const approved = yield* whileReplaced(driver.pushHooks(cwd));
+        assert.sameMembers(approved?.commands.map(({ name }) => name) ?? [], ["checks", ...mine]);
+        const { digest } = approved!;
+        assert.deepInclude(
+          yield* whileReplaced(
+            driver.pushCurrentBranch(cwd, null).pipe(under({ _tag: "approved-push", digest })),
+          ),
+          { status: "pushed" },
+        );
+        assert.equal(clashes, 2);
+        if (read !== "--null") return;
 
-          assert.equal(clash.count, 2);
-          assert.equal(repo.hooksRun(), "pre-push\n");
-        }),
+        const commit = {
+          operation: "test.commit",
+          cwd,
+          args: ["commit", "--allow-empty", "-m", "x"],
+        };
+        yield* whileReplaced(driver.execute(commit).pipe(under({ _tag: "none" })));
+        assert.equal(clashes, 3);
+        for (const name of ["checks", ...mine])
+          assert.include(Object.values(lastEnv), `hook.${name}.enabled`);
+      }),
     );
 
     /** What is left of the per-push hook directories once a push has ended. */
