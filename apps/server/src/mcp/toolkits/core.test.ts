@@ -4284,6 +4284,7 @@ const withCapabilitiesMachine = <A, E, R>(
               return [{ threadId: activeImplThreadId, projectId, worktreePath: "/wt/impl" }];
             }),
           getOpenCommandTasks: Effect.succeed([]),
+          getRepoCapacityWorktrees: () => Effect.succeed([]),
           getThread: () =>
             Effect.succeed({
               projectId,

@@ -441,6 +441,9 @@ const clientLaunchHarness = (input: {
           parentThreadId: ThreadId.make("thread:landing"),
         })),
       ) as never,
+      getRepoCapacityWorktrees: () => Effect.succeed([]),
+      getThread: (threadId) =>
+        Effect.fail(new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId })),
       ...input.projections,
     }),
     Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
@@ -3940,6 +3943,7 @@ it.effect(
               })),
             ),
           getOpenCommandTasks: Effect.succeed([]),
+          getRepoCapacityWorktrees: () => Effect.succeed([]),
           countThreadsWithHeldResults: () => Effect.succeed(0),
           getBlockedResultValidationStates: () => Effect.succeed(new Map()),
           getThread: (threadId) => {

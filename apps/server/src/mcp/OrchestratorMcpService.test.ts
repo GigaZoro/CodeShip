@@ -15319,6 +15319,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               cwd: "/wt/impl",
             },
           ]),
+          getRepoCapacityWorktrees: () => Effect.succeed([]),
           getThread: (threadId) =>
             Effect.succeed({
               projectId,
@@ -15689,6 +15690,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getActiveTurnWorkspaces: () => Effect.succeed([]),
                 getOpenCommandTasks: Effect.succeed([]),
+                getRepoCapacityWorktrees: () => Effect.succeed([]),
                 getRunUserMessages: () =>
                   Effect.succeed(
                     input.personRequested === true
@@ -16056,6 +16058,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                 : Layer.mock(ProjectionStore.ProjectionStoreV2)({
                     getActiveTurnWorkspaces: () => Effect.succeed([]),
                     getOpenCommandTasks: Effect.succeed([]),
+                    getRepoCapacityWorktrees: () => Effect.succeed([]),
                     getRunUserMessages: () =>
                       Effect.succeed([
                         {
@@ -16429,6 +16432,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                 })),
               ),
             getOpenCommandTasks: Effect.succeed([]),
+            getRepoCapacityWorktrees: () => Effect.succeed([]),
             countThreadsWithHeldResults: () => Effect.succeed(0),
             getBlockedResultValidationStates: () => Effect.succeed(new Map()),
             getThread: (threadId) => {

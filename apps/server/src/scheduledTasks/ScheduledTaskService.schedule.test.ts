@@ -4196,6 +4196,7 @@ it.effect.each([
               ),
             ),
           getOpenCommandTasks: Effect.succeed([]),
+          getRepoCapacityWorktrees: () => Effect.succeed([]),
           countThreadsWithHeldResults: () => Effect.succeed(0),
           getBlockedResultValidationStates: () => Effect.succeed(new Map()),
           getThread: (threadId) => {
