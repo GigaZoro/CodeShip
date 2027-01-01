@@ -1,6 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off - assertion helper of a plain Node proof script.
 import * as NodeAssert from "node:assert/strict";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
 import * as Struct from "effect/Struct";
+
+type RunStatus = OrchestrationV2Run["status"];
 
 /** What a cleanup pass leaves of each scenario's release request. */
 const OUTCOMES = {
@@ -54,3 +60,39 @@ export const assertReleaseOutcome = (input: {
   );
   return !kept;
 };
+
+/** The parts of a thread projection that say how its last run ended. */
+interface EndedChat {
+  readonly thread: { readonly id: string };
+  readonly runs: ReadonlyArray<{ readonly id: string; readonly status: RunStatus }>;
+  readonly turnItems: ReadonlyArray<
+    | {
+        readonly type: "error";
+        readonly runId: string | null;
+        readonly failure: { readonly message: string; readonly detail?: string | undefined };
+      }
+    | { readonly type: Exclude<OrchestrationV2TurnItem["type"], "error"> }
+  >;
+}
+
+/** Checks how the last run of a chat ended. A failure names the chat and gives the run's own errors. */
+export const assertLastRun = (chat: EndedChat, status: RunStatus, phase: string) => {
+  const run = chat.runs.at(-1);
+  const errors = chat.turnItems.flatMap((item) =>
+    item.type === "error" && item.runId === run?.id
+      ? [[item.failure.message, item.failure.detail].filter(Boolean).join(" ")]
+      : [],
+  );
+  NodeAssert.equal(
+    run?.status,
+    status,
+    `While ${phase}, the last run of ${chat.thread.id} ended ${run?.status}, not ${status}: ${errors.join("; ") || "it recorded no error"}`,
+  );
+};
+
+/** The warnings and errors of a server log, without the start-up lines that print its token. */
+export const serverProblems = (log: string) =>
+  log
+    .split(/^(?=\[[\d:.]+\] )/m)
+    .filter((entry) => /^\S+ (?:WARN|ERROR|FATAL) /.test(entry))
+    .join("");

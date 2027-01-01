@@ -40,14 +40,10 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { RpcClient, type RpcClientError, type RpcGroup, RpcSerialization } from "effect/rpc";
+import { RpcClient, RpcSerialization } from "effect/rpc";
 import { Socket } from "effect/socket";
 
 const REPO_ROOT = NodePath.resolve(import.meta.dirname, "../..");
-type EnvironmentRpcClient = RpcClient.RpcClient<
-  RpcGroup.Rpcs<typeof WsRpcGroup>,
-  RpcClientError.RpcClientError
->;
 export const EVAL_INSTANCE = ProviderInstanceId.make("evalbot");
 export const EVAL_MODEL = "eval/scripted";
 
@@ -203,6 +199,55 @@ export const startServerProcess = Effect.fn("environment.startServerProcess")(
   ),
 );
 
+/**
+ * A call that is sent again when the socket drops before its answer. Each call of this client may
+ * run twice: the server answers a command id it has seen from its receipt.
+ */
+const resent =
+  <Payload, A, E extends { readonly _tag: string }, R>(
+    call: (payload: Payload) => Effect.Effect<A, E, R>,
+  ) =>
+  (payload: Payload) =>
+    call(payload).pipe(
+      Effect.retry({
+        while: (error) => error._tag === "RpcClientError",
+        schedule: Schedule.spaced("1 second"),
+        times: 30,
+      }),
+    );
+
+/**
+ * The typed RPC client of the server at `origin`. It signs in with the session token: a WebSocket
+ * ticket expires after five minutes, so a socket that dropped later could not open again.
+ */
+export const connectRpc = Effect.fn("environment.connectRpc")(function* (
+  origin: string,
+  token: string,
+) {
+  // Built into the caller's scope: `Effect.provide` would close the socket once this returns.
+  const protocol = yield* Layer.build(
+    // The app's own limit. A busy runner can hold a reply longer than the default five seconds.
+    RpcClient.layerProtocolSocket({ pingTimeout: "15 seconds" }).pipe(
+      Layer.provide(
+        Socket.layerWebSocket(
+          `${origin.replace(/^http/, "ws")}/ws?orchestrationProtocol=${ORCHESTRATION_PROTOCOL_VERSION}`,
+          { headers: { authorization: `Bearer ${token}` } },
+        ),
+      ),
+      Layer.provide(RpcSerialization.layerJson),
+      Layer.provide(NodeWS.layerWebSocketConstructor),
+    ),
+  );
+  const client = yield* RpcClient.make(WsRpcGroup).pipe(Effect.provideContext(protocol));
+  return {
+    "orchestration.launchThread": resent(client["orchestration.launchThread"]),
+    "orchestration.dispatchCommand": resent(client["orchestration.dispatchCommand"]),
+    "orchestration.getThreadProjection": resent(client["orchestration.getThreadProjection"]),
+    "server.updateSettings": resent(client["server.updateSettings"]),
+    "server.runStorageCleanup": resent(client["server.runStorageCleanup"]),
+  };
+});
+
 /** Starts the server in the caller's scope; the scope's end stops it. */
 export const startEnvironment = Effect.fn("environment.start")(function* (
   input: {
@@ -302,26 +347,7 @@ export const startEnvironment = Effect.fn("environment.start")(function* (
     return projectId;
   });
   const projectId = yield* createProject("acme-app", workspace);
-  const ticket = yield* http
-    .execute(HttpClientRequest.post(`${origin}/api/auth/websocket-ticket`))
-    .pipe(
-      Effect.flatMap(HttpClientResponse.schemaBodyJson(Schema.Struct({ ticket: Schema.String }))),
-    );
-  // Built into the caller's scope: `Effect.provide` would close the socket once `make` returns.
-  const protocol = yield* Layer.build(
-    RpcClient.layerProtocolSocket().pipe(
-      Layer.provide(
-        Socket.layerWebSocket(
-          `${origin.replace(/^http/, "ws")}/ws?orchestrationProtocol=${ORCHESTRATION_PROTOCOL_VERSION}&wsTicket=${encodeURIComponent(ticket.ticket)}`,
-        ),
-      ),
-      Layer.provide(RpcSerialization.layerJson),
-      Layer.provide(NodeWS.layerWebSocketConstructor),
-    ),
-  );
-  const client: EnvironmentRpcClient = yield* RpcClient.make(WsRpcGroup).pipe(
-    Effect.provideContext(protocol),
-  );
+  const client = yield* connectRpc(origin, token);
   const environmentId = EnvironmentId.make(descriptor.environmentId);
 
   const command = Effect.map(uuid, CommandId.make);
@@ -463,10 +489,7 @@ export const startEnvironment = Effect.fn("environment.start")(function* (
       ),
     origin,
     environmentId,
-    releaseClient: (): Pick<
-      EnvironmentRpcClient,
-      "orchestration.launchThread" | "orchestration.dispatchCommand" | "server.runStorageCleanup"
-    > => client,
+    client,
     projectId,
     workspace,
     until,

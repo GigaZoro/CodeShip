@@ -1,21 +1,28 @@
 // @effect-diagnostics nodeBuiltinImport:off - reads the message Node's assert writes.
 import * as NodeUtil from "node:util";
 import { describe, expect, it } from "vite-plus/test";
-import { assertReleaseOutcome, releaseRows } from "./family-release-outcome.ts";
+import {
+  assertLastRun,
+  assertReleaseOutcome,
+  releaseRows,
+  serverProblems,
+} from "./family-release-outcome.ts";
 
 const queued = { path: "/checkout", state: "active", stage: "queued", body: "{}" };
 const rows = releaseRows(queued);
 const released = { row: rows.released, directory: false, registered: false };
 const kept = { row: queued, directory: true, registered: true };
 
-const failure = (input: Parameters<typeof assertReleaseOutcome>[0]) => {
+const thrownBy = (check: () => void) => {
   try {
-    assertReleaseOutcome(input);
+    check();
   } catch (error) {
     return error;
   }
   return undefined;
 };
+const failure = (input: Parameters<typeof assertReleaseOutcome>[0]) =>
+  thrownBy(() => assertReleaseOutcome(input));
 
 describe("assertReleaseOutcome", () => {
   it("releases a settled family whose member's last run failed", () => {
@@ -53,4 +60,72 @@ describe("assertReleaseOutcome", () => {
       code: "ERR_ASSERTION",
     });
   });
+});
+
+describe("assertLastRun", () => {
+  const phase = "resuming the failed checkout";
+  const chat = {
+    thread: { id: "thread-7" },
+    runs: [
+      { id: "run-1", status: "failed" },
+      { id: "run-2", status: "failed" },
+    ],
+    turnItems: [
+      { type: "error", runId: "run-1", failure: { message: "An earlier failure" } },
+      {
+        type: "error",
+        runId: "run-2",
+        failure: { message: "Could not start", detail: "SpawnError EBUSY" },
+      },
+    ],
+  } as const;
+
+  it("passes when the last run ended as expected", () => {
+    expect(thrownBy(() => assertLastRun(chat, "failed", phase))).toBeUndefined();
+  });
+
+  it("says where, which chat and why when the last run ended another way", () => {
+    const error = thrownBy(() => assertLastRun(chat, "completed", phase));
+
+    expect(error).toMatchObject({
+      code: "ERR_ASSERTION",
+      actual: "failed",
+      expected: "completed",
+    });
+    expect(String(error)).toContain(
+      "While resuming the failed checkout, the last run of thread-7 ended failed, not completed: Could not start SpawnError EBUSY",
+    );
+  });
+
+  it("says so when the run recorded no error", () => {
+    const silent = { ...chat, turnItems: [] };
+
+    expect(String(thrownBy(() => assertLastRun(silent, "completed", phase)))).toContain(
+      "it recorded no error",
+    );
+  });
+});
+
+it("keeps only the warnings and errors of a server log, with their details", () => {
+  const log = [
+    "Token: SECRET",
+    "[03:21:48.100] INFO (#1): listening",
+    "[03:21:48.202] ERROR (#2): provider-turn-start.failed",
+    "  {",
+    "    code: 'workspace_missing'",
+    "  }",
+    "[03:21:48.300] WARN (#3): process start was slow",
+    "",
+  ].join("\n");
+
+  expect(serverProblems(log)).toBe(
+    [
+      "[03:21:48.202] ERROR (#2): provider-turn-start.failed",
+      "  {",
+      "    code: 'workspace_missing'",
+      "  }",
+      "[03:21:48.300] WARN (#3): process start was slow",
+      "",
+    ].join("\n"),
+  );
 });

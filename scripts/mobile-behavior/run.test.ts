@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off - starts the scripted agent the way the server does.
+import * as NodeChildProcess from "node:child_process";
+import * as NodePath from "node:path";
+
 import { expect, it } from "@effect/vitest";
 
 import { scriptOf } from "./fake-fx.ts";
@@ -91,4 +95,22 @@ it("reads the fake provider's script from the prompt marker", () => {
   });
   expect(scriptOf("Run. [[eval:hold:bg-1]]")).toMatchObject({ kind: "hold", key: "bg-1" });
   expect(scriptOf("plain text")).toMatchObject({ kind: "reply" });
+});
+
+it("gives each chat its own session when the system reuses an agent's process id", () => {
+  // Windows hands an exited agent's process id to a later one within minutes.
+  const newSession = () =>
+    JSON.parse(
+      NodeChildProcess.execFileSync(
+        process.execPath,
+        [
+          "--import",
+          'data:text/javascript,Object.defineProperty(process,"pid",{value:4242})',
+          NodePath.join(import.meta.dirname, "fake-fx.ts"),
+          "acp",
+        ],
+        { encoding: "utf8", input: '{"jsonrpc":"2.0","id":1,"method":"session/new"}\n' },
+      ),
+    ).result.sessionId;
+  expect(newSession()).not.toBe(newSession());
 });

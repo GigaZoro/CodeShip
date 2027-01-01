@@ -914,6 +914,8 @@ export interface Step<R> {
   readonly early?: boolean;
   // Replaces the run's timeout for a step whose work grows with its input.
   readonly timeoutSeconds?: number;
+  // The setting that gives the step its timeout, named when the timeout kills it.
+  readonly limitSource?: string;
 }
 
 // node --test runs each file in its own process, so a batch holds a slot for each file it runs at once.
@@ -921,7 +923,7 @@ export interface Step<R> {
 // before a fast node:test failure stops the rest.
 export const nodeTestSteps = <R>(
   files: ReadonlyArray<string>,
-  timeoutSeconds: number,
+  limit: Pick<Step<R>, "timeoutSeconds" | "limitSource">,
   run: (batch: ReadonlyArray<string>) => Step<R>["run"],
 ): Array<Step<R>> =>
   batched(files, (batch, part) => ({
@@ -929,7 +931,7 @@ export const nodeTestSteps = <R>(
     workers: batch.length,
     serial: true,
     slowTest: true,
-    timeoutSeconds,
+    ...limit,
     run: run(batch),
   }));
 
@@ -945,6 +947,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
     readonly slotBudget?: number;
     readonly maxWorkers?: number;
     readonly timeoutSeconds: number;
+    readonly limitSource?: string;
     // An existing directory holding the machine's budget slots; every run given the same one shares them.
     readonly slotDirectory: string;
     // Set for the run that holds main's landing turn: other runs start no step until it ends,
@@ -1015,6 +1018,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   const run = Effect.forEach(
     steps,
     (step) => {
+      const limitSource = step.limitSource ?? options.limitSource ?? "default";
       const stopSignal = stopSignalFor(step);
       const untilStopped = <A, E, R2>(effect: Effect.Effect<A, E, R2>) =>
         Effect.raceFirst(
@@ -1036,6 +1040,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
           ],
           slowTests: [] as ReadonlyArray<SlowPassingTest>,
           checkedRun: undefined,
+          limitSource,
         };
       };
       const timed = Effect.fnUntraced(function* (slots: number) {
@@ -1096,6 +1101,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
           slowTests,
           checkedRun,
           failedTests,
+          limitSource,
         };
       });
       const limited = Effect.scoped(
@@ -1248,8 +1254,9 @@ const failedStepsOf = (
   );
 // A longer limit cannot turn a step green that already had a failed test.
 export const timeoutSummary = (
-  results: Parameters<typeof failedStepsOf>[0],
-  source: (name: string) => string = () => "default",
+  results: ReadonlyArray<
+    Parameters<typeof failedStepsOf>[0][number] & { readonly limitSource: string }
+  >,
 ) => {
   const killed = results.filter(({ outcome }) => outcome === "TIMEOUT");
   const lines = killed.flatMap(({ name, failedTests = [] }) =>
@@ -1260,10 +1267,10 @@ export const timeoutSummary = (
           ...failedTests.map((test) => `        ${test.file} > ${test.name}`),
         ],
   );
-  for (const { name, failedTests } of killed) {
+  for (const { name, failedTests, limitSource } of killed) {
     if (!failedTests?.length)
       lines.push(
-        `  TIMEOUT: ${name} exceeded its ${source(name)} limit. Check the last output for stalled work.`,
+        `  TIMEOUT: ${name} exceeded its ${limitSource} limit. Check the last output for stalled work.`,
       );
   }
   return lines;
@@ -2801,12 +2808,12 @@ const allSkippedHere = (output: string) => {
 /**
  * The step that runs a change's web scenarios. They run on macOS and Linux only, so on Windows there
  * is none and `skipped` says what the daily run is left with. scripts/e2e.config.ts limits the app's
- * start and each attempt, and `timeoutSeconds` the whole step.
+ * start and each attempt, and `limit` the whole step.
  */
 export const webScenarioSteps = (
   scenarios: ReturnType<typeof changedWebScenarios>,
   platform: string,
-  timeoutSeconds: number,
+  limit: Pick<Step<never>, "timeoutSeconds" | "limitSource">,
   run: (
     args: ReadonlyArray<string>,
     collect: (chunk: string) => void,
@@ -2859,7 +2866,7 @@ export const webScenarioSteps = (
           ),
         serial: true,
         slowTest: true,
-        timeoutSeconds,
+        ...limit,
       },
     ],
     skipped: [],
@@ -3276,6 +3283,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         : test && Option.isSome(testStepBudget)
           ? "CHECK_CHANGED_TEST_STEP_MAX"
           : "default";
+  const testStepLimit = { timeoutSeconds: testStepMaxSeconds, limitSource: limitSource(true) };
 
   if (input.suites.length > 0) {
     for (const directory of input.suites) {
@@ -3306,7 +3314,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         concurrency,
         slotBudget,
         ...workerOptions,
-        timeoutSeconds: testStepMaxSeconds,
+        ...testStepLimit,
         slotDirectory: yield* hostBudgetDirectory(),
         landing,
         prioritySlots,
@@ -3320,7 +3328,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     yield* Console.log(
       [
         "\ncheck:changed suites summary",
-        ...timeoutSummary(results, () => limitSource(true)),
+        ...timeoutSummary(results),
         ...results.map((r) => `  ${r.outcome}  ${r.name}  ${r.time}`),
         ...(waitedMs >= 50 ? [`  slot wait: ${(waitedMs / 1000).toFixed(1)}s`] : []),
       ].join("\n"),
@@ -3807,7 +3815,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       after: contents,
     }),
     platform,
-    testStepMaxSeconds,
+    testStepLimit,
     (args, collect) => vp(args, root, collect),
   );
 
@@ -4153,13 +4161,14 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     workers: testWorkers,
     serial: true,
     slowTest: true,
-    timeoutSeconds: testStepMaxSeconds,
+    ...testStepLimit,
   };
   const stepOptions = {
     concurrency,
     slotBudget,
     ...workerOptions,
     timeoutSeconds,
+    limitSource: limitSource(false),
     slotDirectory,
     landing,
     prioritySlots,
@@ -4390,7 +4399,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
 
   const nodeSteps = nodeTestSteps(
     nodeTests,
-    testStepMaxSeconds,
+    testStepLimit,
     (batch) => (slots, collect) =>
       spawnVpIsolated(
         fs,
@@ -4487,7 +4496,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         ),
         serial: true,
         slowTest: true,
-        timeoutSeconds: testStepMaxSeconds,
+        ...testStepLimit,
       }),
     ),
   ];
@@ -4510,12 +4519,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ]),
     ...formatSlowPassingTestsSummary(results.flatMap((result) => result.slowTests ?? [])),
   ];
-  const limitOf = (name: string) => stepsToRun.find((step) => step.name === name)?.timeoutSeconds;
-  const summary = [
-    "check:changed summary",
-    ...reported,
-    ...timeoutSummary(results, (name) => limitSource(limitOf(name) === testStepMaxSeconds)),
-  ];
+  const summary = ["check:changed summary", ...reported, ...timeoutSummary(results)];
   if (results.some((result) => result.outcome === "STOPPED")) {
     const slowStepNames = new Set(
       stepsToRun.filter((step) => step.slowTest).map((step) => step.name),

@@ -5,6 +5,7 @@
  * the prompt picks the reply; see `scriptOf`. `hold` scripts wait for a release file
  * named after the marker's key in `T3_EVAL_FX_CONTROL_DIR`.
  */
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
@@ -48,7 +49,6 @@ const modes = {
 let nextOutgoingId = 1_000_000;
 const pendingReplies = new Map<number, (message: Message) => void>();
 const cancelled = new Set<string>();
-let sessionCount = 0;
 
 function request(method: string, params: object): Promise<Message> {
   const id = nextOutgoingId++;
@@ -203,8 +203,8 @@ async function handle(message: Message) {
         authMethods: [],
       });
     case "session/new": {
-      sessionCount += 1;
-      const sessionId = `eval-session-${process.pid}-${sessionCount}`;
+      // The server keys a chat's turns on this id, and Windows soon reuses process ids.
+      const sessionId = `eval-session-${NodeCrypto.randomUUID()}`;
       return reply({ sessionId, configOptions, modes });
     }
     case "session/load":

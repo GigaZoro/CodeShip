@@ -15,14 +15,17 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import { parseCommandLine } from "./lib/command-line.ts";
 import {
+  assertLastRun,
   assertReleaseOutcome,
   familyReleaseScenarios,
   type FamilyReleaseScenario,
   releaseRows,
+  serverProblems,
 } from "./lib/family-release-outcome.ts";
 import { EVAL_INSTANCE, EVAL_MODEL, startEnvironment } from "./mobile-behavior/environment.ts";
 
@@ -86,9 +89,17 @@ const fixturePath = await Effect.runPromise(
       // startEnvironment removes its base before setup. Keep the actual short-name ancestor alive.
       const baseDir = NodePath.join(shortRoot ?? fixtureRoot, "fixture");
       yield* Effect.logInfo("Disposable fixture", baseDir);
+      // The server log goes with the fixture, so a failed proof prints what the server reported.
+      yield* Effect.addFinalizer((exit) =>
+        Exit.isFailure(exit)
+          ? fs.readFileString(NodePath.join(baseDir, "server.log")).pipe(
+              Effect.flatMap((log) => Effect.logError("Server problems", serverProblems(log))),
+              Effect.catchCause((cause) => Effect.logError("No server log to show", cause)),
+            )
+          : Effect.void,
+      );
       const env = yield* startEnvironment({ baseDir, deviceHost: "127.0.0.1" });
-      const { workspace, projectId } = env;
-      const client = env.releaseClient();
+      const { client, workspace, projectId } = env;
       const database = yield* Effect.acquireRelease(
         Effect.sync(
           () =>
@@ -278,12 +289,13 @@ const fixturePath = await Effect.runPromise(
                 : undefined;
             });
             const consumer = parent.runs.at(-1)!;
-            NodeAssert.equal(consumer.status, "completed");
+            assertLastRun(parent, "completed", phase);
             const task = parent.subagents.find((entry) => entry.childThreadId === child);
             NodeAssert.equal(task?.runId, run.id);
             NodeAssert.ok(task?.result);
-            const childRun = (yield* env.settled(child)).runs.at(-1)!;
-            NodeAssert.equal(childRun.status, "completed");
+            const delegate = yield* env.settled(child);
+            assertLastRun(delegate, "completed", phase);
+            const childRun = delegate.runs.at(-1)!;
 
             // The bounded UI snapshot may omit the server's wake message. Read the fixture's
             // primary input and the exact child-result transfer from its read-only database.
@@ -317,23 +329,20 @@ const fixturePath = await Effect.runPromise(
             );
           }
         } else if (!alone) {
-          NodeAssert.equal(parent.runs.at(-1)?.status, "completed");
+          assertLastRun(parent, "completed", phase);
           yield* fork(root, child);
           yield* env.send(child, scenario === "failed" ? "[[eval:fail]]" : "child");
         }
         phase = `settling the ${scenario} family and checking release eligibility`;
         if (scenario === "failed-reopened") {
-          NodeAssert.equal(parent.runs.at(-1)?.status, "failed");
+          assertLastRun(parent, "failed", phase);
           yield* refuseFailedRun(parent, root);
         }
         if (!alone) {
           const member = yield* env.settled(child);
           NodeAssert.equal(member.thread.worktreePath, checkout);
           NodeAssert.equal(member.thread.branch, branch);
-          NodeAssert.equal(
-            member.runs.at(-1)?.status,
-            scenario === "failed" ? "failed" : "completed",
-          );
+          assertLastRun(member, scenario === "failed" ? "failed" : "completed", phase);
           if (scenario === "parent")
             yield* Effect.promise((signal) =>
               NodeAssert.rejects(issue(member, signal), { stdout: /Only the root/ }),
@@ -359,7 +368,7 @@ const fixturePath = await Effect.runPromise(
           if (scenario === "deleted-used-side-chat") {
             yield* env.send(side, "Used before deletion");
             const used = yield* env.settled(side);
-            NodeAssert.equal(used.runs.at(-1)?.status, "completed");
+            assertLastRun(used, "completed", phase);
             yield* detach(used);
           }
           yield* dispatch({
@@ -525,7 +534,7 @@ const fixturePath = await Effect.runPromise(
           const previous = git(elsewhere, "rev-parse", "HEAD");
           NodeFS.writeFileSync(NodePath.join(elsewhere, "private.txt"), "owned elsewhere");
           yield* env.send(f.child, "Continue while branch is occupied");
-          NodeAssert.equal((yield* env.settled(f.child)).runs.at(-1)?.status, "failed");
+          assertLastRun(yield* env.settled(f.child), "failed", phase);
           NodeAssert.equal(git(elsewhere, "rev-parse", "HEAD"), previous);
           NodeAssert.equal(
             NodeFS.readFileSync(NodePath.join(elsewhere, "private.txt"), "utf8"),
@@ -539,15 +548,15 @@ const fixturePath = await Effect.runPromise(
         const resume = Effect.fn("proof.resume")(function* (id: ThreadId) {
           const before = (yield* env.projection(id)).runs.at(-1)?.id;
           yield* env.send(id, "Continue");
-          const followUp = yield* env.until("a completed follow-up", id, (projection) => {
+          const followUp = yield* env.until("an ended follow-up", id, (projection) => {
             const latest = projection.runs.at(-1);
             return latest &&
               latest.id !== before &&
               ["completed", "failed", "interrupted", "cancelled"].includes(latest.status)
-              ? latest
+              ? projection
               : undefined;
           });
-          NodeAssert.equal(followUp.status, "completed");
+          assertLastRun(followUp, "completed", phase);
           NodeAssert.equal(git(f.checkout, "rev-parse", "HEAD"), tip);
           NodeAssert.equal(git(f.checkout, "branch", "--show-current"), f.branch);
           NodeAssert.deepEqual(

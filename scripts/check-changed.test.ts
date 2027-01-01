@@ -3624,8 +3624,9 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
   );
 
   it("explains a landing timeout without advising a flag", () => {
-    const timeouts = [{ name: "suite", outcome: "TIMEOUT" }] as const;
-    const advice = timeoutSummary(timeouts, () => "CHECK_CHANGED_TEST_STEP_MAX").join("");
+    const advice = timeoutSummary([
+      { name: "suite", outcome: "TIMEOUT", limitSource: "CHECK_CHANGED_TEST_STEP_MAX" },
+    ]).join("");
     expect(advice).toContain("CHECK_CHANGED_TEST_STEP_MAX");
     expect(advice).not.toContain("--timeout");
   });
@@ -3664,6 +3665,29 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
       );
       assert.deepStrictEqual(yield* summarize([hung("node --test (2 files)", "running\n")]), [
         noFailure,
+      ]);
+    }),
+  );
+
+  // The render budget and the family release proof have limits of their own, which
+  // CHECK_CHANGED_TEST_STEP_MAX can equal without setting them.
+  it.effect("names the setting behind each step's limit when two limits are equal", () =>
+    Effect.gen(function* () {
+      const hung = (name: string, limitSource?: string): Step<never> => ({
+        name,
+        timeoutSeconds: 1800,
+        ...(limitSource === undefined ? {} : { limitSource }),
+        run: () => Effect.never,
+      });
+      const fiber = yield* runSteps(
+        [hung("test (3 files)", "CHECK_CHANGED_TEST_STEP_MAX"), hung("family release proof")],
+        { concurrency: 2, timeoutSeconds: 10, slotDirectory: yield* slotDirectory },
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("1800 seconds");
+
+      assert.deepStrictEqual(timeoutSummary(yield* Fiber.join(fiber)), [
+        "  TIMEOUT: test (3 files) exceeded its CHECK_CHANGED_TEST_STEP_MAX limit. Check the last output for stalled work.",
+        "  TIMEOUT: family release proof exceeded its default limit. Check the last output for stalled work.",
       ]);
     }),
   );
@@ -4474,7 +4498,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     const source = NodeFS.readFileSync(new URL("./check-changed.ts", import.meta.url), "utf8");
     const steps = source
       .slice(source.indexOf("const scenarios = webScenarioSteps("))
-      .match(/\btestStepMaxSeconds,/g);
+      .match(/\btestStepLimit,/g);
     // Node, scenarios, Vitest and React compiler, before any extra batches.
     expect(steps).toHaveLength(4);
     const needed = (steps!.length * testStepTimeoutSeconds(none, none)) / 60 + 60;
@@ -4501,15 +4525,17 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
       { length: 36 },
       (_, index) => `.github/scripts/case-${index}.test.cjs`,
     );
-    const steps = nodeTestSteps(files, 10_800, () => () => Effect.never);
+    const limit = { timeoutSeconds: 10_800, limitSource: "CHECK_CHANGED_TEST_STEP_MAX" };
+    const steps = nodeTestSteps(files, limit, () => () => Effect.never);
     assert.deepStrictEqual(
-      steps.map(({ name, workers, serial, timeoutSeconds }) => ({
+      steps.map(({ name, workers, serial, timeoutSeconds, limitSource }) => ({
         name,
         workers,
         serial,
         timeoutSeconds,
+        limitSource,
       })),
-      [{ name: "node --test (36 files)", workers: 36, serial: true, timeoutSeconds: 10_800 }],
+      [{ name: "node --test (36 files)", workers: 36, serial: true, ...limit }],
     );
   });
 
@@ -4522,7 +4548,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
       };
       const calls: Array<ReadonlyArray<string>> = [];
       const plan = (platform: string, scenarios = selected) =>
-        webScenarioSteps(scenarios, platform, 4300, (args) => {
+        webScenarioSteps(scenarios, platform, { timeoutSeconds: 4300 }, (args) => {
           calls.push(args);
           return Effect.succeed({ ok: true, output: "" });
         });
@@ -4568,8 +4594,11 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         "153 file not selected by a positional argument, 1 skipped with test.skip",
       );
       const result = (platform: string, output: string) =>
-        webScenarioSteps({ run: [{ file, reason: "changed" }], left: [] }, platform, 4300, () =>
-          Effect.succeed({ ok: false, output }),
+        webScenarioSteps(
+          { run: [{ file, reason: "changed" }], left: [] },
+          platform,
+          { timeoutSeconds: 4300 },
+          () => Effect.succeed({ ok: false, output }),
         ).steps[0]!.run(1, () => {});
 
       const passed = yield* result("darwin", skipped);
