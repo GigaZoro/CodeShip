@@ -1313,17 +1313,13 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const woken =
       wake === undefined || Option.isNone(projections)
         ? null
-        : yield* projections.value.getThread(wake.threadId).pipe(
-            Effect.catch((error) => {
-              if (error._tag !== "ProjectionStoreThreadNotFoundError") {
-                wakeThreadUnread = true;
-              }
-              return Effect.succeed(null);
-            }),
-            Effect.catchDefect(() => {
+        : yield* MachinePlacement.readSeatCritical(
+            "getThread",
+            projections.value.getThread(wake.threadId),
+            null,
+            () => {
               wakeThreadUnread = true;
-              return Effect.succeed(null);
-            }),
+            },
           );
     const resolvedWake =
       wake === undefined

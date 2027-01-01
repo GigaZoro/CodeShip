@@ -3226,7 +3226,8 @@ it.effect(
             payload: {
               ...firstRun,
               status: "cancelled",
-              startedAt: now,
+              // A started run revives on resume and bypasses the pending continuation.
+              startedAt: null,
               completedAt: now,
               cancelledByRestart: true,
             },
@@ -3268,10 +3269,13 @@ it.effect(
       // O(R^2) awaitsRepoCapLaunch inside the loop reads startedAt > 25*25 = 625 times.
       assert.isAtMost(runStartedAtReads, totalRestartRuns * 8);
 
-      // Part 3: Drain reconciliation across many drain-held completion runs stays linear in runs.
       const drainRuns = (yield* orchestrator.getThreadProjection(restartChat)).runs.filter(
         (run) => run.status === "queued",
       );
+      assert.lengthOf(drainRuns, siblingCount);
+      assert.isTrue(drainRuns.every((run) => run.queueHeldByRepoCap === true));
+
+      // Part 3: Drain reconciliation across many drain-held completion runs stays linear in runs.
       yield* sink.write({
         events: drainRuns.map((run) => {
           const { queueHeld: _h, queueHeldByRepoCap: _rc, queueHeldByRestart: _rr, ...rest } = run;

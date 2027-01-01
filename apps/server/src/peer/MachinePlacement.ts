@@ -189,6 +189,33 @@ export interface ResolveAutomaticPlacementInput {
   readonly probeTimeout?: Duration.Input;
 }
 
+/** Treat an unread seat count as full. A thread that has gone away takes no seat. */
+export function readSeatCritical<A, F>(
+  query:
+    | "getActiveTurnWorkspaces"
+    | "getOpenCommandTasks"
+    | "getRepoCapacityWorktrees"
+    | "getThread",
+  effect: Effect.Effect<A, ProjectionStore.ProjectionStoreV2Error>,
+  fallback: F,
+  markUnread: () => void,
+): Effect.Effect<A | F> {
+  const failed = (cause: unknown) => {
+    markUnread();
+    return Effect.logWarning("machine-placement.capacity-read-failed", { query, cause }).pipe(
+      Effect.as(fallback),
+    );
+  };
+  return effect.pipe(
+    Effect.catch((error) =>
+      query === "getThread" && error._tag === "ProjectionStoreThreadNotFoundError"
+        ? Effect.succeed(fallback)
+        : failed(error),
+    ),
+    Effect.catchDefect(failed),
+  );
+}
+
 const fallbackOnNonInterrupt = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
   fallback: () => A,
@@ -855,31 +882,9 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       let targetSlots = 0;
       let targetFinished = 0;
       let capacityUnread = false;
-      const readSeatCritical = <A, E, R>(
-        label: string,
-        effect: Effect.Effect<A, E, R>,
-        fallback: () => A,
-        ignoreError?: (error: E) => boolean,
-      ): Effect.Effect<A, never, R> =>
-        effect.pipe(
-          Effect.catch((error) => {
-            if (ignoreError !== undefined && ignoreError(error)) {
-              return Effect.sync(fallback);
-            }
-            capacityUnread = true;
-            return Effect.logWarning("machine-placement.capacity-read-failed", {
-              query: label,
-              cause: error,
-            }).pipe(Effect.map(fallback));
-          }),
-          Effect.catchDefect((defect) => {
-            capacityUnread = true;
-            return Effect.logWarning("machine-placement.capacity-read-failed", {
-              query: label,
-              cause: defect,
-            }).pipe(Effect.map(fallback));
-          }),
-        );
+      const markUnread = () => {
+        capacityUnread = true;
+      };
 
       if (Option.isNone(deps.projections)) {
         const wakeSlots = deps.wakeThreadId === undefined ? 0 : 1;
@@ -910,8 +915,13 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       const [activeWorkspaces, openCommands, turnCommands, worktrees, awaitingLanding] =
         yield* Effect.all(
           [
-            readSeatCritical("getActiveTurnWorkspaces", store.getActiveTurnWorkspaces(), () => []),
-            readSeatCritical("getOpenCommandTasks", store.getOpenCommandTasks, () => []),
+            readSeatCritical(
+              "getActiveTurnWorkspaces",
+              store.getActiveTurnWorkspaces(),
+              [],
+              markUnread,
+            ),
+            readSeatCritical("getOpenCommandTasks", store.getOpenCommandTasks, [], markUnread),
             fallbackOnNonInterrupt(
               Effect.suspend(() => store.getTurnCommandCheckouts?.() ?? Effect.succeed([])),
               () => [],
@@ -919,7 +929,8 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             readSeatCritical(
               "getRepoCapacityWorktrees",
               store.getRepoCapacityWorktrees(),
-              () => [],
+              [],
+              markUnread,
             ),
             fallbackOnNonInterrupt(
               Effect.suspend(() => store.getThreadsAwaitingLanding ?? Effect.succeed([])),
@@ -1014,15 +1025,10 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       let submittedReleased = 0;
 
       if (countedThreadIds.size > 0) {
-        const isNotFound = (error: unknown) =>
-          typeof error === "object" &&
-          error !== null &&
-          "_tag" in error &&
-          error._tag === "ProjectionStoreThreadNotFoundError";
         const threadEntries = yield* Effect.forEach(
           [...countedThreadIds],
           (threadId) =>
-            readSeatCritical("getThread", store.getThread(threadId), () => null, isNotFound).pipe(
+            readSeatCritical("getThread", store.getThread(threadId), null, markUnread).pipe(
               Effect.map((thread) => ({ threadId, thread })),
             ),
           { concurrency: "unbounded" },
@@ -1351,10 +1357,12 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
     return {
       capacity: {
         implementationBudget,
-        occupiedImplementationSeats: projectionCounts.capacityUnread
-          ? implementationBudget.limit
-          : projectionCounts.occupiedImplementationSeats,
-        occupiedSeatsByReason: projectionCounts.occupiedSeatsByReason,
+        ...(projectionCounts.capacityUnread
+          ? { occupiedImplementationSeats: implementationBudget.limit }
+          : {
+              occupiedImplementationSeats: projectionCounts.occupiedImplementationSeats,
+              occupiedSeatsByReason: projectionCounts.occupiedSeatsByReason,
+            }),
         finishedChangesByRepo: projectionCounts.finishedChangesByRepo,
         loadAverage1m: hostMetrics.loadAverage1m,
         cpuCores: hostMetrics.cpuCores,
