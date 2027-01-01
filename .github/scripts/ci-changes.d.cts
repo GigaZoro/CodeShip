@@ -16,6 +16,8 @@ export function decide(
   full: boolean,
 ): {
   affected: Array<string>;
+  /** The part of `affected` most likely to break: what owns a changed file, and what reads an owner only in tests. */
+  direct: Array<string>;
   outputs: {
     typecheck: boolean;
     build: boolean;

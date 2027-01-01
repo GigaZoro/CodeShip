@@ -292,7 +292,10 @@ const sharedBudget = (
   const files = Array.from({ length: size }, (_, index) =>
     NodePath.join(directory, `slot-${index}.sqlite`),
   );
+  // Held by the one step on the machine that runs without a slot: a server typecheck alone takes 3 to 5 GB.
+  const earlyFile = NodePath.join(directory, "early.sqlite");
   let holding = 0;
+  let hadSlot = false;
   let announced = false;
   let waitReason = "";
   let totalSlotWaitMs = 0;
@@ -485,6 +488,22 @@ const sharedBudget = (
     return candidates.some((entry) => probeMarkerLive(NodePath.join(directory, entry.name)));
   };
 
+  /** The open handle that holds `file`, or why there is none. */
+  const tryLock = (file: string): NodeSqlite.DatabaseSync | "busy" | "notADb" => {
+    let db: NodeSqlite.DatabaseSync | undefined;
+    try {
+      db = new NodeSqlite.DatabaseSync(file);
+      db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+      ensureSqliteHeader(db, file);
+      return db;
+    } catch (cause) {
+      db?.close();
+      if (isSqliteBusy(cause)) return "busy";
+      if (isSqliteNotADb(cause)) return "notADb";
+      throw cause;
+    }
+  };
+
   const lockFree = (max: number) =>
     Effect.try({
       try: () => {
@@ -503,31 +522,19 @@ const sharedBudget = (
         try {
           for (const file of files) {
             if (held.length === max) break;
-            let db: NodeSqlite.DatabaseSync | undefined;
-            try {
-              db = new NodeSqlite.DatabaseSync(file);
-              db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
-              ensureSqliteHeader(db, file);
+            const db = tryLock(file);
+            if (db !== "notADb") {
               notADbPolls.delete(file);
-              held.push(db);
-            } catch (cause) {
-              db?.close();
-              if (isSqliteBusy(cause)) {
-                notADbPolls.delete(file);
-                continue;
-              }
-              if (isSqliteNotADb(cause)) {
-                // On macOS under load, a live holder's 0-byte slot file + hot journal can surface
-                // as SQLITE_NOTADB (26). Never unlink a potentially held lock; treat it as busy.
-                const count = (notADbPolls.get(file) ?? 0) + 1;
-                notADbPolls.set(file, count);
-                if (count >= NOTADB_WARN_THRESHOLD && !warnedNotADb.has(file)) {
-                  warnedNotADb.add(file);
-                  warnNotADb.push(NodePath.basename(file));
-                }
-                continue;
-              }
-              throw cause;
+              if (db !== "busy") held.push(db);
+              continue;
+            }
+            // On macOS under load, a live holder's 0-byte slot file + hot journal can surface
+            // as SQLITE_NOTADB (26). Never unlink a potentially held lock; treat it as busy.
+            const count = (notADbPolls.get(file) ?? 0) + 1;
+            notADbPolls.set(file, count);
+            if (count >= NOTADB_WARN_THRESHOLD && !warnedNotADb.has(file)) {
+              warnedNotADb.add(file);
+              warnNotADb.push(NodePath.basename(file));
             }
           }
         } catch (cause) {
@@ -535,7 +542,8 @@ const sharedBudget = (
           throw cause;
         }
         holding += held.length;
-        if (!held.length) waitReason = "free slot";
+        if (held.length) hadSlot = true;
+        else waitReason = "free slot";
         return { held, warnNotADb };
       },
       catch: (cause) =>
@@ -590,6 +598,29 @@ const sharedBudget = (
       }
     }).pipe(Effect.ensuring(flushWait.pipe(Effect.andThen(Effect.sync(unmarkWaiter)))));
   });
+  // Open until this run has had a slot, and never beside another run's landing.
+  const lockEarly = () => {
+    if (hadSlot || (!landing && landingWaits())) return undefined;
+    const db = tryLock(earlyFile);
+    return typeof db === "string" ? undefined : db;
+  };
+  /** Lets one step run without a slot until the scope closes. It never ends once the run has had a slot, so race it. */
+  const takeEarly = Effect.gen(function* () {
+    for (;;) {
+      const held = yield* Effect.uninterruptible(
+        Effect.try({
+          try: lockEarly,
+          catch: (cause) => `check:changed: cannot take ${earlyFile}: ${String(cause)}`,
+        }).pipe(
+          Effect.tap((db) =>
+            db ? Effect.addFinalizer(() => Effect.sync(() => db.close())) : Effect.void,
+          ),
+        ),
+      );
+      if (held) return;
+      yield* Effect.sleep(SLOT_POLL_INTERVAL);
+    }
+  });
   /** The landing turn reached this running check: its steps now wait for no other run, and no other run starts one. */
   const promote = Effect.gen(function* () {
     const now = yield* monotonicMs;
@@ -611,6 +642,8 @@ const sharedBudget = (
   };
   return {
     take,
+    takeEarly,
+    hadSlot: () => hadSlot,
     promote,
     close,
     flushWait,
@@ -838,6 +871,9 @@ export interface Step<R> {
   readonly serial?: boolean;
   // Slow test or suite step: stopped immediately when any fast static check ends FAIL or TIMEOUT.
   readonly slowTest?: boolean;
+  // Cheap enough to run on no slot (`run` then gets 0) while the run waits for its first one, so the error it
+  // finds ends the run there and not after the wait.
+  readonly early?: boolean;
   // Replaces the run's timeout for a step whose work grows with its input.
   readonly timeoutSeconds?: number;
 }
@@ -860,8 +896,8 @@ export const nodeTestSteps = <R>(
   }));
 
 // Interrupting a step closes its process scopes, killing its process group (or tree on Windows).
-// Under the landing turn the first FAIL or TIMEOUT stops every remaining step; outside it, a
-// failing static check (or a failing slowTest step under failFast) stops pending or in-flight
+// The first FAIL or TIMEOUT stops every remaining step under the landing turn, and in any run that has had no slot yet.
+// Otherwise a failing static check (or a failing slowTest step under failFast) stops pending or in-flight
 // slowTest steps while static checks still finish.
 export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   steps: ReadonlyArray<Step<R>>,
@@ -925,9 +961,10 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   };
   const workerLimit = yield* Semaphore.make(maxWorkers);
   const serial = yield* Semaphore.make(1);
+  const early = yield* Semaphore.make(1);
   const slowTestCount = steps.filter((candidate) => candidate.slowTest).length;
   const stopSignalFor = (step: Step<R>) =>
-    options.landing ? stopped : step.slowTest ? slowStopped : undefined;
+    !options.landing && step.slowTest ? slowStopped : stopped;
   const { promotionFile } = options;
   const promotion =
     promotionFile === undefined
@@ -942,14 +979,11 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
     (step) => {
       const stopSignal = stopSignalFor(step);
       const untilStopped = <A, E, R2>(effect: Effect.Effect<A, E, R2>) =>
-        stopSignal !== undefined
-          ? Effect.raceFirst(
-              Effect.asSome(effect),
-              Effect.as(Deferred.await(stopSignal), Option.none<A>()),
-            )
-          : Effect.asSome(effect);
-      const isStopped =
-        stopSignal !== undefined ? Deferred.isDone(stopSignal) : Effect.succeed(false);
+        Effect.raceFirst(
+          Effect.asSome(effect),
+          Effect.as(Deferred.await(stopSignal), Option.none<A>()),
+        );
+      const isStopped = Deferred.isDone(stopSignal);
       const stoppedResult = (retried: ReadonlyArray<string> = []) => {
         pending.delete(step);
         return {
@@ -1029,24 +1063,30 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
       const limited = Effect.scoped(
         Effect.gen(function* () {
           const requested = Math.min(step.workers ?? 1, maxWorkers);
-          const slots = yield* untilStopped(
-            admission.withPermit(
-              Effect.gen(function* () {
-                waiting = step;
-                yield* Effect.acquireRelease(
-                  workerLimit.take(requested),
-                  () => workerLimit.release(requested),
-                  { interruptible: true },
-                );
-                return yield* budget.take(requested);
-              }).pipe(
-                Effect.ensuring(
-                  Effect.sync(() => {
-                    waiting = undefined;
-                  }),
-                ),
+          const slotted = admission.withPermit(
+            Effect.gen(function* () {
+              waiting = step;
+              yield* Effect.acquireRelease(
+                workerLimit.take(requested),
+                () => workerLimit.release(requested),
+                { interruptible: true },
+              );
+              return yield* budget.take(requested);
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  waiting = undefined;
+                }),
               ),
             ),
+          );
+          // One step of the run asks at a time, so a run with many packages does not poll for each of them.
+          const unslotted = Effect.acquireRelease(early.take(1), () => early.release(1), {
+            interruptible: true,
+          }).pipe(Effect.andThen(budget.takeEarly), Effect.as(0));
+          // The first step keeps the run's place among the waiting runs, so it always waits for its slot.
+          const slots = yield* untilStopped(
+            step.early && step !== steps[0] ? Effect.raceFirst(slotted, unslotted) : slotted,
           );
           // A step whose slots came as the run stopped does not start.
           if (Option.isNone(slots) || (yield* isStopped)) return stoppedResult();
@@ -1054,10 +1094,12 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
           running.delete(step);
           // Stops affected steps before this step frees its slots, so none of them starts on one.
           if (result.outcome === "FAIL" || result.outcome === "TIMEOUT") {
-            if (options.landing) {
+            if (options.landing || !budget.hadSlot()) {
+              slowStopCause ??= { name: step.name, outcome: result.outcome };
+              yield* Deferred.succeed(slowStopped, undefined);
               if (yield* Deferred.succeed(stopped, undefined)) {
                 yield* Console.log(
-                  `\ncheck:changed: ${step.name} ended ${result.outcome} under the landing turn; stopping the other steps.`,
+                  `\ncheck:changed: ${step.name} ended ${result.outcome} ${options.landing ? "under the landing turn" : "before this run had a slot"}; stopping the other steps.`,
                 );
               }
             } else if ((!step.slowTest || failFast) && slowStopCause === undefined) {
@@ -3310,7 +3352,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   );
   const code = present.filter((file) => CODE.test(file));
   const packages = readWorkspace();
-  const { affected, outputs } = decide(files, packages, false);
+  const { affected, direct, outputs } = decide(files, packages, false);
 
   // Changed test files, the test files beside a changed source file
   // (foo.ts -> foo.test.ts, foo.browser.test.tsx), and the tests that reach a
@@ -3786,14 +3828,16 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     // from installed packages and files the license config names anywhere, so this always runs, and
     // its task replays the last result while none of those changed.
     command("third-party licenses", ["run", "licenses:check"]),
-    ...batched(present, (batch, part) =>
-      command(`format${part}`, ["fmt", "--check", "--no-error-on-unmatched-pattern", ...batch]),
-    ),
+    ...batched(present, (batch, part) => ({
+      ...command(`format${part}`, ["fmt", "--check", "--no-error-on-unmatched-pattern", ...batch]),
+      early: true,
+    })),
     ...(files.some(changesLintRules)
       ? [command("lint", ["lint"])]
-      : batched(code, (batch, part) =>
-          command(`lint${part}`, ["lint", "--no-error-on-unmatched-pattern", ...batch]),
-        )),
+      : batched(code, (batch, part) => ({
+          ...command(`lint${part}`, ["lint", "--no-error-on-unmatched-pattern", ...batch]),
+          early: true,
+        }))),
     ...(present.includes("docs/operations/development.md")
       ? [command("doc lines", ["exec", "node", ".github/scripts/doc-lines.cjs"])]
       : []),
@@ -3812,9 +3856,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       : []),
     // `effect-tsgo tsrs --noEmit` writes nothing another package reads, so each package checks
     // on its own and takes a budget slot as one frees, in this run or another.
-    ...affected.map((name) =>
-      command(`typecheck ${name}`, ["run", "--cache", "--filter", name, "typecheck"]),
-    ),
+    ...affected.map((name) => ({
+      ...command(`typecheck ${name}`, ["run", "--cache", "--filter", name, "typecheck"]),
+      early: direct.includes(name),
+    })),
     ...nodeSteps,
     // Most changes select no scenario and none selects many, so a failure need not wait for the tests.
     ...scenarios.steps,
@@ -3898,11 +3943,14 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       landing
         ? "  STOPPED: the landing turn ends its checks at the first failure. " +
             "Run check:changed outside the landing to see every failure."
-        : staticFailed
-          ? "  STOPPED: a static check failed, so slow test steps were stopped. " +
-            "Fix the static check failure and run check:changed again."
-          : "  STOPPED: fail-fast mode stops remaining slow test steps after a failure while static checks finish. " +
-            "Run check:changed without CHECK_CHANGED_FAIL_FAST=1 to see every failure.",
+        : results.some(({ name, outcome }) => outcome === "STOPPED" && !slowStepNames.has(name))
+          ? "  STOPPED: a check that needs no slot failed before this run had one, which ended the run. " +
+            "Fix it and run check:changed again."
+          : staticFailed
+            ? "  STOPPED: a static check failed, so slow test steps were stopped. " +
+              "Fix the static check failure and run check:changed again."
+            : "  STOPPED: fail-fast mode stops remaining slow test steps after a failure while static checks finish. " +
+              "Run check:changed without CHECK_CHANGED_FAIL_FAST=1 to see every failure.",
     );
   }
   const ciOnly = Object.entries({

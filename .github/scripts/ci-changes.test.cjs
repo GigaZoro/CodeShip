@@ -60,3 +60,24 @@ test("ci-changes selects only workspace packages with non-empty string scripts.t
   assert.equal(validDecision.outputs.test, true);
   assert.equal(validDecision.outputs.test_packages, "@test/valid");
 });
+
+test("ci-changes names the packages that own a changed file, with the ones that read them only in tests", () => {
+  const pkg = (name, dir, deps = []) => ({ name, dir, deps, hasTest: true, exports: undefined });
+  const packages = [
+    pkg("@t3tools/contracts", "packages/contracts"),
+    pkg("t3", "apps/server", ["@t3tools/contracts"]),
+    pkg("@t3tools/web", "apps/web", ["@t3tools/contracts"]),
+    pkg("@t3tools/evals", "evals"),
+    pkg("@t3tools/scripts", "scripts"),
+  ];
+  const direct = (...files) => decide(files, packages, false).direct;
+
+  assert.deepEqual(direct("apps/server/src/bin.ts"), ["@t3tools/evals", "@t3tools/scripts", "t3"]);
+  // Dependents are affected but own nothing here.
+  const contracts = decide(["packages/contracts/src/index.ts"], packages, false);
+  assert.deepEqual(contracts.direct, ["@t3tools/contracts"]);
+  assert.ok(contracts.affected.includes("t3"));
+  // A file that affects everything names no owner of its own.
+  assert.deepEqual(direct("pnpm-lock.yaml", "scripts/a.ts"), ["@t3tools/scripts"]);
+  assert.deepEqual(decide(null, packages, false).direct, []);
+});
