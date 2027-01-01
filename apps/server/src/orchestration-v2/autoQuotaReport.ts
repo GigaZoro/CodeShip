@@ -293,7 +293,8 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
       SELECT a.run_id, a.attempt_ordinal AS ordinal, a.provider_instance_id AS account,
         json_extract(a.payload_json,'$.reason') AS reason,
         CASE WHEN COUNT(p.provider_turn_id) > 0 THEN (
-          SELECT json_extract(e.payload_json,'$.modelSelection')
+          SELECT COALESCE(json_extract(e.payload_json,'$.autoRoute.raisedFrom'),
+            json_extract(e.payload_json,'$.modelSelection'))
           FROM orchestration_events e
           WHERE e.aggregate_kind='thread' AND e.stream_id=a.thread_id
             AND e.application_event_version=2 AND e.event_type='run.updated'
@@ -309,12 +310,15 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
         CASE WHEN MIN(p.started_at) = MIN(CASE
           WHEN json_extract(p.payload_json,'$.nativeTurnRef.strength')='strong' THEN p.started_at END)
           THEN MIN(p.started_at) END AS timed_start,
-        COALESCE(json_extract(rebind.payload_json,'$.autoRouteRefusals[#-1].selection'),
+        COALESCE(json_extract(rebind.payload_json,'$.autoRouteRefusals[#-1].raisedFrom'),
+          json_extract(rebind.payload_json,'$.autoRouteRefusals[#-1].selection'),
           CASE WHEN a.status='failed' AND r.status='failed'
             AND a.attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
             AND a.provider_instance_id=json_extract(r.payload_json,'$.autoRouteRefusals[#-1].selection.instanceId')
-            THEN json_extract(r.payload_json,'$.autoRouteRefusals[#-1].selection') END) AS refused,
-        json_extract(rebind.payload_json,'$.autoRoute.selection') AS replacement
+            THEN COALESCE(json_extract(r.payload_json,'$.autoRouteRefusals[#-1].raisedFrom'),
+              json_extract(r.payload_json,'$.autoRouteRefusals[#-1].selection')) END) AS refused,
+        COALESCE(json_extract(rebind.payload_json,'$.autoRoute.raisedFrom'),
+          json_extract(rebind.payload_json,'$.autoRoute.selection')) AS replacement
       FROM orchestration_v2_projection_run_attempts a
       JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id AND r.thread_id=a.thread_id
       LEFT JOIN orchestration_v2_projection_provider_turns p ON p.run_attempt_id=a.attempt_id

@@ -1009,6 +1009,12 @@ A model you pick always stays. An effort you pick stays when Auto moves the thre
 account or model of the same provider, also for a message that waits in the queue. Auto chooses
 the effort again when it moves the thread to another provider, or to a model without that effort.
 
+When your message asks for hard or risky work, Auto runs it and the rest of the thread at extra high
+effort. It looks for English words such as security, payments, migration, production or root cause.
+A message that waits in the queue raises the effort when its turn starts, and one that steers running
+work doesn't change it. Auto never lowers the effort again in that thread, and an effort you picked
+stays as it is.
+
 When two providers offer different versions of the same model, such as Claude Opus 5.5 and 5.6,
 Auto runs the newer one. It can use the older one only while the newer one is out of usage,
 nearly out, or has just failed, and the older one is not in the same trouble.
