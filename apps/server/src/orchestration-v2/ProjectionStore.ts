@@ -27,7 +27,7 @@ import {
   pendingGuestMessageCount,
   type ThreadGuestShare,
 } from "@t3tools/contracts/guestShare";
-import { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
+import { AutoRouteConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   applyOrchestrationV2ThreadVisit,
   AUTH_REFRESH_FAILED_FAILURE_CODE,
@@ -368,7 +368,7 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   readonly latestRunStopRequested?: boolean | undefined;
   readonly scheduledFallbacks?: ScheduledRunFallbacks;
   /** What the limited Auto run's task asked Auto for (`getAutoRoutingConstraints`). */
-  readonly routingConstraints?: AutoRoutingConstraints;
+  readonly routingConstraints?: AutoRouteConstraints;
   /**
    * Set when the provider holds the running attempt until the usage limit resets, instead of
    * stopping it. The thread then reads as running.
@@ -1116,12 +1116,13 @@ export interface ProjectionStoreV2Shape {
   }) => Effect.Effect<ReadonlyArray<ProjectionLimitRecoveryCandidate>, ProjectionStoreV2Error>;
   /**
    * What the task behind an Auto thread asked Auto for: the constraints `runId` was routed with,
-   * else those of the thread's first run, since later turns of the same work record none.
+   * else those of the thread's first run, since later turns of the same work record none. The role
+   * comes from the decision of either run.
    */
   readonly getAutoRoutingConstraints: (
     threadId: ThreadId,
     runId?: RunId,
-  ) => Effect.Effect<AutoRoutingConstraints | undefined, ProjectionStoreV2Error>;
+  ) => Effect.Effect<AutoRouteConstraints | undefined, ProjectionStoreV2Error>;
   /** The saved fallbacks of the scheduled run `runId` belongs to; undefined when it has none. */
   readonly getScheduledRunFallbacks: (
     threadId: ThreadId,
@@ -2482,7 +2483,7 @@ const decodeFallbackModelSelectionsOption = Schema.decodeUnknownOption(
 );
 
 const decodeAutoRoutingConstraintsOption = Schema.decodeUnknownOption(
-  Schema.fromJsonString(AutoRoutingConstraints),
+  Schema.fromJsonString(AutoRouteConstraints),
 );
 
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
@@ -6631,26 +6632,32 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
 
     const getAutoRoutingConstraints = Effect.fn("ProjectionStore.getAutoRoutingConstraints")(
       function* (threadId: ThreadId, runId?: RunId, unreadable: "reject" | "skip" = "reject") {
-        const [row] = yield* sql<{ readonly routing_constraints_json: string }>`
+        const rows = yield* sql<{
+          readonly routing_constraints_json: string | null;
+          readonly is_review: number;
+        }>`
           SELECT COALESCE(json_extract(payload_json, '$.queueRoutingConstraints'),
             json_extract(payload_json, '$.autoRoute.routingConstraints'))
-            AS routing_constraints_json
+            AS routing_constraints_json,
+            json_extract(payload_json, '$.autoRoute.role') IS 'review' AS is_review
           FROM orchestration_v2_projection_runs
           WHERE thread_id = ${threadId}
             AND (ordinal = 1 OR run_id = ${runId ?? null})
-            AND routing_constraints_json IS NOT NULL
           ORDER BY ordinal DESC
-          LIMIT 1
+          LIMIT 2
         `.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
-        if (row === undefined) return undefined;
-        const decoded = decodeAutoRoutingConstraintsOption(row.routing_constraints_json);
+        const role = rows.some((row) => row.is_review === 1) ? { role: "review" as const } : null;
+        const asked = rows.find((row) => row.routing_constraints_json !== null);
+        if (asked === undefined) return role ?? undefined;
+        const decoded = decodeAutoRoutingConstraintsOption(asked.routing_constraints_json);
         if (Option.isNone(decoded)) {
           yield* Effect.logWarning("orchestration-v2.projection.routing-constraints-unreadable", {
             threadId,
           });
           if (unreadable === "reject") return yield* new ProjectionStoreReadError({ threadId });
+          return role ?? undefined;
         }
-        return Option.getOrUndefined(decoded);
+        return { ...decoded.value, ...role };
       },
     );
 

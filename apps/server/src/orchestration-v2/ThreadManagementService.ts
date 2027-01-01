@@ -8,7 +8,12 @@ import {
   ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
-import { modelSelectionsEqual, pinnedModelSelection } from "@t3tools/shared/model";
+import {
+  composerModelPicksEqual,
+  modelSelectionsEqual,
+  pickedModelOptions,
+  pinnedModelSelection,
+} from "@t3tools/shared/model";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
   isDecidedDelegatedTaskDelivery,
@@ -57,7 +62,8 @@ import {
   type AutoRoutingConstraints,
   type ModelSelection,
 } from "@t3tools/contracts/modelSelection";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { providerInstanceDriver } from "@t3tools/contracts/sharedSettings";
 import {
   isProviderInstanceBackgroundAllowed,
   resolveProjectProviderInstanceEnabled,
@@ -94,7 +100,7 @@ import * as Stream from "effect/Stream";
 
 import { boundedCandidates, type DispatchRecorder, evidenceKey } from "./StopDecisionEvidence.ts";
 import * as AccountRouting from "./AccountRouting.ts";
-import { holdsProvenAutoRoute } from "./autoRouteProof.ts";
+import { provenAutoRoute } from "./autoRouteProof.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
 import {
   abortRecoveryAdmission,
@@ -1615,6 +1621,23 @@ const make = Effect.gen(function* () {
     },
   );
 
+  /** What someone picked on an Auto chat's model, which the chat keeps wherever Auto moves it. */
+  const chatPicks = Effect.fn("ThreadManagementService.chatPicks")(function* (
+    { modelSelection, autoRouteOwnerRunId }: OrchestrationV2ThreadShell,
+    proven: Effect.Success<ReturnType<typeof provenAutoRoute>>,
+  ) {
+    const isAuto = modelSelection.quotaAwareAuto === true || autoRouteOwnerRunId !== undefined;
+    const options = pickedModelOptions(
+      proven ? proven.requiredOptions : isAuto ? modelSelection.options : undefined,
+    );
+    if (options === undefined) return undefined;
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+    const driver =
+      proven?.driver ??
+      ProviderDriverKind.make(providerInstanceDriver(settings, modelSelection.instanceId));
+    return { driver, options };
+  });
+
   /** Routes the first turn or an Auto turn before anything checks its target. */
   const routeDispatchAccount = (
     command: OrchestrationV2ServerCommand,
@@ -1637,6 +1660,9 @@ const make = Effect.gen(function* () {
         const cwd = command.worktreePath === undefined ? thread.worktreePath : command.worktreePath;
         const selection = thread.modelSelection;
         const binding = selection.quotaBinding;
+        const keepPicks = binding
+          ? undefined
+          : yield* chatPicks(thread, yield* provenAutoRoute(orchestrator, thread));
         const route = yield* selectAutoRoute(
           {
             requestId: command.commandId,
@@ -1652,6 +1678,7 @@ const make = Effect.gen(function* () {
             ),
             workClass: binding || thread.delegatedFrom ? "delegated" : "interactive",
             ...(cwd ? { cwd } : {}),
+            ...(keepPicks && { keepPicks }),
             ...autoProfileRequirements(
               selection,
               thread.runtimeMode,
@@ -1699,6 +1726,8 @@ const make = Effect.gen(function* () {
         thread.delegatedFrom !== undefined ||
         thread.lineage?.relationshipToParent === "subagent";
       const requested = command.requestedModelSelection ?? selection;
+      const namesSelection =
+        input.selection !== undefined || command.requestedModelSelection !== undefined;
       const restricted = input.scheduled && hasVendorExclusions(input.routingConstraints);
       const started =
         !input.newThread && (thread.activeProviderThreadId !== null || thread.latestRunId !== null);
@@ -1726,11 +1755,7 @@ const make = Effect.gen(function* () {
         requesterThreadId: input.threadId,
         runtimeMode,
         ...(background ? { background: true } : {}),
-        ...(requested.options === undefined ||
-        (started &&
-          restricted &&
-          input.selection === undefined &&
-          command.requestedModelSelection === undefined)
+        ...(requested.options === undefined || (started && restricted && !namesSelection)
           ? {}
           : { requiredOptions: requested.options }),
         ...(input.routingConstraints === undefined
@@ -1767,9 +1792,9 @@ const make = Effect.gen(function* () {
       if (selection.quotaAwareAuto === true) {
         if (yield* hasReceipt(command.commandId)) return command;
         if (started && !restricted) {
-          // Not the run the thread shows: a silent compaction can have moved the thread since.
+          // Not the run the thread shows: a silent compaction or background wake can differ from it.
           const owner = pinnedModelSelection(thread.modelSelection);
-          const proven = yield* holdsProvenAutoRoute(orchestrator, thread);
+          const proven = yield* provenAutoRoute(orchestrator, thread);
           const autoRequest: ModelSelection = { ...selection, quotaAwareAuto: true };
           const stayOn = (kept: ModelSelection) => ({
             ...command,
@@ -1788,30 +1813,23 @@ const make = Effect.gen(function* () {
             command.type === "message.dispatch" && !recoveryTarget
               ? yield* recoveryAccountFilter(command)
               : undefined;
-          // Re-routing a started Auto thread must not carry the previous provider's option IDs
-          // (such as Claude `effort`) as cross-provider requirements, unless the caller asked
-          // for a different selection explicitly.
-          const { requiredOptions: _priorOptions, ...baseDestination } = destination;
-          const requestedOptions =
+          const sent = input.selection && pinnedModelSelection(input.selection);
+          const rerouteOptions = pickedModelOptions(
             command.requestedModelSelection !== undefined
               ? command.requestedModelSelection.options
-              : input.selection === undefined ||
-                  // Auto offers a person no options: a composer sends those of the run it shows.
-                  (command.type === "message.dispatch" && typedByPersonInClient(command)) ||
-                  modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
+              : // Apps send back the selection the chat shows, which is not a pick for this message.
+                sent === undefined || composerModelPicksEqual(sent, owner)
                 ? undefined
-                : input.selection.options;
-          const ask: AccountRouting.AutoContinuationAsk = {
-            accepts: baseDestination.accepts,
-            routingConstraints: input.routingConstraints,
-            // A recovery names the options of the run it continues; nobody asked for them now.
-            requiredOptions:
-              recoveryTarget && command.requestedModelSelection === undefined
-                ? undefined
-                : requestedOptions,
-            // A new route for the model of a proven one keeps its options, on another account too.
-            keepsOptions: recoveryTarget !== undefined || thread.autoRouteOwnerRunId !== undefined,
-          };
+                : sent.options,
+          );
+          const { requiredOptions: _priorOptions, ...baseDestination } = destination;
+          const requestedOptions =
+            command.requestedModelSelection === undefined &&
+            (recoveryTarget ||
+              (command.type === "message.dispatch" && typedByPersonInClient(command)))
+              ? undefined
+              : rerouteOptions;
+          const picks = yield* chatPicks(thread, proven);
           // A later turn of the same work names no constraints of its own.
           const autoRunId =
             (command.type === "message.dispatch"
@@ -1819,7 +1837,13 @@ const make = Effect.gen(function* () {
               : undefined) ??
             thread.latestRunId ??
             undefined;
-          const checked =
+          const ask: AccountRouting.AutoContinuationAsk = {
+            accepts: baseDestination.accepts,
+            routingConstraints: input.routingConstraints,
+            requiredOptions: requestedOptions,
+            keepsOptions: recoveryTarget !== undefined || proven !== null || picks !== undefined,
+          };
+          const checked: AccountRouting.StartedAutoRoute =
             !recoveryTarget &&
             Object.hasOwn(routing, "routeStartedAuto") &&
             routing.routeStartedAuto !== undefined
@@ -1836,7 +1860,7 @@ const make = Effect.gen(function* () {
                   autoRunId,
                   unproven: !proven,
                 })
-              : ({ kind: "reroute" } as const);
+              : { kind: "reroute" };
           if (checked.kind === "unavailable") return yield* routingUnavailable(command.commandId);
           // A route proves one model, so the next version of a dropped one needs its own.
           if (checked.kind === "stay" && proven && checked.selection.model === owner.model)
@@ -1889,9 +1913,13 @@ const make = Effect.gen(function* () {
             {
               ...baseDestination,
               ...(routingConstraints === undefined ? {} : { routingConstraints }),
-              ...(proposed
-                ? { continuation: AccountRouting.autoContinuationWays(proposed, continuationAsk) }
-                : requestedOptions && { requiredOptions: requestedOptions }),
+              ...(proposed && {
+                continuation: AccountRouting.autoContinuationWays(proposed, continuationAsk),
+              }),
+              // Another model may not have the chat's picks, so they never limit where it can go.
+              ...(requestedOptions
+                ? { requiredOptions: requestedOptions }
+                : picks && { keepPicks: picks }),
             },
             (cause) =>
               proposed && judge
@@ -1914,7 +1942,15 @@ const make = Effect.gen(function* () {
             ...(previousRunId === null ? {} : { autoRoutePreviousRunId: previousRunId }),
           };
         }
-        const autoRoute = yield* selectAutoRoute(destination, input.threadId, selection);
+        const keepPicks =
+          started && !namesSelection && !binding
+            ? yield* chatPicks(thread, yield* provenAutoRoute(orchestrator, thread))
+            : undefined;
+        const autoRoute = yield* selectAutoRoute(
+          { ...destination, ...(keepPicks && { keepPicks }) },
+          input.threadId,
+          selection,
+        );
         return {
           ...command,
           modelSelection: autoRoute.selection,
@@ -2193,7 +2229,7 @@ const make = Effect.gen(function* () {
         queuedRunsInDeliveryOrder({ runs: eligible, messages }),
         sent.type === "queued-run.start" ? sent.runId : undefined,
       );
-      if (!queued?.queueNeedsAutoRoute) return yield* run;
+      if (!queued || !Orchestrator.queuedRunNeedsRoute({ messages }, queued)) return yield* run;
       const message = messages.find((entry) => entry.id === queued.userMessageId);
       const background = isBackgroundRun(thread, queued, message);
       const requested = queued.modelSelection;
@@ -2217,6 +2253,9 @@ const make = Effect.gen(function* () {
               ...(thread.worktreePath ? { cwd: thread.worktreePath } : {}),
               // Only a bound seat requires the old provider's concrete profile on retry.
               ...(binding && requested.options ? { requiredOptions: requested.options } : {}),
+              ...(!binding && queued.queuePickedOptions
+                ? { keepPicks: queued.queuePickedOptions }
+                : {}),
               workClass:
                 binding || thread.delegatedFrom || queued.delegatedTaskId
                   ? "delegated"

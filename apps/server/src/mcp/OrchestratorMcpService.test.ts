@@ -13280,6 +13280,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const receipt = { entitlement: "verified-workspace", onCredits: false } as const;
       const launcher = ThreadId.make("thread:linked-launcher");
       const requesters: Array<ThreadId | undefined> = [];
+      const acceptedSeats: Array<boolean | undefined> = [];
       const launch = (proof: string, launchedThread: ThreadId | null = threadId) =>
         OrchestratorMcpService.requireAccountWithRoom(
           {
@@ -13290,7 +13291,10 @@ describe("OrchestratorMcpService provider resolution", () => {
           },
           Option.none(),
           (request) =>
-            Effect.sync(() => requesters.push(request.requesterThreadId)).pipe(
+            Effect.sync(() => {
+              requesters.push(request.requesterThreadId);
+              acceptedSeats.push(request.linkedSeat?.accepted);
+            }).pipe(
               Effect.as({
                 kind: "ready" as const,
                 selection: profile,
@@ -13312,6 +13316,8 @@ describe("OrchestratorMcpService provider resolution", () => {
       }
       // The launched thread routes as itself; only a launch with no thread of its own asks as the launcher.
       assert.deepEqual(requesters, [threadId, threadId, launcher]);
+      // So the router runs the accepted profile as it is.
+      assert.deepEqual(acceptedSeats, [true, true, true]);
     }),
   );
 

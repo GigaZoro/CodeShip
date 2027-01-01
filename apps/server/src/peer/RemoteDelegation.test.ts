@@ -2575,7 +2575,7 @@ it.effect.each([false, true])(
             Effect.sync(() => {
               const seat = req.linkedSeat!;
               // The launch confirms the accepted profile on its own pinned seat.
-              const accepted = seat.participant.id === "accepted";
+              const accepted = seat.accepted === true;
               const selected = accepted
                 ? seat.participant.targets![0]!.driverKind!
                 : previews++
