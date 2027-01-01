@@ -1,0 +1,13 @@
+diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
+index 674a9609904..4c51bc5efd7 100644
+--- a/apps/server/src/orchestration-v2/Orchestrator.ts
++++ b/apps/server/src/orchestration-v2/Orchestrator.ts
+@@ -3921,7 +3921,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         now,
+       ),
+     );
+-    return { runId: parentRun.id, taskIds: delivery.taskIds.slice(0, 1) };
++    return { runId: parentRun.id, taskIds: delivery.taskIds };
+   });
+ 
+   const emitQueuedRunCancellation = Effect.fn("Orchestrator.emitQueuedRunCancellation")(

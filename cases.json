@@ -1,0 +1,28 @@
+{
+  "cases": [
+    {
+      "name": "cancelled-run-shows-the-result",
+      "expect": "AssertionError: expected false to be true",
+      "revert": ["packages/client-runtime/src/state/threadStatus.ts"],
+      "test": ["vp", "test", "run", "packages/client-runtime/src/state/threadStatus.test.ts", "-t", "after a cancelled run until the thread is visited"]
+    },
+    {
+      "name": "filed-with-the-provider-off",
+      "expect": "AssertionError: expected [ 'message.dispatch',",
+      "revert": ["apps/server/src/orchestration-v2/ProviderContinuationService.ts"],
+      "test": ["vp", "test", "run", "apps/server/src/orchestration-v2/ProviderContinuationService.test.ts", "-t", "files the result when the checkout"]
+    },
+    {
+      "name": "joined-sibling-is-named",
+      "expect": "AssertionError: the notice names the joined sibling: expected 'Work",
+      "patch": "joined.patch",
+      "test": ["vp", "test", "run", "apps/server/src/orchestration-v2/DelegatedCompletionDelivery.test.ts", "-t", "reports a failed sibling that joined the delivery"]
+    },
+    {
+      "name": "restart-burst-stays-settled",
+      "expect": "AssertionError: expected null to equal 'settled'",
+      "revert": ["apps/server/src/orchestration-v2/ProviderContinuationService.ts"],
+      "test": ["vp", "test", "run", "apps/server/src/orchestration-v2/DelegatedCompletionDelivery.test.ts", "-t", "keeps retired worktrees settled across a restart burst"]
+    }
+  ]
+}
