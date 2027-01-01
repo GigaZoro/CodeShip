@@ -5,4 +5,6 @@
 - While a chat waits like that, results for other chats no longer queue behind its own.
 - A result the agent has read in the meantime no longer starts an extra turn, and a result that waited behind it is delivered.
 - A result whose delivery was cut off by a short fault on the server or an unclear error from the provider is now sent again within minutes. Before, it waited for the next restart.
+- When the running turn does not take a message or result and the database fails for a moment, it is now queued on the next try. Before, a message waited until the turn ended, and a result could wait for the next restart.
+- A message that met such a fault while the connection dropped is now accepted when the app sends it again. Before, every new try of it was refused.
 - When Auto finds no account, it now says in plain words which accounts it passed over and why.

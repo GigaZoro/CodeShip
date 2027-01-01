@@ -295,6 +295,15 @@ export const layer = Layer.effectDiscard(
 
     const dispatchContinuation = Effect.fn("ProviderContinuationService.dispatchContinuation")(
       function* (request: ProviderContinuationRequests.ProviderContinuationRequest) {
+        // Decided before anything can fail: a failed recheck would count as one more refusal.
+        if (
+          request.recheck === true &&
+          request.delegatedCompletion !== undefined &&
+          (yield* Ref.get(refusals)).has(
+            delegatedCompletionRetryKey(request, request.delegatedCompletion),
+          )
+        )
+          return;
         yield* awaitEmittedEventsStored(request);
         const projection = yield* threads.getThreadRecords(
           request.threadId,
@@ -330,7 +339,6 @@ export const layer = Layer.effectDiscard(
             yield* forgetRefusals(retryKey);
             return;
           }
-          if (request.recheck === true && (yield* Ref.get(refusals)).has(retryKey)) return;
           const { delivery, queuesBehindRunId } = unsent;
           if (delivery.held !== undefined) yield* resumeHold(retryKey, delivery.held);
           const commandId = yield* ids.allocate.command({

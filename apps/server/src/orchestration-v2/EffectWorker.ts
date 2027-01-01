@@ -14,6 +14,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -30,6 +31,7 @@ import {
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
@@ -59,6 +61,30 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
 
 const isOrchestrationEffectExecutionError = Schema.is(OrchestrationEffectExecutionError);
 
+const executionFailedWith = (cause: Cause.Cause<unknown>, isCause: (error: unknown) => boolean) =>
+  Cause.findErrorOption(cause).pipe(
+    Option.exists((error) => isOrchestrationEffectExecutionError(error) && isCause(error.cause)),
+  );
+
+/** The store could not read or record what becomes of a message its turn did not take. */
+class SteerHandoverUnstoredError extends Schema.TaggedError<SteerHandoverUnstoredError>()(
+  "SteerHandoverUnstoredError",
+  { cause: Schema.optional(Schema.Defect()) },
+) {}
+
+const isSteerHandoverUnstoredError = Schema.is(SteerHandoverUnstoredError);
+
+/** A missing thread or a stored rejection is the store's answer, which no later try changes. */
+const untilHandoverStored = <A, E, R>(handover: Effect.Effect<A, E, R>) =>
+  handover.pipe(
+    Effect.mapError((cause) =>
+      Orchestrator.isThreadNotFound(cause) ||
+      Predicate.isTagged(cause, "OrchestratorCommandPreviouslyRejectedError")
+        ? cause
+        : new SteerHandoverUnstoredError({ cause }),
+    ),
+  );
+
 /**
  * Do not apply this to `provider-turn.restart`: that compound effect also runs
  * detach and start. Swallowing a start failure that happens to mention
@@ -81,14 +107,14 @@ function isNonRetryableProviderTurnControlFailure(effectType: string, errorText:
 const ownsStartingRun = (effectType: EffectOutbox.OrchestrationEffectV2["request"]["type"]) =>
   effectType === "provider-turn.start" || effectType === "provider-turn.restart";
 
-const cannotSettleRun = (cause: Cause.Cause<unknown>) =>
-  Cause.findErrorOption(cause).pipe(
-    Option.exists(
-      (error) =>
-        isOrchestrationEffectExecutionError(error) &&
-        ProviderTurnStartService.isProviderTurnStartRunStateMissingError(error.cause),
-    ),
-  );
+/** Given up, these leave a run nobody starts or a wake that reads as told. */
+const mustKeepTrying = (
+  effectType: EffectOutbox.OrchestrationEffectV2["request"]["type"],
+  cause: Cause.Cause<unknown>,
+) =>
+  executionFailedWith(cause, isSteerHandoverUnstoredError) ||
+  (ownsStartingRun(effectType) &&
+    !executionFailedWith(cause, ProviderTurnStartService.isProviderTurnStartRunStateMissingError));
 
 export interface OrchestrationEffectExecutorV2Shape {
   readonly execute: (
@@ -454,17 +480,18 @@ export const layerExecutor: Layer.Layer<
                       error.turnCompleted || error.steerDeclined || error.requiresNewTurn;
                     if (!missed && willRetry) return yield* error;
                     const { messageId, providerThreadId, providerTurnId } = effect.request;
-                    const { providerTurns } = yield* threads.getThreadRecords(
-                      effect.threadId,
-                      ["providerTurns"],
-                      { providerTurnIds: [providerTurnId] },
-                    );
+                    const { providerTurns } = yield* threads
+                      .getThreadRecords(effect.threadId, ["providerTurns"], {
+                        providerTurnIds: [providerTurnId],
+                      })
+                      .pipe(untilHandoverStored);
                     const attemptId = providerTurns[0]?.runAttemptId;
-                    const projection = yield* threads.getThreadRecords(
-                      effect.threadId,
-                      ["messages", "runs", "attempts"],
-                      { messageIds: [messageId], attemptIds: attemptId == null ? [] : [attemptId] },
-                    );
+                    const projection = yield* threads
+                      .getThreadRecords(effect.threadId, ["messages", "runs", "attempts"], {
+                        messageIds: [messageId],
+                        attemptIds: attemptId == null ? [] : [attemptId],
+                      })
+                      .pipe(untilHandoverStored);
                     const message = projection.messages.find((item) => item.id === messageId);
                     const run = projection.runs.find(
                       (item) => item.id === projection.attempts[0]?.runId,
@@ -529,13 +556,15 @@ export const layerExecutor: Layer.Layer<
                         messageId,
                       };
                       // Stored before the first try: a refused wake must still read as unsent.
-                      yield* threads.dispatch({
-                        type: "delegated_task.completion-delivery.miss",
-                        commandId: CommandId.make(`command:steer-missed:${effect.id}`),
-                        threadId: effect.threadId,
-                        ...completion,
-                        missedByRunId: run.id,
-                      });
+                      yield* threads
+                        .dispatch({
+                          type: "delegated_task.completion-delivery.miss",
+                          commandId: CommandId.make(`command:steer-missed:${effect.id}`),
+                          threadId: effect.threadId,
+                          ...completion,
+                          missedByRunId: run.id,
+                        })
+                        .pipe(untilHandoverStored);
                       return yield* followUp.pipe(
                         Effect.catchCauseIf(
                           (cause) => !Cause.hasInterruptsOnly(cause),
@@ -1182,7 +1211,7 @@ export const layerWithOptions = (
           const terminalFailure =
             !nonRetryable &&
             effect.attemptCount >= maxAttempts &&
-            (!ownsStartingRun(effect.request.type) || cannotSettleRun(exit.cause));
+            !mustKeepTrying(effect.request.type, exit.cause);
           yield* Effect.logWarning("Orchestration effect execution failed", {
             effectId: effect.id,
             effectType: effect.request.type,

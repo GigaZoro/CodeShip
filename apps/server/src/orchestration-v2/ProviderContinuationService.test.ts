@@ -627,14 +627,22 @@ describe("ProviderContinuationService", () => {
           yield* offerWake;
           yield* wait(6 * 60, "10 seconds");
           const beforeRechecks = (yield* Ref.get(chat.attempts)).length;
+          yield* Ref.set(chat.failedReads, 1);
           for (let recheck = 0; recheck < 5; recheck += 1) {
             yield* recheckWake;
             yield* wait(1, "1 second");
           }
           assert.isAtMost((yield* Ref.get(chat.attempts)).length, beforeRechecks + 1);
+          yield* Ref.set(chat.failedReads, 0);
           yield* wait(6 * 60, "10 seconds");
           const attempts = yield* Ref.get(chat.attempts);
-          assert.isTrue(longestGaps(attempts, 10).every((gap) => gap >= FOUR_MINUTES));
+          const gaps = longestGaps(attempts, 10);
+          assert.isTrue(gaps.every((gap) => gap >= FOUR_MINUTES && gap <= 5 * 60_000 + 10_000));
+          assert.deepEqual(
+            (yield* Ref.get(chat.holds)).map(({ reason }) => reason),
+            [NO_ACCOUNT],
+            "a failed recheck replaced the reason the chat shows",
+          );
         }),
       );
       yield* Ref.set(chat.refusal, null);

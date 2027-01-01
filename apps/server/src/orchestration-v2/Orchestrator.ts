@@ -105,7 +105,7 @@ import {
   usageLimitRecoveryChoice,
 } from "@t3tools/contracts/settings";
 import { sameThreadFolder } from "@t3tools/contracts/threadFolders";
-import { WorkspaceFoldersError } from "@t3tools/contracts/workspaceFolders";
+import { TaskFolderError, WorkspaceFoldersError } from "@t3tools/contracts/workspaceFolders";
 import {
   isPullRequestReadyToLand,
   type PullRequestWatchUntil,
@@ -734,9 +734,14 @@ export class OrchestratorRepoCapQueueHeldError extends Schema.TaggedError<Orches
 }
 
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
-const isProjectionStoreV2Error = Schema.is(ProjectionStoreV2Error);
-
-const isEffectOutboxError = Schema.is(EffectOutbox.EffectOutboxError);
+const isStoreError = Schema.is(
+  Schema.Union([
+    ProjectionStoreV2Error,
+    EffectOutbox.EffectOutboxError,
+    ProjectStore.ProjectStoreV2Error,
+    TaskFolderError,
+  ]),
+);
 
 /** A store read that failed, under however many dispatch errors wrapped it. */
 function isStoreReadFailure(
@@ -744,17 +749,8 @@ function isStoreReadFailure(
 ): error is OrchestratorProjectionError | OrchestratorDispatchError {
   let current = error;
   while (isOrchestratorDispatchError(current)) current = current.cause;
-  return (
-    isOrchestratorProjectionError(current) ||
-    (current !== error && (isProjectionStoreV2Error(current) || isEffectOutboxError(current)))
-  );
+  return isOrchestratorProjectionError(current) || (current !== error && isStoreError(current));
 }
-
-/** A worker retries these under the same command id. A rejected receipt would end those retries. */
-const isRepeatedByWorker = (command: OrchestrationV2ServerCommand) =>
-  command.type === "prepared-run.fail" ||
-  command.type === "notification.delivery.accept" ||
-  command.type === "delegated_task.completion-delivery.miss";
 
 /** A continuation a recovery worker or a restart sends, which retries under the same command id. */
 const isAutomaticContinuation = (command: OrchestrationV2ServerCommand) =>
@@ -25418,13 +25414,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ) {
             return yield* cause;
           }
-          if (
-            isRepeatedByWorker(command) &&
-            isStoreReadFailure(cause) &&
-            !isThreadNotFound(cause)
-          ) {
-            return yield* cause;
-          }
           if (isAutomaticContinuation(command) && isStoreReadFailure(cause)) {
             yield* Effect.logWarning("orchestration-v2.automatic-continuation.store-read-failed", {
               threadId: commandThreadId(command),
@@ -25437,6 +25426,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               reason: "a store read failed",
             });
           }
+          // A failed read decides nothing. Stored as a rejection, it would end every later try of
+          // a worker, which repeats its command under the same id.
+          if (isStoreReadFailure(cause) && !isThreadNotFound(cause)) return yield* cause;
           // Resolving a turn's policy refuses the same way, from inside the decision.
           const ceiling = runtimePolicyCeilingCause(cause);
           if (ceiling !== undefined) {

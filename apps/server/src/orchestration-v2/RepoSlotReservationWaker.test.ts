@@ -403,7 +403,7 @@ describe("RepoSlotReservationWaker with real OrchestratorV2", () => {
     );
 
   it.effect.each([0, 1, 2, 3, 4])(
-    "delivers an offer wake after read #%s fails inside the real orchestrator (including a stored rejected receipt)",
+    "delivers an offer wake after read #%s fails inside the real orchestrator",
     (failAt) =>
       Effect.gen(function* () {
         const threadId = ThreadId.make(`thread:waker-real-offer-${failAt}`);
@@ -442,7 +442,7 @@ describe("RepoSlotReservationWaker with real OrchestratorV2", () => {
   );
 
   it.effect.each(["lapsed", "infeasible"] as const)(
-    "keeps a %s place when the real orchestrator records a rejected receipt and delivers the wake on the next sweep",
+    "keeps a %s place when a read fails inside the real orchestrator and delivers the wake on the next sweep",
     (ending) =>
       Effect.gen(function* () {
         const threadId = ThreadId.make(`thread:waker-real-${ending}`);
@@ -473,9 +473,7 @@ describe("RepoSlotReservationWaker with real OrchestratorV2", () => {
           }
           const waker = yield* RepoSlotReservationWaker.make;
 
-          // Read #2 inside message.dispatch fails and causes OrchestratorV2 to persist a rejected
-          // receipt for the base commandId; sweep 1 must keep the place, and sweep 2 must retry
-          // with a fresh commandId, deliver the wake, and remove the place.
+          // Read #2 is inside message.dispatch, so the place outlives the sweep whose wake failed.
           yield* Ref.set(failures, 2);
           yield* waker.sweep();
           assert.strictEqual((yield* reservations.list).length, 1);

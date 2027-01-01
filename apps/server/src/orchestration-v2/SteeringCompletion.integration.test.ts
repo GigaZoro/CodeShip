@@ -2939,12 +2939,13 @@ it.effect.each([
 
 // regression: AB#24007 a wake whose steer used up its tries stayed in the turn that never read it
 it.effect.each([
-  { failure: "the provider keeps failing without saying why", tries: 5 },
-  { failure: "the first record of the miss cannot be stored", tries: 2 },
-] as const)("queues a wake when $failure", ({ tries }) =>
+  { failure: "the provider keeps failing without saying why", unclear: true, tries: 5 },
+  { failure: "the first record of the miss fails", failOnce: "miss", unclear: false, tries: 2 },
+  { failure: "the last try cannot record the miss", failOnce: "miss", unclear: true, tries: 6 },
+  { failure: "the last try cannot read the wake", failOnce: "wake", unclear: true, tries: 6 },
+] as const)("queues a wake when $failure", ({ tries, unclear, ...test }) =>
   Effect.gen(function* () {
-    const unclear = tries === 5;
-    let failMissRead = !unclear;
+    let failNext = "failOnce" in test ? test.failOnce : undefined;
     let failRead = false;
     const { events, started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
       "steering-wake-used-up",
@@ -2970,8 +2971,8 @@ it.effect.each([
         runContinuationWorker: true,
         wrapThreadDispatch: (dispatch) => (command) =>
           Effect.suspend(() => {
-            if (command.type === "delegated_task.completion-delivery.miss" && failMissRead) {
-              failMissRead = false;
+            if (command.type === "delegated_task.completion-delivery.miss" && failNext === "miss") {
+              failNext = undefined;
               failRead = true;
             }
             return dispatch(command);
@@ -2980,6 +2981,11 @@ it.effect.each([
           ...store,
           getThreadRecords: (threadId, fields, filter) =>
             Effect.suspend(() => {
+              // Only a steer that is given up reads these together.
+              if (failNext === "wake" && fields.join() === "messages,runs,attempts") {
+                failNext = undefined;
+                failRead = true;
+              }
               if (!failRead) return store.getThreadRecords(threadId, fields, filter);
               failRead = false;
               return Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }));
@@ -2999,7 +3005,7 @@ it.effect.each([
           targetRunId: started[0]!.runId,
         });
       // The chat's steers run one after another, so the person's five tries follow the wake's.
-      for (let attempt = 0; attempt < 10; attempt += 1) {
+      for (let attempt = 0; attempt < tries + 5; attempt += 1) {
         yield* worker.drain();
         yield* TestClock.adjust("30 seconds");
       }
@@ -3026,6 +3032,66 @@ it.effect.each([
         started.map((turn) => turn.message.messageId),
         wakeMessageId,
       );
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+// regression: AB#24007 one failed read was stored as a refusal, so no later try could queue it
+it.effect("queues a person's declined message after the first try to queue it fails", () =>
+  Effect.gen(function* () {
+    let failFollowUp = true;
+    let failRead = false;
+    const { started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      "steering-person-follow-up-read-fails",
+      false,
+      true,
+      Effect.void,
+      true,
+      undefined,
+      declineSteer,
+      [],
+      false,
+      {
+        wrapThreadDispatch: (dispatch) => (command) =>
+          Effect.suspend(() => {
+            if (command.commandId.startsWith("command:steer-follow-up:") && failFollowUp) {
+              failFollowUp = false;
+              failRead = true;
+            }
+            return dispatch(command);
+          }),
+        wrapProjectionStore: (store) => ({
+          ...store,
+          getThreadRecords: (threadId, fields, filter) =>
+            Effect.suspend(() => {
+              if (!failRead) return store.getThreadRecords(threadId, fields, filter);
+              failRead = false;
+              return Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }));
+            }),
+        }),
+      },
+    );
+    yield* Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      yield* sendUserMessage(threadId, "person", {
+        type: "steer_active",
+        targetRunId: started[0]!.runId,
+      });
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        yield* worker.drain();
+        yield* TestClock.adjust("30 seconds");
+      }
+      assert.isFalse(failFollowUp);
+      assert.deepEqual(
+        (yield* outbox.listByCommandId(CommandId.make("person"))).map((effect) => [
+          effect.status,
+          effect.attemptCount,
+        ]),
+        [["succeeded", 2]],
+      );
+      assert.deepEqual(yield* queuedMessageIds(threadId), [MessageId.make("message:person")]);
     }).pipe(Effect.provide(layer));
   }),
 );

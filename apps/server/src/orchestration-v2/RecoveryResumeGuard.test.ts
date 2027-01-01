@@ -5512,7 +5512,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
     );
 
     it.effect.each(["network recovery", "its person"] as const)(
-      "lets %s continue again after a store read failed the send's first projection load unless a person sent it",
+      "lets %s continue again after a store read failed the send's first projection load",
       (sender) =>
         Effect.gen(function* () {
           const threadId = ThreadId.make("thread:store-read-failed");
@@ -5560,9 +5560,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
                 again: Result.isSuccess(again),
                 cliStarts: yield* cliStartsFor(harness.turns, threadId),
               },
-              sender === "network recovery"
-                ? { deferred: true, again: true, cliStarts: 1 }
-                : { deferred: false, again: false, cliStarts: 0 },
+              { deferred: sender === "network recovery", again: true, cliStarts: 1 },
             );
           }).pipe(Effect.provide(harness.layer), Effect.scoped);
         }),

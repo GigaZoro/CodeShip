@@ -164,6 +164,45 @@ it.effect("a command id reused concurrently for two threads succeeds for only on
   }).pipe(Effect.provide(layerTest)),
 );
 
+// regression: AB#24007 a worker that repeats its command was told the failed read for good
+it.effect("stores why it refused a command, but not that a read failed", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = ThreadId.make("thread:failed-read");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create:failed-read"),
+      threadId,
+      projectId: ProjectId.make("project:receipt-race"),
+      title: threadId,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const adopt = orchestrator
+      .dispatch({
+        type: "thread.project.adopt-folder",
+        commandId: CommandId.make("command:failed-read"),
+        threadId,
+        projectId: ProjectId.make("project:missing"),
+      })
+      .pipe(Effect.flip);
+
+    yield* sql`ALTER TABLE projection_projects RENAME TO projection_projects_away`;
+    yield* adopt;
+    yield* sql`ALTER TABLE projection_projects_away RENAME TO projection_projects`;
+    const refused = yield* adopt;
+    assert(refused._tag === "OrchestratorDispatchError", "the failed read was stored");
+    assert.include(String(refused.cause), "cannot move to missing project");
+    assert.equal((yield* adopt)._tag, "OrchestratorCommandPreviouslyRejectedError");
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect.each([
   { outcome: "a rejected star", starred: true },
   { outcome: "a no-op unstar", starred: false },
