@@ -136,5 +136,19 @@ export const AutoRoutingConstraints = Schema.Struct({
 });
 export type AutoRoutingConstraints = typeof AutoRoutingConstraints.Type;
 
+/**
+ * Constraints as an Auto decision stores them. The server adds `role`, which no caller sends: it
+ * keeps a review at its effort when a later turn moves.
+ */
+export const AutoRouteConstraints = Schema.Struct({
+  ...AutoRoutingConstraints.fields,
+  role: Schema.optional(Schema.Literal("review")),
+});
+export type AutoRouteConstraints = typeof AutoRouteConstraints.Type;
+
+/** Whether someone asked for a tier or a floor, which also decides the model Auto picks. */
+export const statesAutoTier = (constraints: AutoRoutingConstraints | null | undefined) =>
+  constraints?.capabilityTier !== undefined || constraints?.minTier !== undefined;
+
 export const hasVendorExclusions = (constraints: AutoRoutingConstraints | null | undefined) =>
   Boolean(constraints?.excludeVendorFamily?.length);

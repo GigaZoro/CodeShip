@@ -2962,6 +2962,409 @@ describe("cross-provider launch routing", () => {
     );
   });
 
+  const astraAccount = (id: ProviderInstanceId, limited = false): ServerProvider => {
+    const account = fallbackProvider(id, codex, ["gpt-6.2-astra", "gpt-6.3-astra"], codexReset);
+    const limits = account.usageLimits!;
+    return {
+      ...account,
+      auth: { status: "authenticated", funding: "included" },
+      models: account.models.map((entry) => ({
+        ...entry,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "reasoningEffort",
+              label: "Effort",
+              type: "select",
+              options: ["low", "medium", "high", "xhigh"].map((value) => ({
+                id: value,
+                label: value,
+              })),
+              promptInjectedValues: id === codexSpare ? ["medium"] : [],
+            },
+          ],
+        },
+      })),
+      usageLimits: {
+        ...limits,
+        windows: [
+          ...limits.windows,
+          {
+            ...limits.windows[0]!,
+            id: "astra",
+            scope: { models: ["gpt-6.3-astra"] },
+            usedPercent: limited ? 100 : 0,
+          },
+        ],
+      },
+    };
+  };
+  const recheck = {
+    threadLimited: true,
+    staysOnAccount: false,
+    runtimeMode: "full-access" as const,
+    reach: { kind: "any_provider" } as const,
+    autoRunId: RunId.make("run:queued"),
+  };
+
+  it.each([
+    { capabilityTier: "fast", expected: "low" },
+    { capabilityTier: "standard", expected: "medium" },
+    { capabilityTier: "deep", expected: "high" },
+    { capabilityTier: "frontier", expected: "xhigh" },
+    { capabilityTier: "fast", minTier: "deep", expected: "xhigh" },
+    // A review runs at high, even one that asked for a cheaper tier, until its owner asks for more.
+    { capabilityTier: "standard", role: "review", expected: "high" },
+    { capabilityTier: "frontier", role: "review", expected: "xhigh" },
+  ] as const)(
+    "keeps the requested effort on queued failover to Codex ($expected)",
+    ({ expected, ...routingConstraints }) => {
+      const account = astraAccount(codexMain);
+      const route = failoverLimitedLaunch({
+        ...input(),
+        recheck,
+        routingConstraints,
+        providers: [
+          provider(primary),
+          {
+            ...account,
+            models: [
+              { slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null },
+              ...account.models,
+            ],
+          },
+        ],
+      });
+      assert.deepEqual(route.selection, {
+        instanceId: codexMain,
+        model: "gpt-6.3-astra",
+        options: [{ id: "reasoningEffort", value: expected }],
+      });
+    },
+  );
+
+  it.each([
+    { limited: false, instanceId: codexMain, model: "gpt-6.3-astra" },
+    { limited: true, instanceId: codexMain, model: "gpt-6.2-astra" },
+    { limited: true, instanceId: codexSpare, model: "gpt-6.3-astra" },
+  ])(
+    "routes a queued Auto turn nobody rated to $model on $instanceId at high effort",
+    ({ limited, instanceId, model }) => {
+      const route = failoverLimitedLaunch({
+        ...input(),
+        recheck,
+        providers: [
+          provider(primary),
+          astraAccount(codexMain, limited),
+          ...(instanceId === codexSpare ? [astraAccount(codexSpare)] : []),
+        ],
+      });
+      assert.deepEqual(route, {
+        selection: { instanceId, model, options: [{ id: "reasoningEffort", value: "high" }] },
+        failover: { reason: "usageLimit", crossProviderFrom: primary },
+      });
+    },
+  );
+
+  it.each(["unknown", "metered"] as const)(
+    "skips Astra with %s funding before ranking a queued turn",
+    (funding) => {
+      const rejected = {
+        ...astraAccount(codexMain),
+        auth: { status: "authenticated" as const, funding },
+      };
+      const context = { ...input(), recheck, providers: [provider(primary), rejected] };
+      assert.isTrue(failoverLimitedLaunch(context).queueBlocked);
+      const route = failoverLimitedLaunch({
+        ...context,
+        providers: [...context.providers, astraAccount(codexSpare)],
+      });
+      assert.deepEqual(route.selection, {
+        instanceId: codexSpare,
+        model: "gpt-6.3-astra",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      });
+    },
+  );
+
+  it("uses the destination account's Astra effort when changing models within Codex", () => {
+    const spare = astraAccount(codexSpare);
+    const target = autoLimitFailoverTarget({
+      ...input([codexMain]),
+      selection: { instanceId: codexMain, model: "gpt-6.2-astra" },
+      providers: [
+        astraAccount(codexMain),
+        { ...spare, models: spare.models.filter((model) => model.slug === "gpt-6.3-astra") },
+      ],
+      ownProviderOnly: true,
+      recheck: { ...recheck, reach: { kind: "own_provider" } },
+    });
+    assert.deepEqual(target, {
+      instanceId: codexSpare,
+      model: "gpt-6.3-astra",
+      options: [{ id: "reasoningEffort", value: "high" }],
+      quotaAwareAuto: true,
+    });
+  });
+
+  it("reads each account's catalog a fixed number of times to find where a limited chat can move", () => {
+    const slugReads = (size: number) => {
+      let count = 0;
+      const catalog = (id: ProviderInstanceId, generation: number): ServerProvider => {
+        const account = astraAccount(id);
+        return {
+          ...account,
+          models: Array.from({ length: size }, (_, version) =>
+            Object.defineProperty({ ...account.models[0]! }, "slug", {
+              enumerable: true,
+              get: () => {
+                count += 1;
+                return `gpt-${generation}.${version}-sol`;
+              },
+            }),
+          ),
+        };
+      };
+      const target = autoLimitFailoverTarget({
+        ...input([codexMain]),
+        selection: { instanceId: codexMain, model: "gpt-6.0-sol" },
+        // A tier makes every model a candidate, and neither account lists one of the other's.
+        routingConstraints: { capabilityTier: "standard" },
+        providers: [catalog(codexMain, 6), catalog(codexSpare, 7)],
+        ownProviderOnly: true,
+        recheck: { ...recheck, reach: { kind: "own_provider" } },
+      });
+      assert.equal(target?.instanceId, codexSpare);
+      return count;
+    };
+    // Four times the models: about 4 when each catalog is read per account, 14 when per model.
+    assert.isBelow(slugReads(40) / slugReads(10), 6);
+  });
+
+  it("moves an Auto chat to an account with room, at a lower effort when that is all it has", () => {
+    const olderSpent = (account: ServerProvider): ServerProvider => ({
+      ...account,
+      usageLimits: {
+        ...account.usageLimits!,
+        windows: [
+          ...account.usageLimits!.windows,
+          {
+            ...account.usageLimits!.windows[0]!,
+            id: "older-astra",
+            scope: { models: ["gpt-6.2-astra"] },
+            usedPercent: 100,
+          },
+        ],
+      },
+    });
+    const stand = (spare: ServerProvider) =>
+      threadLimitStand({
+        ...input([]),
+        runtimeMode: "full-access",
+        reach: { kind: "any_provider" },
+        selection: { instanceId: codexMain, model: "gpt-6.2-astra", quotaAwareAuto: true },
+        routingConstraints: { capabilityTier: "frontier" },
+        providers: [olderSpent(astraAccount(codexMain, true)), olderSpent(spare)],
+      });
+    const spare = astraAccount(codexSpare);
+    const offering = (...efforts: ReadonlyArray<string>) => ({
+      ...spare,
+      models: spare.models.map((model) => ({
+        ...model,
+        capabilities: {
+          optionDescriptors: model.capabilities!.optionDescriptors!.map((descriptor) =>
+            descriptor.type === "select"
+              ? {
+                  ...descriptor,
+                  options: descriptor.options.filter(({ id }) => efforts.includes(id)),
+                }
+              : descriptor,
+          ),
+        },
+      })),
+    });
+    assert.isNull(stand(spare));
+    assert.isNull(stand(offering("low", "high")));
+    assert.equal(stand(offering())?.reason, "all_accounts_limited");
+  });
+
+  it.each([
+    { effort: "medium", expected: codexMain },
+    { effort: "xhigh", expected: codexSpare },
+  ])("moves a queued Astra turn only to an account with native $effort", ({ effort, expected }) => {
+    const source = ProviderInstanceId.make("codex_limited");
+    const base = input([source]);
+    const selection = {
+      instanceId: source,
+      model: "gpt-6.3-astra",
+      options: [{ id: "reasoningEffort", value: effort }],
+    };
+    const context = {
+      ...base,
+      selection,
+      providers: [astraAccount(source, true), astraAccount(codexSpare), astraAccount(codexMain)],
+      settings: {
+        ...base.settings,
+        providerInstanceFailoverOrder: [codexSpare, codexMain, source],
+        providerInstances: {
+          ...base.settings.providerInstances,
+          [source]: { driver: codex, enabled: true },
+        },
+      },
+    };
+    const target = { ...selection, instanceId: expected };
+    assert.deepEqual(failoverLimitedLaunch({ ...context, recheck }).selection, target);
+    assert.deepEqual(startedAutoRoute(context), { kind: "same_provider", selection: target });
+    assert.deepEqual(autoLimitFailoverTarget({ ...context, ownProviderOnly: false }), {
+      ...target,
+      quotaAwareAuto: true,
+    });
+  });
+
+  it.each([
+    [primary, second],
+    [second, primary],
+  ] as const)(
+    "uses each Claude account's own frontier effort on cross-provider failover regardless of order (%s, %s)",
+    (firstId, secondId) => {
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const claudeAccount = (
+        id: ProviderInstanceId,
+        efforts: ReadonlyArray<string>,
+        usedPercent: number,
+      ): ServerProvider => {
+        const base = fallbackProvider(id, claudeDriver, ["claude-opus-5-5"], claudeReset);
+        return {
+          ...base,
+          auth: { status: "authenticated", funding: "included" },
+          models: base.models.map((entry) => ({
+            ...entry,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "effort",
+                  label: "Effort",
+                  type: "select",
+                  options: efforts.map((value) => ({ id: value, label: value })),
+                },
+              ],
+            },
+          })),
+          usageLimits: {
+            ...base.usageLimits!,
+            windows: [{ ...base.usageLimits!.windows[0]!, usedPercent }],
+          },
+        };
+      };
+      const base = input([codexMain, primary]);
+      const route = failoverLimitedLaunch({
+        ...base,
+        selection: { instanceId: codexMain, model: "gpt-6.3-astra" },
+        recheck,
+        routingConstraints: { capabilityTier: "frontier" },
+        providers: [
+          astraAccount(codexMain, true),
+          claudeAccount(primary, ["high"], 100),
+          claudeAccount(second, ["high", "xhigh"], 20),
+        ],
+        settings: {
+          ...base.settings,
+          providerInstanceFailoverOrder: [codexMain, firstId, secondId],
+        },
+      });
+      assert.deepEqual(route.selection, {
+        instanceId: second,
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "xhigh" }],
+      });
+    },
+  );
+
+  it("keeps a sibling account eligible with its own effort when its higher-ranked model is limited", () => {
+    const claudeDriver = ProviderDriverKind.make("claudeAgent");
+    const modelWithEfforts = (slug: string, efforts: ReadonlyArray<string>) => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "effort",
+            label: "Effort",
+            type: "select" as const,
+            options: efforts.map((value) => ({ id: value, label: value })),
+          },
+        ],
+      },
+    });
+    const claudeA: ServerProvider = {
+      ...fallbackProvider(primary, claudeDriver, ["claude-opus-5-5"], claudeReset),
+      auth: { status: "authenticated", funding: "included" },
+      models: [modelWithEfforts("claude-opus-5-5", ["medium"])],
+      usageLimits: {
+        checkedAt: "2026-11-03T11:59:00.000Z",
+        windows: [
+          {
+            id: "weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 100,
+            resetsAt: claudeReset,
+          },
+        ],
+      },
+    };
+    const claudeB: ServerProvider = {
+      ...fallbackProvider(
+        second,
+        claudeDriver,
+        ["claude-opus-5-6", "claude-opus-5-5"],
+        claudeReset,
+      ),
+      auth: { status: "authenticated", funding: "included" },
+      models: [
+        modelWithEfforts("claude-opus-5-6", ["high"]),
+        modelWithEfforts("claude-opus-5-5", ["high"]),
+      ],
+      usageLimits: {
+        checkedAt: "2026-11-03T11:59:00.000Z",
+        windows: [
+          {
+            id: "weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 20,
+            resetsAt: claudeReset,
+          },
+          {
+            id: "opus-5-6",
+            kind: "other",
+            label: "Opus 5.6",
+            scope: { models: ["claude-opus-5-6"] },
+            usedPercent: 100,
+            resetsAt: claudeReset,
+          },
+        ],
+      },
+    };
+    const base = input([codexMain, primary]);
+    const route = failoverLimitedLaunch({
+      ...base,
+      selection: { instanceId: codexMain, model: "gpt-6.3-astra" },
+      recheck,
+      providers: [astraAccount(codexMain, true), claudeA, claudeB],
+      settings: {
+        ...base.settings,
+        providerInstanceFailoverOrder: [codexMain, primary, second],
+      },
+    });
+    assert.deepEqual(route.selection, {
+      instanceId: second,
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "high" }],
+    });
+  });
+
   it("keeps all limited accounts in the wait when they advertise different model IDs", () => {
     const base = input([primary, second, codexMain, codexSpare, museMain]);
     const block = usageBlock({
@@ -3082,7 +3485,7 @@ describe("cross-provider launch routing", () => {
       instanceId: agMain,
       model: "gemini-4-neon",
     });
-    assert.deepEqual(geminiRoute.selection.options, [{ id: "thinking_level", value: "xhigh" }]);
+    assert.deepEqual(geminiRoute.selection.options, [{ id: "thinking_level", value: "high" }]);
     assert.isNull(usageBlock({ ...geminiContext, delegates: [] }));
 
     // When Gemini is exhausted on all Antigravity accounts, falls back to rank-2 Claude Opus 3P.
@@ -7579,6 +7982,7 @@ describe("judgeAutoContinuation (AB#21592)", () => {
       })),
     });
   const high = [{ id: "effort", value: "high" }];
+  const max = [{ id: "effort", value: "max" }];
   const fast = [...high, { id: "fastMode", value: true }];
   const on = (model: string, options?: ModelSelection["options"]): ModelSelection => ({
     instanceId: primary,
@@ -7762,9 +8166,9 @@ describe("judgeAutoContinuation (AB#21592)", () => {
     },
     {
       what: "only the saved effort, when Auto has no other for that model",
-      account: listing([{ slug: opus, capabilities: effort("high") }]),
-      saved: on(older, high),
-      options: [high],
+      account: listing([{ slug: opus, capabilities: effort("max") }]),
+      saved: on(older, max),
+      options: [max],
     },
     {
       what: "only the options the message asked for",
@@ -7900,7 +8304,7 @@ describe("judgeAutoContinuation (AB#21592)", () => {
       what: "leaves an account without room",
       saved: "opus-next",
       accounts: [{ ...listing([opus]), ...usage(100) }, peer([opus])],
-      route: { kind: "reroute" },
+      route: { kind: "reroute", driver: claudeDriver },
     },
     {
       what: "moves to a new version on another account when its own offers Auto nothing",
@@ -7912,7 +8316,7 @@ describe("judgeAutoContinuation (AB#21592)", () => {
       what: "leaves an account that offers Auto nothing when no other account has a version",
       saved: older,
       accounts: [listing([sonnet]), peer([sonnet])],
-      route: { kind: "reroute" },
+      route: { kind: "reroute", driver: claudeDriver },
     },
     {
       what: "moves to a new version on another account before a model only its work's tier brings in",
@@ -8338,7 +8742,7 @@ describe("judgeAutoContinuation (AB#21592)", () => {
         const routing = yield* AccountRouting.AccountRouting;
         assert.deepEqual(
           yield* routing.routeStartedAuto!({ ...launch, unproven, selection: on(older) }),
-          { kind: "reroute" },
+          { kind: "reroute", driver: claudeDriver },
         );
       }).pipe(
         Effect.provide(
@@ -9072,6 +9476,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
           const next = { ...launch, autoRunId: runId };
           assert.deepEqual(yield* routing.routeStartedAuto!(next), {
             kind: "reroute",
+            driver: codex,
             routingConstraints: asked,
           });
           assert.deepEqual(reads, [

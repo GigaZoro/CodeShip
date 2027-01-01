@@ -26,7 +26,7 @@ import { threadIssueKeysEqual } from "@t3tools/contracts/issue";
 import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
 import { incidentOfFixThread } from "@t3tools/contracts/monitoring";
 import {
-  AutoRoutingConstraints,
+  AutoRouteConstraints,
   hasVendorExclusions,
   ModelSelection,
 } from "@t3tools/contracts/modelSelection";
@@ -152,6 +152,7 @@ import {
   modelPicksEqual,
   modelSelectionsEqual,
   pinnedModelSelection,
+  withModelSelectionOptions,
 } from "@t3tools/shared/model";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import { modelSwitchSince } from "./modelSwitch.ts";
@@ -1257,13 +1258,25 @@ function dispatchKeepsAuto(
 const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLinkedPullRequest));
 // Resume must match the whole selection that Auto checked, including the linked allowance.
 const queuedSelectionsEqual = Schema.toEquivalence(ModelSelection);
-const routingConstraintsEqual = Schema.toEquivalence(AutoRoutingConstraints);
+const routingConstraintsEqual = Schema.toEquivalence(AutoRouteConstraints);
 
-function pendingAutoRoute(run: OrchestrationV2Run) {
+/** What `run` keeps for its next Auto route once the decision it waited with no longer stands. */
+function pendingAutoRoute(
+  { thread, runs }: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+  run: OrchestrationV2Run,
+) {
   const constraints = run.queueRoutingConstraints ?? run.autoRoute?.routingConstraints;
+  // A message that stays on the chat's route records no decision of its own.
+  const decision = run.autoRoute ?? matchingAutoRoute(thread.autoRouteOwnerRunId, run, runs);
+  const picks =
+    run.queuePickedOptions ??
+    (decision?.requiredOptions?.length
+      ? { driver: decision.driver, options: decision.requiredOptions }
+      : undefined);
   return {
     queueNeedsAutoRoute: true as const,
     ...(constraints === undefined ? {} : { queueRoutingConstraints: constraints }),
+    ...(picks === undefined ? {} : { queuePickedOptions: picks }),
   };
 }
 
@@ -1272,11 +1285,12 @@ function matchesQueuedConstraints(
   decision: NonNullable<OrchestrationV2Run["autoRoute"]>,
 ) {
   const asked = run.queueRoutingConstraints ?? run.autoRoute?.routingConstraints;
-  return (
-    asked === undefined ||
-    (decision.routingConstraints !== undefined &&
-      routingConstraintsEqual(asked, decision.routingConstraints))
-  );
+  if (asked === undefined) return true;
+  if (decision.routingConstraints === undefined) return false;
+  // A decision adds the role, which a run queued before roles were stored does not name.
+  const { role: _askedRole, ...wanted } = asked;
+  const { role: _role, ...decided } = decision.routingConstraints;
+  return routingConstraintsEqual(wanted, decided);
 }
 
 /** Unfinished runs (including queued) or open requests block moving a thread to another project. */
@@ -2465,6 +2479,12 @@ function queuedRunModelSelection(
   run: OrchestrationV2Run,
 ): ModelSelection {
   const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+  // A wake shows a turn its account already started, so it stays on that account. There it runs on
+  // the chat's current pick; the one saved when it queued may be older.
+  if (message !== undefined && isBufferedProviderNotification(message)) {
+    const current = resolvedThreadModelSelection(projection);
+    return current.instanceId === run.modelSelection.instanceId ? current : run.modelSelection;
+  }
   if (!followsCurrentConversation(message)) return run.modelSelection;
   if (run.autoRoute !== undefined && threadIsAuto(projection.thread)) {
     return pinnedModelSelection(run.modelSelection);
@@ -2572,12 +2592,13 @@ function stopRequestOf(
     : "guard";
 }
 
-/** The last queued run that chooses a selection for messages behind it. */
+/** The last queued run that chooses a selection for messages behind it. A wake never does. */
 function queueTailSelectionOwner(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
 ): OrchestrationV2Run | undefined {
   return queuedRunsInDeliveryOrder(projection).findLast((run) => {
     const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+    if (message !== undefined && isBufferedProviderNotification(message)) return false;
     return (
       !followsCurrentConversation(message) ||
       (run.autoRoute !== undefined && threadIsAuto(projection.thread))
@@ -5135,7 +5156,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const { autoRoute: _superseded, ...run } = originalRun;
             nextRun = {
               ...run,
-              ...(originalAuto ? pendingAutoRoute(originalRun) : {}),
+              ...(originalAuto ? pendingAutoRoute(projection, originalRun) : {}),
               ...(route.failover.crossProviderFrom === undefined
                 ? {}
                 : { crossProviderFailoverFrom: route.failover.crossProviderFrom }),
@@ -5176,10 +5197,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const queuedKeepAuto = wake
           ? queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage)
           : originalAuto;
+        const bufferedWake = isBufferedWake(projection, queuedRun);
         // A queued edit or a change of owner can invalidate an earlier decision. Keep
         // the message intact. No registry lookup or provider call belongs in this lock.
+        // A wake's turn is already under way on its account, so there is nothing to route.
         if (
           queuedKeepAuto &&
+          !bufferedWake &&
           (queuedRun.queueNeedsAutoRoute ||
             matchingAutoRoute(
               projection.thread.autoRouteOwnerRunId,
@@ -5198,7 +5222,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               runId: queuedRun.id,
               providerInstanceId: queuedRun.providerInstanceId,
               occurredAt: yield* DateTime.now,
-              payload: { ...withQueueHold(queuedRun, true), ...pendingAutoRoute(queuedRun) },
+              payload: {
+                ...withQueueHold(queuedRun, true),
+                ...pendingAutoRoute(projection, queuedRun),
+              },
             },
           ]);
           markAdmitted();
@@ -5716,6 +5743,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           queueHeldByUpdateDrain: _byDrain,
           queueNeedsAutoRoute: _needsRoute,
           queueRoutingConstraints: _requirements,
+          queuePickedOptions: _picks,
           repoCapStartedByPerson: _personStart,
           ...queuedRunBase
         } = queuedRun.queueHeldByRepoCap === true ? withoutQueueHold(queuedRun) : queuedRun;
@@ -5910,15 +5938,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const detachReason = freshContext
           ? FRESH_CONTEXT_DETACH_REASON
           : "Provider or model selection changed.";
-        const nextQueuedThreadSelection = threadSelectionWithAuto(
-          queuedRun.modelSelection,
-          queuedKeepAuto,
-        );
+        // A wake never picks for the chat, whichever account it runs on.
+        const nextQueuedThreadSelection = bufferedWake
+          ? projection.thread.modelSelection
+          : threadSelectionWithAuto(queuedRun.modelSelection, queuedKeepAuto);
         const nextQueuedAutoOwner =
           queuedRun.autoRoute !== undefined
             ? queuedRun.id
-            : queuedKeepAuto &&
-                modelSelectionsEqual(projection.thread.modelSelection, queuedRun.modelSelection)
+            : bufferedWake ||
+                (queuedKeepAuto &&
+                  modelSelectionsEqual(projection.thread.modelSelection, queuedRun.modelSelection))
               ? projection.thread.autoRouteOwnerRunId
               : undefined;
         const queuedSelectionChanged =
@@ -10368,12 +10397,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // A deferred selection does not change the running attempt's decision. The next
       // turn will need its own decision if the pick differs from the current owner.
       const steerKeepAuto = input.autoRoute !== undefined;
-      const nextSteerThreadSelection = threadSelectionWithAuto(input.modelSelection, steerKeepAuto);
       const nextSteerAutoOwner =
         steerKeepAuto &&
         modelSelectionsEqual(input.projection.thread.modelSelection, input.modelSelection)
           ? input.projection.thread.autoRouteOwnerRunId
           : undefined;
+      // Options saved without the route that chose them count as picked by someone.
+      const nextSteerThreadSelection = threadSelectionWithAuto(
+        input.autoRoute !== undefined && nextSteerAutoOwner === undefined
+          ? withModelSelectionOptions(input.modelSelection, input.autoRoute.requiredOptions)
+          : input.modelSelection,
+        steerKeepAuto,
+      );
       if (
         steerCarriesSelection &&
         (instanceChanged ||
@@ -13418,7 +13453,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // Admission and the thread lock are separate. A competing dispatch can invalidate a
     // decision between them. Do not create a runnable placeholder or commit its receipt.
+    // A wake's turn is already under way, so there is no decision to check.
     if (
+      !isBufferedProviderNotification(incomingMessage) &&
       dispatchKeepsAuto(projection.thread, command, autoRoute) &&
       matchingAutoRoute(
         admissionOwnerRunId,
@@ -19115,6 +19152,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               autoRoute,
               queueNeedsAutoRoute: _needsRoute,
               queueRoutingConstraints: _requirements,
+              queuePickedOptions: _picks,
               ...baseRun
             } = queuedRun;
             const wantsAuto = command.modelSelection?.quotaAwareAuto === true;
@@ -19137,7 +19175,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ...(decision && matchesQueuedConstraints(queuedRun, decision)
                 ? { autoRoute: decision }
                 : wantsAuto
-                  ? pendingAutoRoute(queuedRun)
+                  ? pendingAutoRoute(projection, queuedRun)
                   : {}),
               modelSelection: editedSelection,
               providerInstanceId: editedSelection.instanceId,
@@ -24733,6 +24771,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const {
             queueNeedsAutoRoute: _needsRoute,
             queueRoutingConstraints: _requirements,
+            queuePickedOptions: _picks,
             ...run
           } = nextRun;
           routedRun = {
