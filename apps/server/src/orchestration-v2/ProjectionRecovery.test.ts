@@ -477,7 +477,8 @@ it.effect("selects unfinished recovery work without reading settled thread histo
       },
     });
     const delivery = yield* createThread("delivery", { archivedAt: now });
-    yield* createRun(delivery, "completed", {
+    yield* createRun(delivery, "completed", { ordinal: 2 });
+    const deliveryRun = yield* createRun(delivery, "completed", {
       delegatedCompletion: {
         disposition: "open",
         nextGeneration: 2,
@@ -494,27 +495,39 @@ it.effect("selects unfinished recovery work without reading settled thread histo
       WHERE thread_id = ${queued} AND ordinal = 1
     `;
     assert.deepEqual(yield* projections.getRecoveryThreadIds("queued-runs"), [queued]);
-    for (const [kind, expected, index] of [
+    const lookups: ReadonlyArray<
+      readonly [
+        read: Effect.Effect<ReadonlyArray<string>, ProjectionStore.ProjectionStoreV2Error>,
+        expected: ReadonlyArray<string>,
+        index: string,
+      ]
+    > = [
       [
-        "runtime",
+        projections.getRecoveryThreadIds("runtime"),
         [queued, archived, blocked, archivedAnswering, background, outboxOnly, requestOnly],
         "nodes_live_idx",
       ],
-      ["delegated-completions", [delivery], "runs_delegated_delivery_idx"],
-      ["subagent-results", [], "threads_subagent_result_idx"],
-    ] as const) {
+      [
+        projections.getRecoveryThreadIds("delegated-completions"),
+        [delivery],
+        "runs_delegated_delivery_idx",
+      ],
+      [
+        projections.getRunIdsWithCompletionDelivery(delivery),
+        [deliveryRun],
+        "runs_delegated_delivery_idx",
+      ],
+      [projections.getRecoveryThreadIds("subagent-results"), [], "threads_subagent_result_idx"],
+    ];
+    for (const [read, expected, index] of lookups) {
       const statements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
       const observe: Statement.Transformer = (statement) => {
         statements.push(statement.compile());
         return Effect.succeed(statement);
       };
       assert.deepEqual(
-        new Set(
-          yield* projections
-            .getRecoveryThreadIds(kind)
-            .pipe(Effect.provideService(Statement.CurrentTransformer, observe)),
-        ),
-        new Set<ThreadId>(expected),
+        new Set(yield* read.pipe(Effect.provideService(Statement.CurrentTransformer, observe))),
+        new Set(expected),
       );
       const [query, params] = statements[0]!;
       const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
