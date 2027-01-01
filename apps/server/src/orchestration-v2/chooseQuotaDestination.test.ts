@@ -567,6 +567,15 @@ it.effect.each(["unknown", "included"] as const)(
 
 it.effect.each([
   {
+    outcome: "keeps a picked effort when the replacement still offers it",
+    full: [],
+    expected: {
+      kind: "selected",
+      decision: { selection: { model: "claude-opus-5-6" } },
+      requiredOptions: [{ id: "effort", value: "low" }],
+    },
+  },
+  {
     outcome: "takes the next way when the best one is at its limit",
     full: ["claude-opus-5-6"],
     expected: {
@@ -589,7 +598,7 @@ it.effect.each([
     const [window] = provider("claudeAgent").usageLimits!.windows;
     const account = claudeAccount(
       "owner",
-      { "claude-opus-5-6": ["high"], "claude-opus-5-5": ["xhigh"] },
+      { "claude-opus-5-6": ["low"], "claude-opus-5-5": ["xhigh"] },
       {
         windows: [
           window!,
@@ -602,18 +611,19 @@ it.effect.each([
         ],
       },
     );
-    const high = [{ id: "effort", value: "high" }];
+    const low = [{ id: "effort", value: "low" }];
     const result = yield* chooseQuotaDestination(
       {
         ...configuredContext([account]),
-        selections: [high, undefined].flatMap((options) =>
+        selections: [low, undefined].flatMap((options) =>
           resolveQuotaAwareAutoProfiles(account, undefined, options),
         ),
       },
       "interactive",
       {
+        requiredOptions: low,
         continuation: AccountRouting.autoContinuationWays(
-          { instanceId: account.instanceId, model: "claude-opus-5-4", options: high },
+          { instanceId: account.instanceId, model: "claude-opus-5-4", options: low },
           { keepsOptions: true },
         ),
       },

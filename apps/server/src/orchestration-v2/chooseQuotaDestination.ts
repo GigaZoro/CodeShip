@@ -108,10 +108,14 @@ interface DestinationOptions {
   readonly acceptsModel?: (provider: ServerProvider, model: string) => boolean;
   readonly accepts?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
-  /** The ways to go on with a started chat, best first, instead of `requiredOptions`. */
+  /** The ways to go on with a started chat, best first. */
   readonly continuation?: (provider: ServerProvider) => ReadonlyArray<AutoContinuationWay>;
   readonly routingConstraints?: AutoRouteConstraints | undefined;
 }
+
+type RouteOptions = Omit<DestinationOptions, "continuation"> & {
+  readonly way?: AutoContinuationWay;
+};
 
 const workSeries = (workClass: string, role?: DelegatedTaskRole | null) =>
   workClass === "delegated" && role ? workClass + "/" + role : workClass;
@@ -568,7 +572,7 @@ export function excludesQuotaVendor(
 const chooseWithVendorRules = Effect.fn("AutoQuota.chooseWithVendorRules")(function* (
   context: AutoQuotaCandidateContext,
   workClass: AutoRouteDecision["workClass"],
-  options: DestinationOptions,
+  options: RouteOptions,
 ) {
   const { routingConstraints } = options;
   if (excludedVendorFamilies(routingConstraints).size > 0) {
@@ -593,12 +597,12 @@ export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(f
 ) {
   const { continuation, ...request } = options;
   if (continuation === undefined) return yield* chooseWithVendorRules(context, workClass, options);
-  const choose = ({ requiredOptions, continues }: AutoContinuationWay) =>
+  const choose = (way: AutoContinuationWay) =>
     chooseWithVendorRules(context, workClass, {
       ...request,
-      requiredOptions,
+      way,
       accepts: (provider, selection) =>
-        (request.accepts?.(provider, selection) ?? true) && continues(provider, selection),
+        (request.accepts?.(provider, selection) ?? true) && way.continues(provider, selection),
     });
   const [best = NO_WAY, ...others] = context.providers.flatMap(continuation);
   const first = yield* choose(best);
@@ -630,7 +634,7 @@ function fundingIssue(auth: ServerProvider["auth"], source: AutoRouteExclusion["
 function requestSelections(
   context: AutoQuotaCandidateContext,
   seat: ProviderWorkflowParticipant | undefined,
-  options: DestinationOptions,
+  options: RouteOptions,
   role: DelegatedTaskRole | undefined,
   supposedlyFunded?: ReadonlySet<string>,
 ) {
@@ -638,7 +642,7 @@ function requestSelections(
   return selectionsForSeat(
     context,
     seat,
-    options.requiredOptions,
+    options.way ? options.way.requiredOptions : options.requiredOptions,
     statesAutoTier(options.routingConstraints),
     autoEffortTier(options.routingConstraints, role),
     supposedlyFunded,
@@ -740,7 +744,7 @@ function routeExclusions(
 const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   context: AutoQuotaCandidateContext,
   workClass: AutoRouteDecision["workClass"],
-  options: DestinationOptions,
+  options: RouteOptions,
 ) {
   const demand = yield* acceptedDemand(context.projectId, options);
   if (!demand || "refusal" in demand)
@@ -1147,7 +1151,8 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     )[0];
   const winnerProvider = current.get(winner.route.selection.instanceId);
   const model = modelsBySlug(winnerProvider?.models ?? []).get(winner.route.selection.model);
-  const effortOption = model?.capabilities?.optionDescriptors?.find(isReasoningEffortOption);
+  const descriptors = model?.capabilities?.optionDescriptors;
+  const effortOption = descriptors?.find(isReasoningEffortOption);
   const selectedEffort = winner.route.selection.options?.find(
     (o) => o.id === effortOption?.id,
   )?.value;
@@ -1193,10 +1198,16 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     observedAt: binding?.window.observedAt ?? observed[0] ?? null,
     inventory: winner.route.inventory,
   };
+  // A continuation can reuse Auto's effort without pinning it for the next turn.
+  const requiredOptions = options.way
+    ? withLegacyOptionSelections(descriptors, options.requiredOptions)?.filter(({ id, value }) =>
+        decision.selection.options?.some((o) => o.id === id && o.value === value),
+      )
+    : options.requiredOptions;
   return {
     kind: "selected" as const,
     decision,
-    requiredOptions: options.requiredOptions,
+    requiredOptions: requiredOptions?.length ? requiredOptions : undefined,
     exclusions,
     fundingEvidence:
       winnerProvider &&

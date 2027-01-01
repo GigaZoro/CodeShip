@@ -60,7 +60,6 @@ import {
 } from "@t3tools/contracts/chatAttachment";
 import {
   hasVendorExclusions,
-  type AutoRouteConstraints,
   type AutoRoutingConstraints,
   type ModelSelection,
 } from "@t3tools/contracts/modelSelection";
@@ -1929,8 +1928,8 @@ const make = Effect.gen(function* () {
           const { requiredOptions: _priorOptions, ...baseDestination } = destination;
           const requestedOptions =
             command.requestedModelSelection === undefined &&
-            command.type === "message.dispatch" &&
-            typedByPersonInClient(command)
+            (recoveryTarget ||
+              (command.type === "message.dispatch" && typedByPersonInClient(command)))
               ? undefined
               : rerouteOptions;
           const route = waiting?.autoRoute ?? proven;
@@ -1945,10 +1944,7 @@ const make = Effect.gen(function* () {
           const ask: AccountRouting.AutoContinuationAsk = {
             accepts: baseDestination.accepts,
             routingConstraints: inherited,
-            requiredOptions:
-              recoveryTarget && command.requestedModelSelection === undefined
-                ? undefined
-                : requestedOptions,
+            requiredOptions: requestedOptions,
             keepsOptions:
               recoveryTarget !== undefined || route !== undefined || picks !== undefined,
           };
