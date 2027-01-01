@@ -48,6 +48,7 @@ import {
   type ActiveTurnWorkspace,
   type BlockedResultValidationState,
   type ProjectionOpenCommandTask,
+  ProjectionStoreSetupError,
   ProjectionStoreThreadNotFoundError,
   type ProjectionTurnCommandCheckout,
   ProjectionStoreV2,
@@ -174,6 +175,7 @@ const runOf = (threadId: ThreadId) => RunId.make(`run:${threadId}`);
 function makeAdmissionDependencies(input: {
   readonly statfs?: HostResources.StatFs;
   readonly activeWorkspaces?: ReadonlyArray<ActiveTurnWorkspace>;
+  readonly activeWorkspacesError?: ProjectionStoreSetupError;
   readonly afterActiveTurnWorkspaces?: Effect.Effect<void>;
   readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
   readonly turnCommands?: ReadonlyArray<ProjectionTurnCommandCheckout>;
@@ -183,6 +185,7 @@ function makeAdmissionDependencies(input: {
     ReturnType<ProjectionStoreV2["Service"]["getRepoCapacityWorktrees"]>
   >;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
+  readonly getThreadError?: (threadId: ThreadId) => ProjectionStoreSetupError | undefined;
   readonly awaitingLanding?: ReadonlyArray<ThreadId>;
   /** Changes under way that are not ready to land: sent back, or with checks still red. */
   readonly inFlight?: ReadonlyArray<ThreadId>;
@@ -257,6 +260,9 @@ function makeAdmissionDependencies(input: {
     Layer.mock(ProjectionStoreV2)({
       getActiveTurnWorkspaces: () =>
         Effect.suspend(() => {
+          if (input.activeWorkspacesError !== undefined) {
+            return Effect.fail(input.activeWorkspacesError);
+          }
           const snapshot = [...(input.activeWorkspaces ?? [])];
           return (input.afterActiveTurnWorkspaces ?? Effect.void).pipe(Effect.as(snapshot));
         }),
@@ -317,6 +323,8 @@ function makeAdmissionDependencies(input: {
       getScheduledCapExemption: (threadId) =>
         Effect.succeed(input.capExemptions?.get(threadId) ?? null),
       getThread: (threadId) => {
+        const injectedError = input.getThreadError?.(threadId);
+        if (injectedError !== undefined) return Effect.fail(injectedError);
         const found = threads.get(threadId);
         return found === undefined
           ? Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId }))
@@ -1442,6 +1450,111 @@ describe("RepoConcurrencyAdmission.check", () => {
           );
         }).pipe(Effect.provide(layer));
       },
+    );
+
+    it.effect(
+      "refuses result wakes with capacityUnread when active-workspace or thread projection queries fail",
+      () =>
+        Effect.gen(function* () {
+          const activeThreadId = ThreadId.make("thread:unread-active-x");
+          const wakeThreadId = ThreadId.make("thread:unread-wake-y");
+          const activeThread: OrchestrationV2AppThread = {
+            ...gateThread,
+            id: activeThreadId,
+            worktreePath: null,
+          };
+          const wakeThread: OrchestrationV2AppThread = {
+            ...gateThread,
+            id: wakeThreadId,
+            worktreePath: "/wt/codeship-wake",
+          };
+          const dbError = new ProjectionStoreSetupError({ cause: "sqlite busy" });
+
+          // Case 1: getActiveTurnWorkspaces fails with typed Effect error while X runs a turn.
+          const activeFailRecords: Array<Record<string, unknown>> = [];
+          const activeFailLayer = makeAdmissionLayer({
+            activeWorkspacesError: dbError,
+            threads: new Map([
+              [activeThreadId, activeThread],
+              [wakeThreadId, wakeThread],
+            ]),
+          }).pipe(
+            Layer.provide(gateSettings("enforce", 1)),
+            Layer.provide(recordingJournal(activeFailRecords)),
+          );
+          const { decision: activeFailDecision, shares: activeFailShares } = yield* Effect.gen(
+            function* () {
+              const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+              const decision = yield* admission.check({
+                projectId: TARGET_PROJECT_ID,
+                wakeThreadId,
+                resumesResult: runOf(wakeThreadId),
+              });
+              const shares = yield* admission.seatShares!;
+              return { decision, shares };
+            },
+          ).pipe(Effect.provide(activeFailLayer));
+          assert.isFalse(activeFailDecision.allowed);
+          assert.equal(activeFailDecision.gateFailure, "machine_full");
+          assert.equal(activeFailRecords.at(-1)?.capacityUnread, true);
+          assert.isUndefined(activeFailRecords.at(-1)?.occupied);
+          assert.equal(activeFailShares.here, Number.POSITIVE_INFINITY);
+
+          // Case 2: getThread fails on the woken chat itself (even under short memory, must NOT
+          // misclassify Y as passive and skip seat/memory checks).
+          const wakeThreadFailRecords: Array<Record<string, unknown>> = [];
+          const wakeThreadFailLayer = makeAdmissionLayer({
+            memoryShortage: SHORT_MEMORY,
+            threads: new Map([[wakeThreadId, wakeThread]]),
+            getThreadError: (id) => (id === wakeThreadId ? dbError : undefined),
+          }).pipe(
+            Layer.provide(gateSettings("enforce", 2)),
+            Layer.provide(recordingJournal(wakeThreadFailRecords)),
+          );
+          const wakeThreadFailDecision = yield* Effect.gen(function* () {
+            const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+            return yield* admission.check({
+              projectId: TARGET_PROJECT_ID,
+              wakeThreadId,
+            });
+          }).pipe(Effect.provide(wakeThreadFailLayer));
+          assert.isFalse(wakeThreadFailDecision.allowed);
+          assert.equal(wakeThreadFailDecision.gateFailure, "machine_full");
+          assert.equal(wakeThreadFailRecords.at(-1)?.capacityUnread, true);
+          assert.isUndefined(wakeThreadFailRecords.at(-1)?.occupied);
+
+          // Case 3: getThread fails on an active-turn thread X (hiding X's implementation seat).
+          const activeThreadLookupFailRecords: Array<Record<string, unknown>> = [];
+          const activeThreadLookupFailLayer = makeAdmissionLayer({
+            activeWorkspaces: [
+              {
+                threadId: activeThreadId,
+                projectId: TARGET_PROJECT_ID,
+                worktreePath: null,
+              },
+            ],
+            threads: new Map([
+              [activeThreadId, activeThread],
+              [wakeThreadId, wakeThread],
+            ]),
+            getThreadError: (id) => (id === activeThreadId ? dbError : undefined),
+          }).pipe(
+            Layer.provide(gateSettings("enforce", 1)),
+            Layer.provide(recordingJournal(activeThreadLookupFailRecords)),
+          );
+          const activeLookupDecision = yield* Effect.gen(function* () {
+            const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+            return yield* admission.check({
+              projectId: TARGET_PROJECT_ID,
+              wakeThreadId,
+              resumesResult: runOf(wakeThreadId),
+            });
+          }).pipe(Effect.provide(activeThreadLookupFailLayer));
+          assert.isFalse(activeLookupDecision.allowed);
+          assert.equal(activeLookupDecision.gateFailure, "machine_full");
+          assert.equal(activeThreadLookupFailRecords.at(-1)?.capacityUnread, true);
+          assert.isUndefined(activeThreadLookupFailRecords.at(-1)?.occupied);
+        }),
     );
   });
 

@@ -9519,10 +9519,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
                 AND claim.thread_id NOT IN (SELECT value FROM json_each(${excludedJson}))
                 AND NOT EXISTS (
-                  SELECT 1 FROM orchestration_v2_projection_runs AS wake
-                  WHERE wake.thread_id = claim.thread_id
-                    AND json_extract(wake.payload_json, '$.userMessageId') =
+                  SELECT 1
+                  FROM orchestration_v2_projection_messages AS wake_msg
+                  JOIN orchestration_v2_projection_runs AS wake
+                    ON wake.run_id = wake_msg.run_id
+                  WHERE wake_msg.message_id =
                         json_extract(claim.payload_json, '$.delegatedCompletion.delivery.messageId')
+                    AND wake_msg.thread_id = claim.thread_id
+                    AND wake.thread_id = claim.thread_id
+                    AND json_extract(wake.payload_json, '$.userMessageId') = wake_msg.message_id
                 )
                 AND NOT EXISTS (
                   SELECT 1 FROM orchestration_v2_projection_runs AS active

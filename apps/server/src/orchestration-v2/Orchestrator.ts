@@ -3333,6 +3333,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
+  const createDelegatedCompletionDelivery = Effect.fn(
+    "Orchestrator.createDelegatedCompletionDelivery",
+  )(function* (input: {
+    readonly threadId: ThreadId;
+    readonly generation: number;
+    readonly taskIds: ReadonlyArray<NodeId>;
+  }) {
+    const ordinal =
+      (yield* mapDelegatedCompletionError(projectionStore.getMessageCount(input.threadId))) + 1;
+    const messageId = yield* mapDelegatedCompletionError(
+      idAllocator.allocate.message({
+        threadId: input.threadId,
+        ordinal,
+      }),
+    );
+    const claimedOrder = yield* mapDelegatedCompletionError(allocateResultArrivalOrder());
+    return {
+      generation: input.generation,
+      messageId,
+      taskIds: [...input.taskIds],
+      claimedOrder,
+    };
+  });
+
   const providerSessionIdFor = (input: {
     readonly adapter: ProviderAdapter.ProviderAdapterV2["Service"];
     readonly providerInstanceId: ProviderInstanceId;
@@ -4118,19 +4142,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const nextDelivery =
       pendingTaskIds.length === 0
         ? null
-        : {
+        : yield* createDelegatedCompletionDelivery({
+            threadId,
             generation: cohort.nextGeneration,
-            messageId: yield* mapDelegatedCompletionError(
-              idAllocator.allocate.message({
-                threadId,
-                ordinal:
-                  (yield* mapDelegatedCompletionError(projectionStore.getMessageCount(threadId))) +
-                  1,
-              }),
-            ),
             taskIds: pendingTaskIds,
-            claimedOrder: yield* mapDelegatedCompletionError(allocateResultArrivalOrder()),
-          };
+          });
     const emitEvent = emit(input.events, input.command);
     const acceptedIds = new Set(delivery.taskIds);
     const pendingIds = new Set(pendingTaskIds);
@@ -4405,6 +4421,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const updates: Array<OrchestrationV2Run> = [];
     const index = lazyMessageIndex(projection.messages);
     let pendingRestart: boolean | undefined;
+    let pendingLaunch: boolean | undefined;
     for (const run of projection.runs) {
       if (run.status !== "queued") continue;
       const message = index.byId().get(run.userMessageId);
@@ -4428,12 +4445,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           withoutDrain.repoCapStartedByPerson !== true
         ) {
           pendingRestart ??= yield* hasPendingRestartContinuation(projection.runs);
+          pendingLaunch ??= awaitsRepoCapLaunch(projection.runs);
           // A pending restart continuation owns unheld legacy completions ahead of the repo-cap
           // seat line so SQL does not count them as eligible results ahead of other chats.
           updates.push(
             holdForRestartOrResult(withoutDrain, {
               pendingRestart,
-              awaitsRepoCapLaunch: awaitsRepoCapLaunch(projection.runs),
+              awaitsRepoCapLaunch: pendingLaunch,
               runIsResult: true,
             }),
           );
@@ -23162,25 +23180,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
 
     const generation = cohort?.nextGeneration ?? 1;
-    const messageId = yield* mapDelegatedCompletionError(
-      idAllocator.allocate.message({
-        threadId: input.parentRun.threadId,
-        ordinal:
-          (yield* mapDelegatedCompletionError(
-            projectionStore.getMessageCount(input.parentRun.threadId),
-          )) + 1,
-      }),
-    );
+    const nextDelivery = yield* createDelegatedCompletionDelivery({
+      threadId: input.parentRun.threadId,
+      generation,
+      taskIds: [input.task.id],
+    });
     const nextCohort = {
       ...cohort,
       disposition: "open" as const,
       nextGeneration: generation + 1,
-      delivery: {
-        generation,
-        messageId,
-        taskIds: [input.task.id],
-        claimedOrder: yield* mapDelegatedCompletionError(allocateResultArrivalOrder()),
-      },
+      delivery: nextDelivery,
     };
     return {
       task: {
@@ -24059,19 +24068,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection.thread.deletedAt === null &&
       pendingTaskIds.length > 0;
     const nextDelivery = canReserveFollowUp
-      ? {
+      ? yield* createDelegatedCompletionDelivery({
+          threadId: projection.thread.id,
           generation: cohort.nextGeneration,
-          messageId: yield* mapDelegatedCompletionError(
-            idAllocator.allocate.message({
-              threadId,
-              ordinal:
-                (yield* mapDelegatedCompletionError(
-                  projectionStore.getMessageCount(projection.thread.id),
-                )) + 1,
-            }),
-          ),
           taskIds: pendingTaskIds,
-        }
+        })
       : null;
     if (nextDelivery !== null) {
       for (const taskId of pendingTaskIds) {
@@ -24781,11 +24782,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ),
               )
             : undefined;
+        const pendingLaunch = awaitsRepoCapLaunch(projection.runs);
         const recordsPersonLaunchPick =
-          releasedBy === "client" &&
-          !revived &&
-          nextRun !== undefined &&
-          awaitsRepoCapLaunch(projection.runs);
+          releasedBy === "client" && !revived && nextRun !== undefined && pendingLaunch;
         const pendingContinuationForMcp =
           releasedBy === "mcp" &&
           !revived &&
@@ -24817,7 +24816,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const released = pendingContinuationForMcp
             ? holdForRestartOrResult(run, {
                 pendingRestart: true,
-                awaitsRepoCapLaunch: awaitsRepoCapLaunch(projection.runs),
+                awaitsRepoCapLaunch: pendingLaunch,
                 runIsResult,
               })
             : releaseQueue(

@@ -752,6 +752,8 @@ export interface WakeDelta {
 
 export interface LocalCapacityWithUnits {
   readonly capacity: OrchestratorMcpMachineCapacity;
+  /** True when a seat-critical projection query failed, so authoritative admission must fail closed. */
+  readonly capacityUnread: boolean;
   /** Each counted landing unit on this machine by its landing chat, without `wakeThreadId`; kept off the wire. */
   readonly unitsByHead: ReadonlyMap<ThreadId, CountedUnit>;
   /** `unitsByHead` with only the members that have something running. */
@@ -852,10 +854,37 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         targetRepoKeys !== undefined && keys.some((key) => targetRepoKeys.includes(key));
       let targetSlots = 0;
       let targetFinished = 0;
+      let capacityUnread = false;
+      const readSeatCritical = <A, E, R>(
+        label: string,
+        effect: Effect.Effect<A, E, R>,
+        fallback: () => A,
+        ignoreError?: (error: E) => boolean,
+      ): Effect.Effect<A, never, R> =>
+        effect.pipe(
+          Effect.catch((error) => {
+            if (ignoreError !== undefined && ignoreError(error)) {
+              return Effect.sync(fallback);
+            }
+            capacityUnread = true;
+            return Effect.logWarning("machine-placement.capacity-read-failed", {
+              query: label,
+              cause: error,
+            }).pipe(Effect.map(fallback));
+          }),
+          Effect.catchDefect((defect) => {
+            capacityUnread = true;
+            return Effect.logWarning("machine-placement.capacity-read-failed", {
+              query: label,
+              cause: defect,
+            }).pipe(Effect.map(fallback));
+          }),
+        );
 
       if (Option.isNone(deps.projections)) {
         const wakeSlots = deps.wakeThreadId === undefined ? 0 : 1;
         return {
+          capacityUnread,
           occupiedImplementationSeats,
           occupiedSeatsByReason,
           finishedChangesByRepo,
@@ -881,13 +910,17 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       const [activeWorkspaces, openCommands, turnCommands, worktrees, awaitingLanding] =
         yield* Effect.all(
           [
-            fallbackOnNonInterrupt(store.getActiveTurnWorkspaces(), () => []),
-            fallbackOnNonInterrupt(store.getOpenCommandTasks, () => []),
+            readSeatCritical("getActiveTurnWorkspaces", store.getActiveTurnWorkspaces(), () => []),
+            readSeatCritical("getOpenCommandTasks", store.getOpenCommandTasks, () => []),
             fallbackOnNonInterrupt(
               Effect.suspend(() => store.getTurnCommandCheckouts?.() ?? Effect.succeed([])),
               () => [],
             ),
-            fallbackOnNonInterrupt(store.getRepoCapacityWorktrees(), () => []),
+            readSeatCritical(
+              "getRepoCapacityWorktrees",
+              store.getRepoCapacityWorktrees(),
+              () => [],
+            ),
             fallbackOnNonInterrupt(
               Effect.suspend(() => store.getThreadsAwaitingLanding ?? Effect.succeed([])),
               () => [],
@@ -981,10 +1014,15 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       let submittedReleased = 0;
 
       if (countedThreadIds.size > 0) {
+        const isNotFound = (error: unknown) =>
+          typeof error === "object" &&
+          error !== null &&
+          "_tag" in error &&
+          error._tag === "ProjectionStoreThreadNotFoundError";
         const threadEntries = yield* Effect.forEach(
           [...countedThreadIds],
           (threadId) =>
-            fallbackOnNonInterrupt(store.getThread(threadId), () => null).pipe(
+            readSeatCritical("getThread", store.getThread(threadId), () => null, isNotFound).pipe(
               Effect.map((thread) => ({ threadId, thread })),
             ),
           { concurrency: "unbounded" },
@@ -1269,6 +1307,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       }
 
       return {
+        capacityUnread,
         occupiedImplementationSeats,
         occupiedSeatsByReason,
         finishedChangesByRepo,
@@ -1307,10 +1346,14 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
     const freeCheckSlots = memoryShort ? 0 : Math.max(0, checkSlots - activeLandingCommands);
     const loadPerCore = hostMetrics.loadAverage1m / Math.max(1, hostMetrics.cpuCores);
 
+    const implementationBudget = yield* readImplementationBudget;
+
     return {
       capacity: {
-        implementationBudget: yield* readImplementationBudget,
-        occupiedImplementationSeats: projectionCounts.occupiedImplementationSeats,
+        implementationBudget,
+        occupiedImplementationSeats: projectionCounts.capacityUnread
+          ? implementationBudget.limit
+          : projectionCounts.occupiedImplementationSeats,
         occupiedSeatsByReason: projectionCounts.occupiedSeatsByReason,
         finishedChangesByRepo: projectionCounts.finishedChangesByRepo,
         loadAverage1m: hostMetrics.loadAverage1m,
@@ -1326,6 +1369,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         activeImplementationThreadsByRepo: projectionCounts.activeImplementationThreadsByRepo,
         implementationSlotHoldersByRepo: projectionCounts.implementationSlotHoldersByRepo,
       },
+      capacityUnread: projectionCounts.capacityUnread,
       unitsByHead: projectionCounts.unitsByHead,
       runningUnitsByHead: projectionCounts.runningUnitsByHead,
       wakeUnitHead: projectionCounts.wakeUnitHead,

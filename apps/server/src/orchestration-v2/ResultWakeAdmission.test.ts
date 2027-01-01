@@ -2855,18 +2855,23 @@ it.effect(
               return span;
             },
           });
-          yield* effect.pipe(Effect.withTracer(tracer));
-          return statements;
+          const value = yield* effect.pipe(Effect.withTracer(tracer));
+          return { value, statements };
         });
 
       const projections = yield* ProjectionStore.ProjectionStoreV2;
+      // Seed 97 additional real live thread rows so the 100-chat batch queries 100 live IDs.
+      const extraLiveChats: Array<ThreadId> = [];
+      for (let i = blockedChats.length; i < 100; i++) {
+        extraLiveChats.push(yield* createChat(`plan-live-${i}`));
+      }
+      const allLiveChats = [...blockedChats, ...extraLiveChats];
       for (const batchSize of [1, 3, 100]) {
-        const ids = Array.from({ length: batchSize }, (_, i) =>
-          i < blockedChats.length ? blockedChats[i]! : ThreadId.make(`thread:plan:${i}`),
-        );
-        const captured = yield* captureStatements(
+        const ids = allLiveChats.slice(0, batchSize);
+        const { value: states, statements: captured } = yield* captureStatements(
           projections.getBlockedResultValidationStates(ids),
         );
+        assert.equal(states.size, batchSize);
         const runQuery = captured.find((statement) =>
           statement.includes("FROM orchestration_v2_projection_runs"),
         );
@@ -2880,7 +2885,9 @@ it.effect(
         assert.notInclude(details, "SCAN orchestration_v2_projection_runs");
       }
 
-      const heldStatements = yield* captureStatements(projections.getHeldResultRuns({ limit: 50 }));
+      const { statements: heldStatements } = yield* captureStatements(
+        projections.getHeldResultRuns({ limit: 50 }),
+      );
       const heldQuery = heldStatements.find((statement) =>
         statement.includes("FROM orchestration_v2_projection_runs"),
       );
@@ -3098,10 +3105,11 @@ it.effect(
 );
 
 it.effect(
-  "keeps message classification and lookup strictly linear during real MCP queue.resume with many queued siblings",
+  "keeps message classification and run launch checks strictly linear during MCP queue.resume and drain reconciliation",
   () => {
     let counting = false;
     let messageIdReads = 0;
+    let runStartedAtReads = 0;
     const machine: Machine = {
       wrapOrchestratorProjections: (store) => ({
         ...store,
@@ -3114,10 +3122,10 @@ it.effect(
             ) => Effect.Effect<Record<string, unknown>, ProjectionStore.ProjectionStoreV2Error>
           )(threadId, tables, filter).pipe(
             Effect.map((records) => {
-              if (!counting || !Array.isArray(records.messages)) return records;
-              return {
-                ...records,
-                messages: (
+              if (!counting) return records;
+              const next: Record<string, unknown> = { ...records };
+              if (Array.isArray(records.messages)) {
+                next.messages = (
                   records.messages as ReadonlyArray<OrchestrationV2ConversationMessage>
                 ).map((msg) => {
                   const id = msg.id;
@@ -3130,8 +3138,23 @@ it.effect(
                     },
                   });
                   return wrapped;
-                }),
-              };
+                });
+              }
+              if (Array.isArray(records.runs)) {
+                next.runs = (records.runs as ReadonlyArray<OrchestrationV2Run>).map((run) => {
+                  const startedAt = run.startedAt;
+                  const wrapped = { ...run };
+                  Object.defineProperty(wrapped, "startedAt", {
+                    enumerable: true,
+                    get() {
+                      runStartedAtReads += 1;
+                      return startedAt;
+                    },
+                  });
+                  return wrapped;
+                });
+              }
+              return next;
             }),
           )) as ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"],
       }),
@@ -3139,15 +3162,16 @@ it.effect(
     return Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const sink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
       const now = yield* DateTime.now;
 
       const chat = yield* chatWaitingForCommand("mcp-linear-resume");
       yield* endCommand(chat);
-      const siblingCount = 20;
+      const siblingCount = 25;
       for (let i = 0; i < siblingCount; i++) {
         yield* send(chat, `mcp-linear-sibling-${i}`, "agent at a full machine");
       }
-      // Put all queued runs on a plain hold so MCP queue.resume processes all 21 queued runs.
+      // Put all queued runs on a plain hold so MCP queue.resume processes all 26 queued runs.
       const queued = (yield* orchestrator.getThreadProjection(chat)).runs.filter(
         (run) => run.status === "queued",
       );
@@ -3168,6 +3192,7 @@ it.effect(
       assert.isAtLeast(totalMessages, siblingCount + 2);
 
       messageIdReads = 0;
+      runStartedAtReads = 0;
       counting = true;
       yield* orchestrator.dispatch({
         type: "queue.resume",
@@ -3177,9 +3202,100 @@ it.effect(
       });
       counting = false;
 
-      // With O(R * M) scans, 21 queued runs x 22+ messages x 2 scans would exceed 900 reads.
-      // Indexed lookup stays strictly linear in message count.
+      // With O(R * M) scans, 26 queued runs x 27+ messages x 2 scans would exceed 1,400 reads.
       assert.isAtMost(messageIdReads, totalMessages * 5);
+
+      // Part 2: Pending restart continuation + unstarted repoCapLaunch with many queued siblings
+      // must evaluate awaitsRepoCapLaunch once per projection instead of O(R^2).
+      const restartChat = yield* createChat("mcp-linear-restart-launch");
+      yield* send(restartChat, "restart-launch-0", "agent at a full machine");
+      for (let i = 1; i <= siblingCount; i++) {
+        yield* send(restartChat, `restart-launch-${i}`, "agent at a full machine");
+      }
+      const restartRuns = (yield* orchestrator.getThreadProjection(restartChat)).runs;
+      const firstRun = restartRuns[0]!;
+      yield* sink.writeWithEffects({
+        commandId: CommandId.make("command:seed-linear-restart"),
+        events: [
+          {
+            id: EventId.make("event:linear-restart-source"),
+            type: "run.updated",
+            threadId: restartChat,
+            runId: firstRun.id,
+            occurredAt: now,
+            payload: {
+              ...firstRun,
+              status: "cancelled",
+              startedAt: now,
+              completedAt: now,
+              cancelledByRestart: true,
+            },
+          },
+          ...restartRuns.slice(1).map((run, idx) => {
+            const { queueHeldByRepoCap: _drop, ...rest } = run;
+            return {
+              id: EventId.make(`event:linear-restart-queued:${run.id}`),
+              type: "run.updated" as const,
+              threadId: restartChat,
+              runId: run.id,
+              occurredAt: now,
+              payload: {
+                ...rest,
+                queueHeld: true,
+                ...(idx === 0 ? { repoCapLaunch: "slot" as const } : {}),
+              },
+            };
+          }),
+        ],
+        effects: [
+          EffectOutbox.restartContinuationEffect({
+            commandId: CommandId.make("command:linear-restart-cont"),
+            threadId: restartChat,
+            sourceRunId: firstRun.id,
+          }),
+        ],
+      });
+      const totalRestartRuns = (yield* orchestrator.getThreadProjection(restartChat)).runs.length;
+      runStartedAtReads = 0;
+      counting = true;
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("command:mcp-linear-restart-resume"),
+        threadId: restartChat,
+        respectRepoCapHold: true,
+      });
+      counting = false;
+      // O(R^2) awaitsRepoCapLaunch inside the loop reads startedAt > 25*25 = 625 times.
+      assert.isAtMost(runStartedAtReads, totalRestartRuns * 8);
+
+      // Part 3: Drain reconciliation across many drain-held completion runs stays linear in runs.
+      const drainRuns = (yield* orchestrator.getThreadProjection(restartChat)).runs.filter(
+        (run) => run.status === "queued",
+      );
+      yield* sink.write({
+        events: drainRuns.map((run) => {
+          const { queueHeld: _h, queueHeldByRepoCap: _rc, queueHeldByRestart: _rr, ...rest } = run;
+          return {
+            id: EventId.make(`event:linear-drain-held:${run.id}`),
+            type: "run.updated" as const,
+            threadId: restartChat,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...rest, deliversResult: true as const, queueHeldByUpdateDrain: true },
+          };
+        }),
+      });
+      runStartedAtReads = 0;
+      counting = true;
+      yield* orchestrator.resumeQueuedRuns;
+      counting = false;
+      yield* outbox.cancelUnsettled({
+        threadId: restartChat,
+        effectTypes: ["provider-runtime.continue"],
+        reason: "test-cleanup",
+      });
+      // O(R^2) awaitsRepoCapLaunch inside reconcileQueuedDrainHolds reads startedAt > 625 times.
+      assert.isAtMost(runStartedAtReads, totalRestartRuns * 8);
     }).pipe(Effect.provide(layerMachine(1, machine)), withIsolatedMachineChecks);
   },
 );
@@ -3995,6 +4111,306 @@ it.effect(
       assert.deepEqual(yield* activeChats([disabled.chat]), [disabled.chat]);
     }).pipe(
       Effect.provide(layerMachine(4, { continueThreadsAfterServerUpdate: false })),
+      withIsolatedMachineChecks,
+    ),
+);
+
+it.effect(
+  "allocates positive claimedOrder on interrupted-delivery successors so a newer sibling never jumps ahead of an older chat",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const dbContext = yield* Layer.build(SqlitePersistence.layerMemory);
+        const sharedDatabase: Layer.Layer<SqlClient.SqlClient> = Layer.succeedContext(dbContext);
+
+        // Phase 1: Chat A occupies the only seat delivering gen 1. Chat B claims a result while
+        // A runs. A second sibling on A completes and gen 1 is interrupted, reserving A's gen 2
+        // successor delivery.
+        const { chatA, chatB, bWakeRunId, bClaimOrder, successorMessageId } = yield* Effect.gen(
+          function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const projections = yield* ProjectionStore.ProjectionStoreV2;
+            const sink = yield* EventSink.EventSinkV2;
+            const queue = yield* RepoCapWakeQueue.make;
+
+            const chatA = yield* runningChat("succ-order-a");
+            yield* startCommand(chatA, "succ-order-a-1");
+            yield* startCommand(chatA, "succ-order-a-2");
+            yield* endTurn(chatA);
+
+            const chatB = yield* runningChat("succ-order-b");
+            yield* startCommand(chatB, "succ-order-b-1");
+            yield* endTurn(chatB);
+
+            // A's first sibling completes and takes the single seat on this machine.
+            yield* endCommand(chatA);
+            yield* queue.queueChanged;
+            const aGen1Wake = (yield* orchestrator.getThreadProjection(chatA)).runs.find(
+              isActiveRun,
+            )!;
+            assert.equal(aGen1Wake.status, "starting");
+
+            // B's command completes while A occupies the seat -> B is queued behind A.
+            yield* endCommand(chatB);
+            const bProjection = yield* orchestrator.getThreadProjection(chatB);
+            const bClaimOrder = bProjection.runs[0]?.delegatedCompletion?.delivery?.claimedOrder;
+            assert.isNumber(bClaimOrder);
+            const bWakeRun = bProjection.runs.find((run) => run.status === "queued")!;
+            assert.equal(bWakeRun.resultArrivalOrder, bClaimOrder);
+
+            // A's second sibling completes while A's gen 1 delivery is still active (pending).
+            const aSecondTask = (yield* orchestrator.getThreadProjection(chatA)).subagents.find(
+              (task) => task.status !== "completed",
+            )!;
+            yield* orchestrator.dispatch({
+              type: "delegated_task.command.complete",
+              commandId: CommandId.make("command:end:succ-order-a-2"),
+              parentThreadId: chatA,
+              taskId: aSecondTask.id,
+              status: "completed",
+              result: "exit code 0",
+            });
+
+            // Interrupt A's gen 1 delivery without holding queue -> finalize reserves gen 2.
+            const beforeInterrupt = yield* sink.latestSequence();
+            yield* orchestrator.dispatch({
+              type: "run.interrupt",
+              commandId: CommandId.make("command:interrupt:succ-order-a-1"),
+              threadId: chatA,
+              runId: aGen1Wake.id,
+            });
+            yield* sink.stream({ afterSequence: beforeInterrupt, threadId: chatA }).pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.delegated-completion-updated" &&
+                  event.payload.delegatedCompletion.delivery?.generation === 2,
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+
+            const aAfterInterrupt = yield* orchestrator.getThreadProjection(chatA);
+            const successor = aAfterInterrupt.runs[0]?.delegatedCompletion?.delivery;
+            assert.equal(successor?.generation, 2);
+            assert.isNumber(successor?.claimedOrder);
+            assert.isAbove(successor!.claimedOrder!, bClaimOrder!);
+
+            // Before wake creation, SQL must NOT count A's newer gen 2 successor ahead of B.
+            assert.equal(
+              yield* projections.countThreadsWithHeldResults({
+                excluding: [],
+                before: bWakeRun.id,
+                limit: 10,
+              }),
+              0,
+            );
+
+            // Wait for A's gen 2 wake message/run to be created as well.
+            const hasGen2Wake = aAfterInterrupt.runs.some(
+              (run) => run.userMessageId === successor!.messageId,
+            );
+            if (!hasGen2Wake) {
+              yield* sink
+                .stream({
+                  afterSequence: beforeInterrupt,
+                  threadId: chatA,
+                  eventType: "run.created",
+                })
+                .pipe(
+                  Stream.filter(
+                    ({ event }) =>
+                      event.type === "run.created" &&
+                      event.payload.userMessageId === successor!.messageId,
+                  ),
+                  Stream.take(1),
+                  Stream.runDrain,
+                );
+            }
+            const aGen2Wake = (yield* orchestrator.getThreadProjection(chatA)).runs.find(
+              (run) => run.userMessageId === successor!.messageId,
+            )!;
+            assert.equal(aGen2Wake.resultArrivalOrder, successor!.claimedOrder);
+            assert.isAbove(aGen2Wake.resultArrivalOrder!, bWakeRun.resultArrivalOrder!);
+
+            return {
+              chatA,
+              chatB,
+              bWakeRunId: bWakeRun.id,
+              bClaimOrder: bClaimOrder!,
+              successorMessageId: successor!.messageId,
+            };
+          },
+        ).pipe(Effect.provide(layerMachine(1, { databaseLayer: sharedDatabase })));
+
+        // Phase 2: Across a server restart on the same database, B still wins the single seat
+        // ahead of A's gen 2 successor.
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const queue = yield* RepoCapWakeQueue.make;
+          const aProjection = yield* orchestrator.getThreadProjection(chatA);
+          const aGen2 = aProjection.runs.find((run) => run.userMessageId === successorMessageId)!;
+          const bProjection = yield* orchestrator.getThreadProjection(chatB);
+          const bWake = bProjection.runs.find((run) => run.id === bWakeRunId)!;
+          assert.isAbove(aGen2.resultArrivalOrder!, bClaimOrder);
+          assert.equal(bWake.resultArrivalOrder, bClaimOrder);
+
+          // If A's gen 2 wake was active or queued, put both in their held repo-cap state as after
+          // a restart with a single free seat and verify B starts first.
+          if (bWake.status === "queued" && aGen2.status === "queued") {
+            yield* orchestrator.resumeQueuedRuns;
+            yield* queue.queueChanged;
+          }
+          assert.deepEqual(yield* activeChats([chatA, chatB]), [chatB]);
+        }).pipe(Effect.provide(layerMachine(1, { databaseLayer: sharedDatabase })));
+      }),
+    ).pipe(withIsolatedMachineChecks),
+);
+
+it.effect(
+  "uses indexed message-to-run lookup for pending-claim wake checks independent of completed run history",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+
+      const chat = yield* chatWaitingForCommand("claim-indexed-lookup");
+      const baseRun = (yield* orchestrator.getThreadProjection(chat)).runs[0]!;
+      // Seed 150 completed historical runs on the same chat.
+      yield* sink.write({
+        events: Array.from({ length: 150 }, (_, idx) => {
+          const histRunId = RunId.make(`run:claim-history:${idx}`);
+          return {
+            id: EventId.make(`event:claim-history:${idx}`),
+            type: "run.created" as const,
+            threadId: chat,
+            runId: histRunId,
+            occurredAt: now,
+            payload: {
+              ...baseRun,
+              id: histRunId,
+              ordinal: idx + 10,
+              userMessageId: MessageId.make(`message:claim-history:${idx}`),
+              status: "completed" as const,
+              startedAt: now,
+              completedAt: now,
+            },
+          };
+        }),
+      });
+      // Seed an open pending claim without a wake run yet.
+      const pendingMessageId = MessageId.make("message:claim-pending-indexed");
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:claim-pending-indexed"),
+            type: "run.delegated-completion-updated",
+            threadId: chat,
+            runId: baseRun.id,
+            occurredAt: now,
+            payload: {
+              runId: baseRun.id,
+              delegatedCompletion: {
+                disposition: "open",
+                nextGeneration: 2,
+                delivery: {
+                  generation: 1,
+                  messageId: pendingMessageId,
+                  taskIds: [(yield* orchestrator.getThreadProjection(chat)).subagents[0]!.id],
+                  claimedOrder: 999,
+                },
+              },
+            },
+          },
+        ],
+      });
+
+      const statements: Array<string> = [];
+      const tracer = Tracer.make({
+        span: (options) => {
+          const span = new Tracer.NativeSpan(options);
+          const end = span.end.bind(span);
+          span.end = (endTime, exit) => {
+            end(endTime, exit);
+            const query = span.attributes.get("db.query.text");
+            if (typeof query === "string") statements.push(query);
+          };
+          return span;
+        },
+      });
+      const countPending = yield* projections
+        .countThreadsWithHeldResults({ excluding: [], limit: 10 })
+        .pipe(Effect.withTracer(tracer));
+      assert.equal(countPending, 1);
+
+      const countQuery = statements.find((statement) =>
+        statement.includes("delegatedCompletion.delivery"),
+      );
+      assert.isDefined(countQuery);
+      const plan = yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${countQuery}`,
+      );
+      const details = plan.map((row) => row.detail).join(" | ");
+      assert.include(details, "orchestration_v2_projection_messages");
+      assert.notInclude(
+        details,
+        "SEARCH wake USING INDEX orchestration_v2_projection_runs_thread_ordinal_idx",
+      );
+      assert.notInclude(details, "SCAN wake");
+
+      // Once the wake message + wake run exist, the pending-claim branch no longer double-counts it.
+      const wakeRunId = RunId.make("run:claim-pending-indexed-wake");
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:claim-pending-indexed-msg"),
+            type: "message.updated",
+            threadId: chat,
+            runId: wakeRunId,
+            occurredAt: now,
+            payload: {
+              id: pendingMessageId,
+              threadId: chat,
+              runId: wakeRunId,
+              nodeId: baseRun.rootNodeId,
+              role: "user",
+              text: "Completed background command",
+              attachments: [],
+              streaming: false,
+              createdBy: "agent",
+              creationSource: "server",
+              createdAt: now,
+              updatedAt: now,
+              delegatedCompletion: {
+                parentRunId: baseRun.id,
+                generation: 1,
+                taskIds: [(yield* orchestrator.getThreadProjection(chat)).subagents[0]!.id],
+              },
+            },
+          },
+          {
+            id: EventId.make("event:claim-pending-indexed-wake"),
+            type: "run.created",
+            threadId: chat,
+            runId: wakeRunId,
+            occurredAt: now,
+            payload: {
+              ...baseRun,
+              id: wakeRunId,
+              ordinal: 200,
+              userMessageId: pendingMessageId,
+              status: "completed",
+              startedAt: now,
+              completedAt: now,
+            },
+          },
+        ],
+      });
+      assert.equal(yield* projections.countThreadsWithHeldResults({ excluding: [], limit: 10 }), 0);
+    }).pipe(
+      Effect.provide(layerMachine(1, { runContinuationWorker: false })),
       withIsolatedMachineChecks,
     ),
 );
