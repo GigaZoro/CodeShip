@@ -135,11 +135,14 @@ const RECORD_PASS =
   ".recordPass(process.cwd(), process.env.TREE, process.env.BASE, { epoch: null })";
 
 /** A `vp` whose check:changed passes and records that, as a landing needs before it pushes. */
-const PASSING_VP = `#!/bin/sh
+function passingVp() {
+  const { shellQuote } = loadLandingTurnTesting();
+  return `#!/bin/sh
 if [ "$1 $2" = "run check:changed" ]; then
   TREE=$(git rev-parse HEAD^{tree}) BASE=$3 exec ${shellQuote(process.execPath)} -e ${shellQuote(RECORD_PASS)}
 fi
 `;
+}
 
 /**
  * A landing host simulated by a shell with its own HOME and TMPDIR. Origin gets the lander's scripts and the host a
@@ -161,7 +164,7 @@ function simulatedRemoteHost({ root, git, clone, cloneGated }, extraEnv = {}) {
     fs.mkdirSync(dir, { recursive: true });
   }
   const checkout = (cloneGated ?? clone)(path.join("remote-home", "CodeShip"));
-  fs.writeFileSync(path.join(bin, "vp"), PASSING_VP, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "vp"), passingVp(), { mode: 0o755 });
   fs.writeFileSync(
     path.join(home, ".config", "vite-plus", "env"),
     `export PATH=${loadLandingTurnTesting().shellQuote(`${bin}:${path.dirname(process.execPath)}`)}:"$PATH"\n`,
@@ -446,7 +449,7 @@ module.exports = {
   foreignGit,
   setup,
   copyLanderScripts,
-  PASSING_VP,
+  passingVp,
   simulatedRemoteHost,
   setupReviewedStack,
   setupGatedRepo,
