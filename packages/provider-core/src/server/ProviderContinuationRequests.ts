@@ -37,6 +37,8 @@ export interface ProviderContinuationRequest {
     readonly parentRunId: RunId;
     readonly generation: number;
     readonly messageId: MessageId;
+    /** The live run that did not take this wake as a steer; the wake queues behind it. */
+    readonly missedSteerRunId?: RunId;
   };
   /** adapter_buffered (default) ingests existing CLI output; message_text delivers app-owned wake text. */
   readonly delivery?: "adapter_buffered" | "message_text";

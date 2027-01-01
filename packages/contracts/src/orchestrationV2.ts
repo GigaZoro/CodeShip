@@ -5126,6 +5126,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     parentRunId: RunId,
     generation: PositiveInt,
     messageId: MessageId,
+    missedSteerRunId: Schema.optional(RunId),
     ...OrchestrationV2CompletionDeliveryHold.fields,
   }),
   // Guest share commands the server issues after checking T3 Connect and the guest token.

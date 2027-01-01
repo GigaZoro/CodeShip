@@ -5086,6 +5086,84 @@ it.effect("queued-message commands read a long thread's history without walking 
   }).pipe(Effect.provide(layerTest)),
 );
 
+// regression: AB#24007 looking for a refused wake read every run a second time after each message
+it.effect("a message or model change looks for an open wake without reading every run", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = ThreadId.make("thread:wake-lookup");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-wake-lookup"),
+      threadId,
+      projectId: ProjectId.make("project:wake-lookup"),
+      title: "Wake lookup",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const statements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+    const runHistoryReads = Effect.fnUntraced(function* (
+      command: Parameters<(typeof orchestrator)["dispatch"]>[0],
+    ) {
+      statements.splice(0);
+      yield* orchestrator.dispatch(command).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          statements.push(statement.compile());
+          return Effect.succeed(statement);
+        }),
+      );
+      const reads: Array<string> = [];
+      for (const [query, params] of statements) {
+        // A read with a limit, such as the running run, does not grow with the history.
+        if (
+          !/FROM orchestration_v2_projection_runs\b.*payload_json|payload_json.*FROM orchestration_v2_projection_runs\b/s.test(
+            query,
+          ) ||
+          /\bLIMIT\b/.test(query)
+        ) {
+          continue;
+        }
+        const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
+        if (
+          plan.some(
+            ({ detail }) =>
+              /^SEARCH .*runs.* \(thread_id=\?\)$/.test(detail) &&
+              !detail.includes("runs_delegated_delivery_idx"),
+          )
+        ) {
+          reads.push(query.replace(/\s+/g, " ").trim());
+        }
+      }
+      return reads;
+    });
+
+    const message = yield* runHistoryReads({
+      type: "message.dispatch",
+      commandId: CommandId.make("message-wake-lookup"),
+      threadId,
+      messageId: MessageId.make("message:wake-lookup"),
+      text: "Request",
+      attachments: [],
+      dispatchMode: { type: "defer_start" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    assert.lengthOf(message, 1, message.join("\n"));
+    const model = yield* runHistoryReads({
+      type: "thread.model-selection.set",
+      commandId: CommandId.make("model-wake-lookup"),
+      threadId,
+      modelSelection: { ...modelSelection, model: "gpt-5.5" },
+    });
+    assert.deepEqual(model, []);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a running provider-turn update reads only the thread's queued and running runs", () =>
   Effect.gen(function* () {
     const runsReads = yield* Deferred.make<ReturnType<Statement.Statement<unknown>["compile"]>>();

@@ -3364,6 +3364,9 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer), perTest)(
         );
         assert.deepEqual(parent?.delegatedCompletion?.delivery, delivery);
         assert.isUndefined(yield* shown);
+        // The refusal that raced this delivery reports in only now.
+        assert.lengthOf((yield* hold("late", "No account.")).storedEvents, 0);
+        assert.isUndefined(yield* shown);
       }),
     );
 
