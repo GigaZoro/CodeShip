@@ -743,6 +743,50 @@ describe("Windows worktree inspection", () => {
     });
   });
 
+  it.runIf(isWindowsHost).each([
+    ["tag query", "FileAttributeTagInfo, worker.Buffer"],
+    ["extended disposition", "FileDispositionInfoEx, ref flags"],
+  ] as const)("deletes a read-only file without support for %s", async (_feature, call) => {
+    const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "ordinary-volume-"));
+    onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
+    const tree = NodePath.join(temp, "checkout");
+    const file = NodePath.join(tree, "object");
+    await NodeFSP.mkdir(tree);
+    await NodeFSP.writeFile(file, "read-only", { mode: 0o444 });
+    await NodeFSP.chmod(file, 0o444);
+    const stat = await NodeFSP.lstat(tree, { bigint: true });
+    const worker = launchMockChild(
+      () =>
+        removeWindowsDependencyStage(tree, stat.ino, undefined, {
+          expectedVolumeSerial: stat.dev,
+          ordinaryTree: true,
+        }),
+      { useFakeTimers: false },
+    );
+    const [executable, args] = vi.mocked(NodeChildProcess.spawn).mock.calls.at(-1)!;
+    const source = worker.readEmbeddedCSharp()!;
+    worker.stdout.write("ready\n");
+    worker.stdout.write(`${donePayload()}\n`);
+    worker.close(0);
+    await worker.result;
+    // Ask Windows for an unsupported information class in just this worker.
+    // All opens, permission checks, attribute updates and deletes use real handles.
+    expect(source).toContain(call);
+    const limited = source.replace(call, call.replace(/^[^,]+/, "Int32.MaxValue"));
+    const payload = JSON.stringify(worker.readPayload()).replace(
+      /[^\x20-\x7e]/g,
+      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+    );
+    const run = NodeChildProcess.spawnSync(executable, args, {
+      windowsHide: true,
+      encoding: "utf8",
+      timeout: 60_000,
+      input: Buffer.from(limited).toString("base64") + "\n" + payload,
+    });
+    expect(run.status, run.stderr).toBe(0);
+    expect(NodeFS.existsSync(tree), run.stdout).toBe(false);
+  });
+
   it("allows a network share only for ordinary handle-based deletion", async () => {
     const share = String.raw`\\fileserver\dev\checkout`;
     await expect(removeWindowsDependencyStage(share, 42n)).rejects.toMatchObject({

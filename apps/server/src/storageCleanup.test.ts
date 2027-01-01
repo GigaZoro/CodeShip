@@ -11126,6 +11126,7 @@ describe("storage cleanup reports and local file policies", () => {
     "before unregister",
     "replacement at the old name",
     "replacement before unregister",
+    "replacement after unregister",
     "corrupt neighbor",
     "without hard links",
     "restored pointer to the same registration",
@@ -11137,6 +11138,7 @@ describe("storage cleanup reports and local file policies", () => {
         );
         const { fs, repo, worktree, config, command } = fixture;
         const beforeUnregister = stop.endsWith("before unregister");
+        const afterUnregister = stop === "replacement after unregister";
         const replaced = stop.startsWith("replacement");
         const driver = yield* GitVcsDriver.GitVcsDriver;
         const admin = (yield* command(worktree, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
@@ -11149,7 +11151,10 @@ describe("storage cleanup reports and local file policies", () => {
           force: false,
           execute: driver.execute,
           awaitIndexRefresh: driver.awaitWorktreeIndexRefresh,
-          run: () => Effect.interrupt,
+          run: (args) =>
+            afterUnregister
+              ? command(repo, [...args]).pipe(Effect.andThen(Effect.interrupt))
+              : Effect.interrupt,
         }).pipe(
           Effect.flatten,
           Effect.provideService(FileSystem.FileSystem, {
@@ -11171,7 +11176,7 @@ describe("storage cleanup reports and local file policies", () => {
                 .rename(from, to)
                 .pipe(
                   Effect.andThen(
-                    to === stage && !beforeUnregister
+                    to === stage && !beforeUnregister && !afterUnregister
                       ? fs
                           .remove(NodePath.join(stage, "tracked.txt"))
                           .pipe(Effect.andThen(Effect.interrupt))
@@ -11184,16 +11189,22 @@ describe("storage cleanup reports and local file policies", () => {
         );
         expect(Exit.isFailure(interrupted)).toBe(true);
         expect(yield* fs.exists(worktree)).toBe(false);
-        expect(yield* fs.exists(admin)).toBe(true);
-        expect(yield* fs.exists(NodePath.join(stage, ".git"))).toBe(!beforeUnregister);
+        expect(yield* fs.exists(admin)).toBe(!afterUnregister);
+        expect(yield* fs.exists(NodePath.join(stage, ".git"))).toBe(
+          !beforeUnregister && !afterUnregister,
+        );
         const records = NodePath.join(config.stateDir, "worktree-removals");
         const invalid = "0".repeat(64) + ".json";
         if (stop === "corrupt neighbor")
           yield* fs.writeFileString(NodePath.join(records, invalid), "");
-        const other = NodePath.join(repo, "other");
+        const other = afterUnregister ? repo : NodePath.join(repo, "other");
         if (replaced) {
-          yield* command(repo, ["clone", "--quiet", ".", other]);
+          if (!afterUnregister) yield* command(repo, ["clone", "--quiet", ".", other]);
           yield* command(other, ["worktree", "add", "--detach", worktree, "HEAD"]);
+          if (afterUnregister)
+            expect(
+              (yield* command(worktree, ["rev-parse", "--absolute-git-dir"])).stdout.trim(),
+            ).toBe(admin);
           yield* fs.writeFileString(NodePath.join(worktree, "new.txt"), "replacement");
           if (beforeUnregister) {
             const secondStop = yield* resumeOrdinaryRemovals(config.stateDir, (input) =>
@@ -11215,7 +11226,7 @@ describe("storage cleanup reports and local file policies", () => {
         const sweep = fixture.service.runNow;
         const report = yield* sweep;
         expect(yield* fs.exists(stage), JSON.stringify(report.entries)).toBe(false);
-        expect(yield* fs.exists(admin)).toBe(false);
+        expect(yield* fs.exists(admin)).toBe(afterUnregister);
         expect(yield* fs.readDirectory(records)).toEqual(
           stop === "corrupt neighbor" ? [invalid] : [],
         );
@@ -11243,6 +11254,82 @@ describe("storage cleanup reports and local file policies", () => {
         }
       }),
     ),
+  );
+  it.live.each(["record", "lock", "replaced lock"] as const)(
+    "cleans only its own failed exclusive write without hard links — %s",
+    (failure) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { fs, worktree, repo, config, command } = yield* cleanupFixture();
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const admin = (yield* command(worktree, [
+            "rev-parse",
+            "--absolute-git-dir",
+          ])).stdout.trim();
+          const lock = NodePath.join(admin, "locked");
+          const records = NodePath.join(config.stateDir, "worktree-removals");
+          const error = (method: string) =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "Unknown",
+                module: "FileSystem",
+                method,
+                cause: new Error(method),
+              }),
+            );
+          let injected = false;
+          yield* prepareLinkedWorktreeRemoval({
+            operation: "test.failedExclusiveWrite",
+            cwd: repo,
+            stateDir: config.stateDir,
+            worktreePath: worktree,
+            force: false,
+            execute: driver.execute,
+            awaitIndexRefresh: driver.awaitWorktreeIndexRefresh,
+            run: () => Effect.die("unexpected unregister"),
+          }).pipe(
+            Effect.flatten,
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              link: () => error("link"),
+              open: (file, options) =>
+                fs.open(file, options).pipe(
+                  Effect.tap((handle) =>
+                    Effect.sync(() => {
+                      if (
+                        options?.flag !== "wx" ||
+                        (failure === "record"
+                          ? !file.endsWith(".json")
+                          : NodePath.relative(file, lock) !== "")
+                      )
+                        return;
+                      injected = true;
+                      Object.defineProperty(handle, "sync", {
+                        value:
+                          failure === "replaced lock"
+                            ? fs
+                                .rename(file, file + ".old")
+                                .pipe(
+                                  Effect.andThen(fs.writeFileString(file, "other owner")),
+                                  Effect.andThen(error("sync")),
+                                )
+                            : error("sync"),
+                      });
+                    }),
+                  ),
+                ),
+            }),
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.flip,
+          );
+          expect(injected).toBe(true);
+          expect(yield* fs.exists(NodePath.join(worktree, ".git"))).toBe(true);
+          expect(yield* fs.readDirectory(records)).toEqual([]);
+          if (failure === "replaced lock")
+            expect(yield* fs.readFileString(lock)).toBe("other owner");
+          else expect(yield* fs.exists(lock)).toBe(false);
+        }),
+      ),
   );
   it.live("restores a missing Git pointer only after a failed ordinary delete has stopped", () =>
     runCleanupTest(
