@@ -516,6 +516,7 @@ not download.
   It replaces such a file with a checked copy instead of changing it, because an install may link to the old one and its setup proof records each file's mode.
   The worktree just installed keeps its copies, and later ones link.
   On ext filesystems, when it found nothing to open there, it also checks up to 200 packages and warns when most of them are copies.
+  A setup that is short of time leaves the store as it is, says so and finishes normally.
   `stat -c %h node_modules/.pnpm/<package>/node_modules/<package>/package.json` prints 1 for a copy on ext4.
 - **Interrupted worktree setup.**
   On Windows, if setup can't verify its private dependency copy, it tries an in-place install and removes the copy when setup finishes, even if the install fails.

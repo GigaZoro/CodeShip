@@ -35,9 +35,10 @@ import {
 } from "./lib/windows-worktree-files.ts";
 import {
   cancelSetupSteps,
+  setupCancelSignal,
   setupCheck,
+  setupOptionalLimit,
   setupStep,
-  setupStepSignal,
   startSetupHeartbeat,
 } from "./lib/worktree-setup-progress.ts";
 import {
@@ -357,7 +358,11 @@ const checkStore = async (earlierRecord: string | undefined) => {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Setup runs before workspace dependencies are available.
   if (process.platform === "linux") {
     setupStep("Checking the pnpm store");
-    const shared = await shareStoreFiles(storeDir, process.umask(), setupStepSignal());
+    const shared = await shareStoreFiles(
+      storeDir,
+      process.umask(),
+      AbortSignal.any([setupCancelSignal, setupOptionalLimit()]),
+    );
     if (shared > 0) {
       process.stdout.write(
         `Let everyone read ${shared} private files and folders of the pnpm store ${storeDir}. pnpm copied such files into this worktree and links them into later ones.\n`,
@@ -374,6 +379,18 @@ const checkStore = async (earlierRecord: string | undefined) => {
       `${copied} of ${sampled} checked packages are copies. If the rest are too, this worktree takes gigabytes of its own.`,
       `Fix: compare the modes in ${NodePath.join(storeDir, "files")} with umask ${process.umask().toString(8).padStart(4, "0")}, since pnpm copies a file with other read or run permissions than that gives, and check \`pnpm config get package-import-method\`.`,
     );
+};
+
+/** Returns the check for after the install. A record that cannot be read before it fails that check, not the setup. */
+const prepareStoreCheck = () => {
+  try {
+    const earlierRecord = installRecordStamp();
+    return () => checkStore(earlierRecord);
+  } catch (error) {
+    return async () => {
+      throw error;
+    };
+  }
 };
 
 const publishDone = (marker: string) => {
@@ -548,7 +565,7 @@ const setup = async () => {
     if (isWindows && !canRecordProof && priorProof)
       throw new Error("Existing setup proof could not be verified. Keeping it in place.");
     if (context && priorProof) await NodeFSP.unlink(NodePath.join(context.admin, setupProofName));
-    const earlierRecord = installRecordStamp();
+    const checkInstalledStore = prepareStoreCheck();
     const installed =
       context &&
       canRecordProof &&
@@ -612,7 +629,7 @@ const setup = async () => {
       });
     }
     // A worktree works without this check, only larger, so one that fails is only reported.
-    await checkStore(earlierRecord).catch(async (error: unknown) => {
+    await checkInstalledStore().catch(async (error: unknown) => {
       await requireActive();
       process.stderr.write(
         `The pnpm store could not be checked: ${error instanceof Error ? error.message : String(error)}\n`,

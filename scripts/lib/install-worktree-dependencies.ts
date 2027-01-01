@@ -11,7 +11,7 @@ import {
 } from "./windows-worktree-files.ts";
 import {
   setupCancelSignal,
-  setupProofLimit,
+  setupOptionalLimit,
   setupStep,
   setupStepSignal,
 } from "./worktree-setup-progress.ts";
@@ -251,7 +251,7 @@ export const inspectWindowsInPlaceModules = async (cwd: string) => {
   setupStep("Checking the installed dependencies");
   // The in-place install already published these files and only their proof makes them releasable,
   // so a cancelled setup still finishes this check.
-  const signal = setupProofLimit();
+  const signal = setupOptionalLimit();
   await checkWindowsWorktreeFiles(cwd, { modules, targets: modules, signal });
   return sealSetupTrees(cwd, modules, signal);
 };
@@ -540,7 +540,7 @@ export const installWorktreeDependencies = async (
     // Running out of time says nothing against the install, and on Windows every link in it was just
     // resolved and moved. It is published without a proof, which only keeps the checkout from release.
     // Elsewhere the seal is the only check of the links, so it keeps its full step.
-    const limit = windowsSetupHost ? setupProofLimit() : setupStepSignal();
+    const limit = windowsSetupHost ? setupOptionalLimit() : setupStepSignal();
     let outOfTime = false;
     const seal = await sealSetupTrees(
       payload,

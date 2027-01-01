@@ -3448,6 +3448,15 @@ fs.renameSync = (from, to) => {
   if (from.includes("worktree-setup-")) process.kill(process.pid, "SIGHUP");
 };
 process.getBuiltinModule("node:module").syncBuiltinESMExports();`,
+            unreadable: `const fs = process.getBuiltinModule("node:fs");
+const lstat = fs.lstatSync;
+let failed = false;
+fs.lstatSync = (path, options) => {
+  if (failed || !String(path).endsWith(".modules.yaml")) return lstat(path, options);
+  failed = true;
+  throw new Error("EIO: i/o error, lstat .modules.yaml");
+};
+process.getBuiltinModule("node:module").syncBuiltinESMExports();`,
           };
           const runSetup = (repeat = false, cwd = worktree, attempt?: keyof typeof attempts) =>
             Effect.promise(
@@ -3654,7 +3663,7 @@ process.getBuiltinModule("node:module").syncBuiltinESMExports();`,
           const setup = yield* runSetup(false, worktree, noProofTime ? "late" : undefined);
           expect(setup.success, setup.output).toBe(!race && !failFallback && !failStage);
           if (noProofTime) {
-            expect(setup.output).toContain("The setup has no time left for its proof.");
+            expect(setup.output).toContain("The setup has no time left for this optional step.");
             expect(yield* fs.readFileString(installLog)).toBe("stage\n");
             expect(yield* fs.exists(NodePath.join(worktree, ".t3/setup-stage"))).toBe(false);
           }
@@ -3676,12 +3685,20 @@ process.getBuiltinModule("node:module").syncBuiltinESMExports();`,
                 `Let everyone read 3 private files and folders of the pnpm store ${fixturePackageManager}.`,
               );
             if (scenario === "a dirty install input") {
+              // Nothing tells that this install used the store, or no time is left for it: setup succeeds.
               const [files] = storeEntries(fixturePackageManager);
               yield* fs.chmod(files, 0o700);
-              env.T3_TEST_KEEP_RECORD = "1";
-              const repeated = yield* runSetup();
-              expect(repeated.success, repeated.output).toBe(true);
-              expect(modesOf([files])).toEqual([0o700]);
+              for (const { attempt, keepRecord, says } of [
+                { attempt: undefined, keepRecord: "1", says: "" },
+                { attempt: "unreadable", keepRecord: "", says: "could not be checked: EIO" },
+                { attempt: "late", keepRecord: "", says: "checked: The setup has no time left" },
+              ] as const) {
+                env.T3_TEST_KEEP_RECORD = keepRecord;
+                const repeated = yield* runSetup(false, worktree, attempt);
+                expect(repeated.success, repeated.output).toBe(true);
+                if (opensStore) expect(repeated.output).toContain(says);
+                expect(modesOf([files])).toEqual([0o700]);
+              }
             }
           }
           if (
