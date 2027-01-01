@@ -339,6 +339,10 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["statev2.sqlite", "2026-11-25", UNREAD], 1, wakeUsageUsage],
     [["statev2.sqlite"], 1, wakeUsageUsage],
   ],
+  "./windows-suite.ts": [
+    [[UNREAD], 1, "Usage: windows-suite.ts Other packages | Scripts | Workflow scripts"],
+    [["Scripts", UNREAD], 1, "Usage: windows-suite.ts Other packages | Scripts"],
+  ],
   "./upstream-sync.ts": [
     ...["begin", "notes", "status", "land", "check", "release"].map((command): Refusal => [
       [command, UNREAD],
