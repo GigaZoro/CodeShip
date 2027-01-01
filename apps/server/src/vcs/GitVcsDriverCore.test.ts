@@ -12,6 +12,7 @@ import * as NodeModule from "node:module";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { assert, it, describe } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as Cause from "effect/Cause";
@@ -771,6 +772,16 @@ describe("rejected git refs", () => {
         "remote: Unable to determine if workflow can be created; workflow scope may be required.",
         `To ${remoteUrl}`,
         " ! [remote rejected] private-branch -> private-branch (workflow scope may be required.)",
+        failedPush,
+      ],
+      reason: "push_rejected_by_remote" as const,
+      detail: "The remote rejected the push.",
+    },
+    {
+      label: "a ref the remote refused with the words of another failure",
+      stderr: [
+        `To ${remoteUrl}`,
+        " ! [remote rejected] main -> main (unknown error occurred while reading the configuration files)",
         failedPush,
       ],
       reason: "push_rejected_by_remote" as const,
@@ -5658,7 +5669,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           digest: approved!.digest,
         }),
       );
-      return { ...repo, approve: driver.pushHooks(repo.cwd), push };
+      return { ...repo, push };
     });
 
     // Git cannot open a folder as its config, as it cannot open the file while it is being replaced.
@@ -6017,9 +6028,10 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           const other = NodePath.join(yield* makeTmpDir("git-config-env-"), "config");
           NodeFS.writeFileSync(other, "");
           const env = yield* HostProcess.Environment;
+          const name = isWindowsHost ? "git_config" : "GIT_CONFIG";
           const found = yield* repo.driver
             .pushHooks(repo.cwd)
-            .pipe(Effect.provideService(HostProcess.Environment, { ...env, GIT_CONFIG: other }));
+            .pipe(Effect.provideService(HostProcess.Environment, { ...env, [name]: other }));
           assert.deepEqual(found?.commands, [{ name: "checks", command: "true" }]);
         }),
     );

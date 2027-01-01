@@ -168,6 +168,7 @@ const INHERITED_GIT_OVERRIDES = new Set([
   "GIT_DIR",
   "GIT_WORK_TREE",
   "GIT_COMMON_DIR",
+  "GIT_CONFIG",
   "GIT_INDEX_FILE",
   "GIT_OBJECT_DIRECTORY",
   "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -179,10 +180,10 @@ const INHERITED_GIT_OVERRIDES = new Set([
 ]);
 
 /**
- * Unsets repository selectors the server inherited, such as a Git hook's `GIT_DIR`, so Git finds
- * the repository from cwd, pathspec modes, which would change how the pathspecs the server writes
- * match, and the trace id of a Git that started the server, which a command's trace would name as
- * its parent. Spread it before a command's own env, which may still set them.
+ * Unsets what the server inherited that changes what a command finds: a repository (a hook's
+ * `GIT_DIR`), the one file `git config` then reads, pathspec modes, and the trace id of a Git that
+ * started the server, which a command's trace would name as its parent. Spread it before a command's
+ * own env, which may still set them.
  */
 export const unsetInheritedRepositoryEnv = (
   inherited: NodeJS.ProcessEnv,

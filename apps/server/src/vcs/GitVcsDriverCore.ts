@@ -669,7 +669,8 @@ const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFai
   [/'refs\/[^'\n]+' exists; cannot create 'refs\//i, "ref_name_conflict"],
   // The same prefix also reports permission errors, which retrying cannot fix.
   [/could not lock config file .+: File exists/i, "config_locked"],
-  [new RegExp(CONFIG_UNREADABLE_WORDS, "i"), "config_unreadable"],
+  // Anchored, because a server's refusal of a push is on a line of Git's too.
+  [new RegExp(`^fatal: ${CONFIG_UNREADABLE_WORDS}`, "m"), "config_unreadable"],
   // Git (seen on 2.39) lists every worktree to refuse a branch checked out twice, and dies on
   // one a parallel `worktree add` is still registering. It dies before creating anything.
   [
@@ -760,36 +761,24 @@ function classifyGitFailure(stderr: string): GitCommandFailureReason | null {
   return null;
 }
 
-// The frequent commands, which get no trace. They can still start a program of the user's, such as a
-// filter.
-const READING_COMMANDS: ReadonlySet<string | undefined> = new Set([
-  "cat-file",
-  "check-attr",
-  "check-ignore",
-  "check-ref-format",
-  "cherry",
+// Frequent reads, which run without a trace. Git's output alone has to tell why one failed, so none
+// may end with the exit code of a program it started, as `git grep -O` does, or open the repository
+// of a submodule itself, as `git diff` can: it then fails on that config after a filter ran.
+const UNTRACED_COMMANDS: ReadonlySet<string | undefined> = new Set([
   "config",
-  "count-objects",
-  "diff",
-  "diff-files",
-  "diff-index",
-  "diff-tree",
   "for-each-ref",
-  "grep",
-  "log",
-  "ls-files",
-  "ls-tree",
   "merge-base",
   "rev-list",
   "rev-parse",
-  "show",
   "show-ref",
-  "status",
-  "var",
-  "version",
 ]);
 
-const isReading = (args: ReadonlyArray<string>) => READING_COMMANDS.has(gitSubcommand(args));
+const runsUntraced = (args: ReadonlyArray<string>) => {
+  const command = gitSubcommand(args);
+  // For people it can print a diff too.
+  if (command === "status") return args.some((arg) => arg.startsWith("--porcelain"));
+  return UNTRACED_COMMANDS.has(command);
+};
 
 // On Windows, Git warns about the file first.
 const ONLY_CONFIG_UNREADABLE = new RegExp(
@@ -797,15 +786,12 @@ const ONLY_CONFIG_UNREADABLE = new RegExp(
 );
 
 /**
- * Whether Git died reading its config before it did anything. When a program it started makes it
- * fail, Git adds an error to what that program printed, on the same line if that was left open, and
- * `git diff --quiet` ends with an exit code that is no failure.
+ * Whether an untraced read died reading its config, before it did anything. When a program it
+ * started makes it fail, Git adds an error to what that program printed, on the same line if that
+ * was left open. `git rev-parse --quiet` adds none, and ends with another exit code.
  */
 const diedAtOnce = (result: GitVcsDriver.ExecuteGitResult) =>
-  result.exitCode === 128 &&
-  result.stdout === "" &&
-  !result.stderrTruncated &&
-  ONLY_CONFIG_UNREADABLE.test(result.stderr);
+  result.exitCode === 128 && !result.stderrTruncated && ONLY_CONFIG_UNREADABLE.test(result.stderr);
 
 /** The one rule for whether a run that failed on what another Git was writing starts again. */
 const canStartAgain = (
@@ -814,9 +800,8 @@ const canStartAgain = (
 ): boolean | Effect.Effect<boolean> => {
   const { reason } = gitFailureFacts(result);
   if (reason !== "config_unreadable" && reason !== "worktree_registration_incomplete") return false;
-  // A hook can print the same and end Git with it, so Git's output proves something only for a
-  // command that runs none.
-  if (!result.repeatable && !(isReading(input.args) && diedAtOnce(result))) return false;
+  // A hook can print the same and end Git with it, so a trace decides wherever there is one.
+  if (!(result.repeatable ?? (runsUntraced(input.args) && diedAtOnce(result)))) return false;
   return input.leftNothing ?? reason === "config_unreadable";
 };
 
@@ -1369,10 +1354,8 @@ function startsOnlyGit({
   // Before any name: a configured hook, or a filter, can be a `git` command too.
   if (typeof childClass !== "string" || childClass === "hook" || usesShell !== false) return false;
   const program: unknown = Array.isArray(argv) ? argv[0] : undefined;
-  if (program === "git") return true;
-  // Any other `git-*` program is an extension, such as git-lfs or another remote helper.
-  const own = /^git-(?:submodule|remote-(?:https?|ftps?))$/;
-  return childClass === "dashed" && typeof program === "string" && own.test(program);
+  // Any other `git-*` program is an extension, such as git-lfs, or opens a connection.
+  return program === "git" || (childClass === "dashed" && program === "git-submodule");
 }
 
 /**
@@ -1510,7 +1493,7 @@ const createTrace2Monitor = Effect.fnUntraced(function* (
     !progress?.onCredentialHelperStarted &&
     !progress?.onCredentialHelperFinished
   ) {
-    if (isReading(input.args)) return UNTRACED;
+    if (runsUntraced(input.args)) return UNTRACED;
     // A command runs without its trace: it only explains a failure that may never come.
     return yield* makeTrace2File(stopMonitor).pipe(
       Effect.map(({ env, failure }) => ({ env, flush: Effect.void, failure })),
@@ -1961,10 +1944,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const readConfiguredHooks = Effect.fnUntraced(function* (cwd: string) {
     // Asked for the hooks alone, Git leaves out those of a file it cannot open and reports success.
     const args = ["config", "--null", "--list"];
-    // `git config` alone reads only the file `GIT_CONFIG` names, and a push reads all of them.
-    const env = { ...ENGLISH_DIAGNOSTICS, GIT_CONFIG: undefined };
-    const maxOutputBytes = 16 * 1024 * 1024;
-    const command = { operation: "GitVcsDriver.configuredHooks", cwd, args, env, maxOutputBytes };
+    const command = {
+      operation: "GitVcsDriver.configuredHooks",
+      cwd,
+      args,
+      env: ENGLISH_DIAGNOSTICS,
+      maxOutputBytes: 16 * 1024 * 1024,
+    };
     const listed = yield* executeRaw(command).pipe(
       Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }),
     );
