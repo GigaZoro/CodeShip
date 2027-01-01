@@ -181,20 +181,7 @@ export const make = Effect.gen(function* () {
     if (yield* due.isIdle(nowMs)) return;
     const readVersion = yield* due.version;
     const first = yield* readPage();
-    const { waiting, admittedStarting } = first;
-    const repairCandidates = first.repairCandidates ?? [
-      ...waiting.filter(
-        (run) => run.memoryAdmission?.repair === true && !run.memoryAdmission.diskFull,
-      ),
-      ...waiting.filter(
-        (run) => run.memoryAdmission?.repair === true && run.memoryAdmission.diskFull === true,
-      ),
-      ...(first.nextRepair !== undefined &&
-      first.nextRepair !== null &&
-      !waiting.some((run) => run.id === first.nextRepair!.id)
-        ? [first.nextRepair]
-        : []),
-    ];
+    const { waiting, admittedStarting, repairCandidates } = first;
     const pageWaitingIds = new Set(waiting.map((run) => run.id));
     const waitingIds = new Set(pageWaitingIds);
     for (const repair of repairCandidates) waitingIds.add(repair.id);
@@ -221,11 +208,7 @@ export const make = Effect.gen(function* () {
     const sweepHealthyPages = Effect.fnUntraced(function* () {
       let page = first;
       while (true) {
-        const candidates =
-          page === first && page.waiting.length === 0 && repairCandidates.length > 0
-            ? repairCandidates
-            : page.waiting;
-        for (const next of candidates) {
+        for (const next of page.waiting) {
           if (needsDiskCheck(next)) memorySampleFresh = false;
           const reason = yield* diskWait(next, blocked);
           if (!reason) {
@@ -256,42 +239,50 @@ export const make = Effect.gen(function* () {
     let admittedRepairRunId: RunId | undefined;
     let effectiveShortage = shortage.shortage;
     let recoveredToHealthy = false;
-    if (repairCandidates.length > 0) {
-      let eligibleRepair: OrchestrationV2Run | undefined;
-      for (const candidate of repairCandidates) {
-        if (diskBlockedIds.has(candidate.id)) continue;
-        if (!diskClearIds.has(candidate.id)) {
-          if (needsDiskCheck(candidate)) memorySampleFresh = false;
-          const reason = yield* diskWait(candidate, blocked);
-          if (reason) {
-            diskBlockedIds.add(candidate.id);
-            memorySampleFresh = false;
-            yield* markDiskWait(candidate, reason, nowMs);
-            continue;
+    const findEligibleRepair = Effect.fnUntraced(function* () {
+      let page = first;
+      while (true) {
+        for (const candidate of page.repairCandidates) {
+          if (diskBlockedIds.has(candidate.id)) continue;
+          if (!diskClearIds.has(candidate.id)) {
+            if (needsDiskCheck(candidate)) memorySampleFresh = false;
+            const reason = yield* diskWait(candidate, blocked);
+            if (reason) {
+              diskBlockedIds.add(candidate.id);
+              memorySampleFresh = false;
+              yield* markDiskWait(candidate, reason, nowMs);
+              continue;
+            }
+            diskClearIds.add(candidate.id);
           }
-          diskClearIds.add(candidate.id);
+          return candidate;
         }
-        eligibleRepair = candidate;
-        break;
+        if (!page.nextRepairCursor) return;
+        memorySampleFresh = false;
+        page = yield* projections
+          .getMemoryAdmissionQueue({ afterRepair: page.nextRepairCursor })
+          .pipe(NodeSqliteClient.inBackground);
+        if (page.admittedStarting) return;
       }
-      if (eligibleRepair !== undefined) {
-        // Never judge a queued repair start against a cached shortage reading: sample memory fresh
-        // and update the shared shortage cache so healthy recovery takes effect immediately.
-        let liveShortage: MemoryShortage | null;
-        if (memorySampleFresh) {
-          liveShortage = shortage.shortage;
-        } else {
-          const refreshed = yield* sampleFreshShortage();
-          if (refreshed !== null) shortage = refreshed;
-          liveShortage = refreshed?.shortage ?? null;
-          memorySampleFresh = true;
-        }
-        if (liveShortage !== null) effectiveShortage = liveShortage;
-        else recoveredToHealthy = true;
-        if (yield* admitQueuedRun(eligibleRepair, liveShortage, nowMs)) {
-          if (liveShortage === null) return;
-          admittedRepairRunId = eligibleRepair.id;
-        }
+    });
+    const eligibleRepair = yield* findEligibleRepair();
+    if (eligibleRepair !== undefined) {
+      // Never judge a queued repair start against a cached shortage reading: sample memory fresh
+      // and update the shared shortage cache so healthy recovery takes effect immediately.
+      let liveShortage: MemoryShortage | null;
+      if (memorySampleFresh) {
+        liveShortage = shortage.shortage;
+      } else {
+        const refreshed = yield* sampleFreshShortage();
+        if (refreshed !== null) shortage = refreshed;
+        liveShortage = refreshed?.shortage ?? null;
+        memorySampleFresh = true;
+      }
+      if (liveShortage !== null) effectiveShortage = liveShortage;
+      else recoveredToHealthy = true;
+      if (yield* admitQueuedRun(eligibleRepair, liveShortage, nowMs)) {
+        if (liveShortage === null) return;
+        admittedRepairRunId = eligibleRepair.id;
       }
     }
     if (recoveredToHealthy) {

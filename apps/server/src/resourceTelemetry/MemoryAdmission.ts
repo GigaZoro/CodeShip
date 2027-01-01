@@ -9,7 +9,6 @@ import type {
 import {
   isOrchestrationV2TerminalRunStatus,
   type OrchestrationV2Run,
-  type OrchestrationV2ThreadShell,
   orchestrationV2RunAwaitsMemory,
 } from "@t3tools/contracts/orchestrationV2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -154,34 +153,6 @@ export function hasRepairMemoryExemption(input: {
     isRepairCapExemption(input.repoCapBypass)
   );
 }
-
-/** Fail-closed liveness check for a repair thread backed by its shell projection. */
-export const isActiveRepairThread = <E>(
-  getThreadShell: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null, E>,
-  threadId: ThreadId,
-): Effect.Effect<boolean> =>
-  getThreadShell(threadId).pipe(
-    Effect.map(
-      (shell) =>
-        shell !== null &&
-        (shell.activeRunId !== null ||
-          shell.status === "queued" ||
-          shell.status === "preparing" ||
-          shell.status === "starting" ||
-          shell.status === "running" ||
-          shell.status === "waiting"),
-    ),
-    // Fail-closed: retain the repair reservation when thread liveness cannot be proven inactive.
-    Effect.catchCause((cause) =>
-      Cause.hasInterruptsOnly(cause)
-        ? Effect.interrupt
-        : Effect.logWarning("resource-telemetry.memory-admission.repair-liveness-check-failed", {
-            resourceKind: "thread",
-            resourceId: threadId,
-            cause,
-          }).pipe(Effect.as(true)),
-    ),
-  );
 
 /** Fail-closed liveness check for an admitted repair run backed by its run projection. */
 export const isActiveAdmittedRepairRun = <E>(

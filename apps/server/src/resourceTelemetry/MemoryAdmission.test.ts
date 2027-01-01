@@ -3,13 +3,12 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { AutomatedStartMemoryGuard, type MemoryShortage } from "@t3tools/contracts/hostMemory";
-import type {
-  OrchestrationV2Run,
-  OrchestrationV2ThreadShell,
-} from "@t3tools/contracts/orchestrationV2";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Ref from "effect/Ref";
@@ -24,7 +23,6 @@ import {
   hasRepairMemoryExemption,
   holdShortage,
   isActiveAdmittedRepairRun,
-  isActiveRepairThread,
   isBelowMemoryHardFloor,
   isRepairCapExemption,
   makeRepairStartGate,
@@ -479,7 +477,34 @@ describe("MemoryAdmission", () => {
   );
 
   it.effect(
-    "classifies repair exemptions, checks thread liveness fail-closed, and enforces centralized repair memory admission",
+    "propagates interruption during repair liveness checks and releases the gate lock",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread:interrupted-repair");
+        const runId = RunId.make("run:interrupted-repair");
+        const runExit = yield* Effect.exit(
+          isActiveAdmittedRepairRun(() => Effect.interrupt, threadId, runId),
+        );
+        assert.isTrue(Exit.isFailure(runExit) && Cause.hasInterruptsOnly(runExit.cause));
+
+        const gate = yield* makeRepairStartGate;
+        const interrupt = yield* Ref.make(true);
+        yield* gate.trackActiveRepair(runId, () =>
+          Ref.get(interrupt).pipe(
+            Effect.flatMap((stop) => (stop ? Effect.interrupt : Effect.succeed(false))),
+          ),
+        );
+        const gateExit = yield* Effect.exit(gate.isRepairBusy);
+        assert.isTrue(Exit.isFailure(gateExit) && Cause.hasInterruptsOnly(gateExit.cause));
+        yield* Ref.set(interrupt, false);
+        const claim = yield* gate.claimRepairStart();
+        assert.isTrue(claim.admitted);
+        yield* claim.release;
+      }),
+  );
+
+  it.effect(
+    "classifies repair exemptions, checks run liveness fail-closed, and enforces centralized repair memory admission",
     () =>
       Effect.gen(function* () {
         assert.strictEqual(isRepairCapExemption("broken_main"), true);
@@ -568,38 +593,7 @@ describe("MemoryAdmission", () => {
           { mergeWithExisting: false },
         );
 
-        const shellOf = (
-          status: OrchestrationV2ThreadShell["status"],
-          activeRunId: string | null,
-        ) => ({ status, activeRunId }) as unknown as OrchestrationV2ThreadShell;
         yield* Effect.gen(function* () {
-          assert.strictEqual(
-            yield* isActiveRepairThread(
-              () => Effect.succeed(shellOf("running", "run:1")),
-              threadId,
-            ),
-            true,
-          );
-          assert.strictEqual(
-            yield* isActiveRepairThread(() => Effect.succeed(shellOf("queued", null)), threadId),
-            true,
-          );
-          assert.strictEqual(
-            yield* isActiveRepairThread(() => Effect.succeed(shellOf("completed", null)), threadId),
-            false,
-          );
-          assert.strictEqual(
-            yield* isActiveRepairThread(() => Effect.succeed(null), threadId),
-            false,
-          );
-          assert.strictEqual(
-            yield* isActiveRepairThread(() => Effect.fail("db busy"), threadId),
-            true,
-          );
-          assert.strictEqual(
-            yield* isActiveRepairThread(() => Effect.die(new Error("defect")), threadId),
-            true,
-          );
           assert.strictEqual(
             yield* isActiveAdmittedRepairRun(
               () => Effect.fail("run lookup failed"),
@@ -631,7 +625,7 @@ describe("MemoryAdmission", () => {
           warnings.filter((entry) =>
             entry.includes("resource-telemetry.memory-admission.repair-liveness-check-failed"),
           ).length,
-          6,
+          4,
         );
 
         // holdShortage.refresh clears a cached shortage immediately on healthy recovery.

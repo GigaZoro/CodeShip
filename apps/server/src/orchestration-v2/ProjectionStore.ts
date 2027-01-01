@@ -863,6 +863,13 @@ export interface OlderSettledThreadsListing {
   readonly folderCounts: ReadonlyArray<OrchestrationV2OlderSettledFolderCount>;
 }
 
+type MemoryRepairCursor = {
+  readonly diskFull: boolean;
+  readonly waitingSince: string;
+  readonly requestedAt: string;
+  readonly runId: RunId;
+};
+
 export interface ProjectionStoreV2Shape {
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -1536,16 +1543,18 @@ export interface ProjectionStoreV2Shape {
   /**
    * The automatic starts under memory admission, across threads: the ones still waiting, in the
    * order they began to wait (the earlier request first when several began at once), and whether
-   * an admitted one is still on its way to its provider.
+   * an admitted one is still on its way to its provider. Pass afterRepair to continue just
+   * the repair candidates while ordinary starts are held for memory.
    */
   readonly getMemoryAdmissionQueue: (
-    offset?: number,
+    page?: number | { readonly afterRepair: MemoryRepairCursor },
     limit?: number,
   ) => Effect.Effect<
     {
       readonly waiting: ReadonlyArray<OrchestrationV2Run>;
-      readonly nextRepair?: OrchestrationV2Run | null;
-      readonly repairCandidates?: ReadonlyArray<OrchestrationV2Run>;
+      readonly nextRepair: OrchestrationV2Run | null;
+      readonly repairCandidates: ReadonlyArray<OrchestrationV2Run>;
+      readonly nextRepairCursor: MemoryRepairCursor | undefined;
       readonly admittedStarting: boolean;
       readonly nextOffset?: number | undefined;
     },
@@ -9681,55 +9690,69 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     );
 
     const getMemoryAdmissionQueue = Effect.fn("ProjectionStore.getMemoryAdmissionQueue")(
-      function* (offset = 0, limit = MEMORY_ADMISSION_QUEUE_LIMIT) {
+      function* (
+        page: number | { readonly afterRepair: MemoryRepairCursor } = 0,
+        limit = MEMORY_ADMISSION_QUEUE_LIMIT,
+      ) {
+        const after = typeof page === "number" ? undefined : page.afterRepair;
         // The first status term is the recovery index's own condition, which lets SQLite read
         // only unfinished runs through that index instead of scanning every run.
-        const waitingRows = yield* sql<PayloadRow>`
+        const waitingRuns = sql`
           SELECT payload_json FROM orchestration_v2_projection_runs
           WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
             AND status IN ('preparing', 'starting')
             AND json_extract(payload_json, '$.memoryAdmission.waitingSince') IS NOT NULL
             AND json_extract(payload_json, '$.memoryAdmission.admittedAt') IS NULL
-          ORDER BY json_extract(payload_json, '$.memoryAdmission.waitingSince'), requested_at, run_id
-          LIMIT ${limit} OFFSET ${offset}
         `;
+        const queueOrder = sql`json_extract(payload_json, '$.memoryAdmission.waitingSince'), requested_at, run_id`;
+        const waitingRows =
+          typeof page === "number"
+            ? yield* sql<PayloadRow>`
+          ${waitingRuns} ORDER BY ${queueOrder} LIMIT ${limit} OFFSET ${page}
+        `
+            : [];
         const waiting = yield* Effect.forEach(waitingRows, (row) =>
           decodeRunPayload(row.payload_json),
         );
-        const waitingNonDiskFullRepairs = waiting.filter(
-          (run) => run.memoryAdmission?.repair === true && !run.memoryAdmission.diskFull,
-        );
-        const waitingDiskFullRepairs = waiting.filter(
-          (run) => run.memoryAdmission?.repair === true && run.memoryAdmission.diskFull === true,
-        );
-        let repairCandidates: ReadonlyArray<OrchestrationV2Run> = [
-          ...waitingNonDiskFullRepairs,
-          ...waitingDiskFullRepairs,
-        ];
-        // Only query past the page cap when the first page filled without surfacing an eligible
-        // non-diskFull repair; return a bounded batch so a disk-blocked overflow repair cannot
-        // starve a later overflow repair whose disk recovered.
-        if (
-          offset === 0 &&
-          waitingNonDiskFullRepairs.length === 0 &&
-          limit > 0 &&
-          waitingRows.length >= limit
-        ) {
-          const overflowRepairRows = yield* sql<PayloadRow>`
-            SELECT payload_json FROM orchestration_v2_projection_runs
-            WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-              AND status IN ('preparing', 'starting')
-              AND json_extract(payload_json, '$.memoryAdmission.waitingSince') IS NOT NULL
-              AND json_extract(payload_json, '$.memoryAdmission.admittedAt') IS NULL
+        const nextOffset =
+          typeof page === "number" && limit > 0 && waitingRows.length === limit
+            ? page + limit
+            : undefined;
+        const repairs = waiting.filter((run) => run.memoryAdmission?.repair);
+        let repairCandidates = repairs.filter((run) => !run.memoryAdmission?.diskFull);
+        let hasMoreRepairs = page === 0 && nextOffset !== undefined;
+        if (after || (hasMoreRepairs && repairCandidates.length === 0)) {
+          // A sweep can mark a repair disk-full between reads. Seek past the original sort
+          // key so moving that repair to the back cannot skip its successor.
+          const repairOrder = sql`CASE WHEN json_extract(payload_json, '$.memoryAdmission.diskFull') IN (1, 'true') THEN 1 ELSE 0 END, ${queueOrder}`;
+          const continuation = after
+            ? sql`AND (${repairOrder}) > (${booleanInt(after.diskFull)}, ${after.waitingSince}, ${after.requestedAt}, ${after.runId})`
+            : sql``;
+          const rows = yield* sql<PayloadRow>`
+            ${waitingRuns}
               AND json_extract(payload_json, '$.memoryAdmission.repair') IN (1, 'true')
-            ORDER BY CASE WHEN json_extract(payload_json, '$.memoryAdmission.diskFull') IN (1, 'true') THEN 1 ELSE 0 END,
-              json_extract(payload_json, '$.memoryAdmission.waitingSince'), requested_at, run_id
-            LIMIT ${MEMORY_ADMISSION_OVERFLOW_REPAIR_LIMIT}
+              ${continuation}
+            ORDER BY ${repairOrder}
+            LIMIT ${MEMORY_ADMISSION_OVERFLOW_REPAIR_LIMIT + 1}
           `;
-          repairCandidates = yield* Effect.forEach(overflowRepairRows, (row) =>
-            decodeRunPayload(row.payload_json),
+          hasMoreRepairs = rows.length > MEMORY_ADMISSION_OVERFLOW_REPAIR_LIMIT;
+          repairCandidates = yield* Effect.forEach(
+            rows.slice(0, MEMORY_ADMISSION_OVERFLOW_REPAIR_LIMIT),
+            (row) => decodeRunPayload(row.payload_json),
           );
+        } else if (!hasMoreRepairs) {
+          repairCandidates.push(...repairs.filter((run) => run.memoryAdmission?.diskFull));
         }
+        const last = repairCandidates.at(-1);
+        const nextRepairCursor =
+          hasMoreRepairs && last?.memoryAdmission
+            ? {
+                diskFull: last.memoryAdmission.diskFull === true,
+                waitingSince: DateTime.formatIso(last.memoryAdmission.waitingSince),
+                requestedAt: DateTime.formatIso(last.requestedAt),
+                runId: last.id,
+              }
+            : undefined;
         const nextRepair = repairCandidates[0] ?? null;
         const admittedRows = yield* sql<{ readonly admitted: number }>`
           SELECT 1 AS admitted FROM orchestration_v2_projection_runs
@@ -9742,8 +9765,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           waiting,
           nextRepair,
           repairCandidates,
+          nextRepairCursor,
           admittedStarting: admittedRows.length > 0,
-          nextOffset: waitingRows.length === limit ? offset + limit : undefined,
+          nextOffset,
         };
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),

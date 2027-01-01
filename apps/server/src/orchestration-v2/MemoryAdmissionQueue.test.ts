@@ -1241,9 +1241,12 @@ it.effect(
     }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect(
-  "continues past a still-blocked disk-full overflow repair to a recovered overflow repair behind 205 ordinary waiters",
-  () =>
+it.effect.each([
+  { placement: "on the first page", ordinaryWaiters: 179, onFirstPage: true },
+  { placement: "past the first page", ordinaryWaiters: 205, onFirstPage: false },
+] as const)(
+  "admits the 21st disk-held repair $placement when only its disk recovers",
+  ({ ordinaryWaiters, onFirstPage }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -1275,7 +1278,7 @@ it.effect(
       const templateProjection = yield* orchestrator.getThreadProjection(templateOrdinary.threadId);
       const templateRun = templateProjection.runs[0]!;
       const baseMs = DateTime.toEpochMillis(yield* DateTime.now);
-      for (let i = 0; i < 205; i++) {
+      for (let i = 1; i < ordinaryWaiters; i++) {
         const waitingSince = DateTime.makeUnsafe(baseMs + (i + 1) * 10);
         const runId = RunId.make(`run:overflow-disk-ordinary-${i}`);
         const threadId = ThreadId.make(`thread:overflow-disk-ordinary-${i}`);
@@ -1341,9 +1344,9 @@ it.effect(
           };
         });
 
-      const blockedRepair = yield* delegateOverflowRepair(
-        "Overflow repair still full",
-        projectStillFull,
+      const blockedRepairs = yield* Effect.forEach(
+        Array.from({ length: 20 }, (_, i) => `Overflow repair still full ${i}`),
+        (task) => delegateOverflowRepair(task, projectStillFull),
       );
       yield* TestClock.adjust("1 second");
       const recoveredRepair = yield* delegateOverflowRepair(
@@ -1351,24 +1354,26 @@ it.effect(
         projectRecovered,
       );
 
-      // Mark both overflow repairs diskFull on initial sweep while both disks are full.
+      // Marking the first batch moves it behind the last repair during this sweep.
       yield* queue.queueChanged;
-      assert.deepEqual(yield* started([blockedRepair, recoveredRepair], "workspace.prepare"), []);
-      assert.isTrue(
-        (yield* orchestrator.getThreadProjection(blockedRepair.threadId)).runs[0]?.memoryAdmission
-          ?.diskFull,
-      );
-      assert.isTrue(
-        (yield* orchestrator.getThreadProjection(recoveredRepair.threadId)).runs[0]?.memoryAdmission
-          ?.diskFull,
-      );
+      const repairs = [...blockedRepairs, recoveredRepair];
+      assert.deepEqual(yield* started(repairs, "workspace.prepare"), []);
+      for (const repair of repairs) {
+        const run = yield* projections.getRun(repair.threadId, repair.runId);
+        assert.isTrue(run?.memoryAdmission?.diskFull, repair.name);
+      }
 
-      // Second overflow repair's disk recovers while the first stays full -> next sweep admits #2.
+      // With every disk hold recorded, the last repair is on the second page again.
+      const first = yield* projections.getMemoryAdmissionQueue();
+      assert.equal(
+        first.waiting.some((run) => run.id === recoveredRepair.runId),
+        onFirstPage,
+      );
+      assert.lengthOf(first.repairCandidates, 20);
+      assert.isFalse(first.repairCandidates.some((repair) => repair.id === recoveredRepair.runId));
       fullProjects.delete(projectRecovered);
       yield* queue.queueChanged;
-      assert.deepEqual(yield* started([blockedRepair, recoveredRepair], "workspace.prepare"), [
-        recoveredRepair.name,
-      ]);
+      assert.deepEqual(yield* started(repairs, "workspace.prepare"), [recoveredRepair.name]);
     }).pipe(Effect.provide(layerTest)),
 );
 
