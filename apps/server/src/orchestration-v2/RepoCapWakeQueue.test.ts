@@ -328,6 +328,13 @@ const delegateHeld = Effect.fn("test.repoCapWakeQueue.delegateHeld")(function* (
   return { childThreadId, held: held! };
 });
 
+/**
+ * Fails a child before its parent hears of it: nothing reacts to a reconcile's events. Once the
+ * parent holds the failure as the task's result, an automatic retry of the child is refused.
+ */
+const unreportedFailure = (name: string) =>
+  CommandId.make(`command:runtime-reconcile:fail:${name}`);
+
 const workspacePreparesOf = (runId: RunId) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -6280,6 +6287,7 @@ it.effect.each([
         completedAt: now,
       };
       yield* sink.write({
+        commandId: unreportedFailure(name),
         events: [
           {
             id: EventId.make(`event:fail-run:${name}`),
@@ -6391,7 +6399,7 @@ it.effect.each([
         yield* clearStartEffects(prepThread);
         yield* orchestrator.dispatch({
           type: "prepared-run.fail",
-          commandId: CommandId.make(`command:prep-fail:${prepName}`),
+          commandId: unreportedFailure(prepName),
           threadId: prepThread,
           runId: prepHeld.id,
           failure: {
