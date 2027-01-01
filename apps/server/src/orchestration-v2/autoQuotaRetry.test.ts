@@ -1,5 +1,12 @@
 import { assert, it } from "@effect/vitest";
-import { CommandId, EnvironmentId, EventId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EnvironmentId,
+  EventId,
+  MessageId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import {
   type AutoRouteDecision,
   MAX_AUTO_ROUTE_REFUSALS,
@@ -246,6 +253,7 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
             runtimeMode: "full-access",
             sink: retrySink,
             ids,
+            providers: Effect.succeed([]),
             adapters: registry,
             routes: {
               // Another Auto start can hold the permit after the account refused.
@@ -500,5 +508,114 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
         assert.equal(after.attempts[0]?.explicitWorktreeRetry, true);
         assert.equal(after.attempts[1]?.explicitWorktreeRetry, false);
       }),
+  );
+
+  it.effect.each([true, false])("keeps whether the chat was raised: %s", (raised) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const ids = yield* IdAllocator.IdAllocatorV2;
+      const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+      const at = yield* DateTime.now;
+      const threadId = ThreadId.make(`refused-chat-${raised}`);
+      const select = (instanceId: typeof first, model: string, id: string, value: string) => ({
+        instanceId,
+        model,
+        options: [{ id, value }],
+      });
+      const usual = select(first, "gpt-6.3-astra", "reasoningEffort", "high");
+      const selection = raised ? select(first, usual.model, "reasoningEffort", "xhigh") : usual;
+      const decision: AutoRouteDecision = {
+        version: 1,
+        driver,
+        selection,
+        ...(raised && { raisedFrom: usual }),
+        entitlement: "first-account",
+        workClass: "interactive",
+        decidedAt: DateTime.formatIso(at),
+        reason: "only_available",
+        alternative: null,
+        resetsAt: null,
+        observedAt: null,
+        inventory: "unknown",
+      };
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${threadId}:create`),
+        threadId,
+        projectId: ProjectId.make(`${threadId}:project`),
+        title: "Refused chat",
+        modelSelection: usual,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`${threadId}:message`),
+        threadId,
+        messageId: MessageId.make(`${threadId}:message`),
+        text: "Rename the button",
+        attachments: [],
+        modelSelection: selection,
+        requestedModelSelection: { ...usual, quotaAwareAuto: true },
+        autoRoute: decision,
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const run = projection.runs[0]!;
+      const chosen = select(second, "claude-opus-5-6", "effort", "high");
+      const replacement = { ...decision, driver: alternateDriver, selection: chosen };
+      const { raisedFrom: _raisedFrom, ...route } = replacement;
+      const claude: ServerProvider = {
+        ...account(second),
+        driver: alternateDriver,
+        models: [
+          {
+            slug: chosen.model,
+            name: "Claude Opus",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "effort",
+                  label: "Effort",
+                  type: "select",
+                  options: ["high", "xhigh"].map((id) => ({ id, label: id })),
+                },
+              ],
+            },
+          },
+        ],
+      };
+      assert.isTrue(
+        yield* retryRefusedAutoRun({
+          run,
+          attempt: projection.attempts[0]!,
+          root: projection.nodes.find((row) => row.id === run.rootNodeId)!,
+          thread: projection.thread,
+          previousThread: projection.providerThreads.find(
+            (row) => row.id === run.providerThreadId,
+          )!,
+          cwd: "/worktree",
+          runtimeMode: "full-access",
+          sink,
+          ids,
+          providers: Effect.succeed([claude]),
+          adapters: registry,
+          routes: { withAdmission: (effect) => effect, select: () => Effect.succeed(route) },
+        }),
+      );
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const expected = raised ? select(second, chosen.model, "effort", "xhigh") : chosen;
+      assert.deepEqual(after.runs[0]!.modelSelection, expected);
+      assert.deepEqual(after.runs[0]!.autoRoute?.raisedFrom, raised ? chosen : undefined);
+      assert.deepEqual(after.thread.modelSelection, { ...expected, quotaAwareAuto: true });
+    }),
   );
 });

@@ -141,7 +141,7 @@ const makeFixture = Effect.fn("AutoQuotaShadow.testFixture")(function* () {
   });
   const refuse = (run: OrchestrationV2Run, replacement?: AutoRouteDecision) => {
     const previous = makeAttempt(run);
-    const refused = { ...run, autoRouteRefusals: [proposed] };
+    const refused = { ...run, autoRouteRefusals: [run.autoRoute ?? proposed] };
     if (!replacement) {
       return persist([
         {
@@ -453,6 +453,38 @@ it.effect(
       expect(attempts.auto).toMatchObject({
         plannedVersusDispatched: { known: 1, acceptedRebinds: 1, mismatches: 0 },
         dispatchEvidence: { nativeStarts: 1, refusedBeforeSend: 1, unknown: 1 },
+      });
+      // The evidence holds what Auto chose, whatever effort the turn was raised to.
+      const raise = (route: AutoRouteDecision): AutoRouteDecision => ({
+        ...route,
+        selection: { ...route.selection, options: [{ id: "effort", value: "raised" }] },
+        raisedFrom: route.selection,
+      });
+      const raisedTime = atMs + 3;
+      const sendRaised = (requestId: string) =>
+        recordQuotaShadow({ ...original, requestId, atMs: raisedTime }).pipe(
+          Effect.andThen(
+            create(requestId, requestId, {
+              modelSelection: raise(proposed).selection,
+              autoRoute: raise(proposed),
+            }),
+          ),
+        );
+      const startedRaised = yield* sendRaised("raised-start");
+      yield* start(startedRaised, atMs + 3000, { strength: "strong" });
+      const refusedRaised = yield* sendRaised("raised-refusal");
+      yield* recordQuotaShadow({
+        ...original,
+        requestId: "auto-refusal:raised",
+        retryOfRunId: refusedRaised.id,
+        proposed: replacement,
+      });
+      const reboundRaised = yield* refuse(refusedRaised, raise(replacement));
+      yield* start(reboundRaised, atMs + 3000, { strength: "strong", attemptOrdinal: 2 });
+      yield* refuse(yield* sendRaised("raised-unsent"));
+      expect((yield* readQuotaShadowReport(raisedTime)).auto).toMatchObject({
+        plannedVersusDispatched: { known: 2, mismatches: 0, acceptedRebinds: 1 },
+        dispatchEvidence: { nativeStarts: 2, refusedBeforeSend: 1, unknown: 0 },
       });
     }).pipe(Effect.provide(fixtureLayer)),
 );

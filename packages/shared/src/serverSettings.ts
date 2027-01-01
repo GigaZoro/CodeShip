@@ -459,6 +459,19 @@ function tierEffortOption(
     .find(({ option }) => supportsNativeAutoOptions(model, [option]));
 }
 
+/** `selection` at its model's effort for `tier`, or as it is when the model offers no efforts. */
+export function atTierEffort(
+  model: AutoProfileModel,
+  selection: ModelSelection,
+  tier: AutoCapabilityTier,
+): ModelSelection {
+  const selector = model.capabilities?.optionDescriptors?.find(isReasoningEffortOption);
+  const effort = tierEffortOption(model, selector, tier);
+  if (!effort) return selection;
+  const others = (selection.options ?? []).filter((option) => option.id !== effort.option.id);
+  return { ...selection, options: [effort.option, ...others] };
+}
+
 /** Every model `account` offers, its default first and legacy ones last. */
 function fallbackAutoProfiles(
   account: AutoProfileAccount,

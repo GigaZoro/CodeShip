@@ -22,6 +22,7 @@ import { createModelSelection } from "./model.ts";
 import { resolveProjectScripts } from "./projectScripts.ts";
 import {
   applyServerSettingsPatch,
+  atTierEffort,
   autoModePick,
   autoModeTarget,
   isAutoModePickSelected,
@@ -1427,6 +1428,26 @@ describe("quotaAwareAutoProfiles", () => {
     ["claudeAgent", "effort", "claude-opus-5-9", "claude-opus-5-10"],
     ["codex", "reasoningEffort", "gpt-9-astra", "gpt-10-astra"],
   ] as const;
+
+  it.each(nativeFamilies)("moves a saved %s selection to a tier's effort", (_driver, id, slug) => {
+    const fast = { id: "fastMode", value: true };
+    const saved = {
+      instanceId: ProviderInstanceId.make("account"),
+      model: slug,
+      options: [fast, { id, value: "high" }],
+    };
+    const at = (efforts: ReadonlyArray<string>, tier: AutoCapabilityTier) =>
+      atTierEffort(model(slug, [select(id, efforts)]), saved, tier);
+    expect(at(["low", "medium", "high", "xhigh", "max"], "frontier")).toEqual({
+      ...saved,
+      options: [{ id, value: "xhigh" }, fast],
+    });
+    expect(at(["low", "high"], "frontier")).toEqual({
+      ...saved,
+      options: [{ id, value: "high" }, fast],
+    });
+    expect(atTierEffort(model(slug), saved, "frontier")).toBe(saved);
+  });
 
   it.each(nativeFamilies)(
     "picks the newest supported %s native profile at the tier's effort",

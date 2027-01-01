@@ -242,6 +242,7 @@ import {
 } from "./CommandPolicy.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
 import { matchingAutoRoute } from "./autoRouteProof.ts";
+import { followsRaise, needsRaise, raisedRoute } from "./autoEffortRaise.ts";
 import {
   ContextHandoffServiceV2,
   readForkHistoryItems,
@@ -2485,7 +2486,12 @@ function queuedRunModelSelection(
     const current = resolvedThreadModelSelection(projection);
     return current.instanceId === run.modelSelection.instanceId ? current : run.modelSelection;
   }
-  if (!followsCurrentConversation(message)) return run.modelSelection;
+  if (!followsCurrentConversation(message)) {
+    // Work the server continues stays on the chat's route. Any other selection here is a pick.
+    return run.autoRoute === undefined && run.automaticContinuationOfRunId !== undefined
+      ? followsRaise(projection.thread.autoRouteOwnerRunId, run.modelSelection, projection.runs)
+      : run.modelSelection;
+  }
   if (run.autoRoute !== undefined && threadIsAuto(projection.thread)) {
     return pinnedModelSelection(run.modelSelection);
   }
@@ -5175,17 +5181,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           wake ?? nextRun,
         );
         // Only the message that starts the provider needs the launch's memory admission.
-        const queuedRun = personStart
+        const admittedRun = personStart
           ? withoutMemoryWait(launched)
           : withPendingMemoryWait(projection.runs, launched);
-        selectedRunId = queuedRun.id;
+        selectedRunId = admittedRun.id;
         const queuedMessage = projection.messages.find(
-          (candidate) => candidate.id === queuedRun.userMessageId,
+          (candidate) => candidate.id === admittedRun.userMessageId,
         );
         // Move queued ordinals after runs that started while they waited to preserve transcript and checkpoint order.
         // Started runs have prompts; cancelled queued messages do not.
         const newerRunIds = projection.runs
-          .filter((run) => run.status !== "queued" && run.ordinal > queuedRun.ordinal)
+          .filter((run) => run.status !== "queued" && run.ordinal > admittedRun.ordinal)
           .map((run) => run.id);
         const startedAhead =
           newerRunIds.length > 0 &&
@@ -5193,44 +5199,48 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             turnItemTypes: ["user_message", "notification"],
             turnItemRunIds: newerRunIds,
           })).turnItems.length > 0;
-        const ordinal = startedAhead ? nextRunOrdinal(projection) : queuedRun.ordinal;
+        const ordinal = startedAhead ? nextRunOrdinal(projection) : admittedRun.ordinal;
         const queuedKeepAuto = wake
-          ? queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage)
+          ? queuedRunKeepsAuto(projection.thread, admittedRun, queuedMessage)
           : originalAuto;
-        const bufferedWake = isBufferedWake(projection, queuedRun);
+        const bufferedWake = isBufferedWake(projection, admittedRun);
+        const queuedRoute =
+          queuedKeepAuto && !bufferedWake && !admittedRun.queueNeedsAutoRoute
+            ? matchingAutoRoute(
+                projection.thread.autoRouteOwnerRunId,
+                { ...admittedRun, ordinal },
+                projection.runs,
+              )
+            : null;
         // A queued edit or a change of owner can invalidate an earlier decision. Keep
-        // the message intact. No registry lookup or provider call belongs in this lock.
+        // the message intact. No routing or provider call belongs in this lock.
         // A wake's turn is already under way on its account, so there is nothing to route.
-        if (
-          queuedKeepAuto &&
-          !bufferedWake &&
-          (queuedRun.queueNeedsAutoRoute ||
-            matchingAutoRoute(
-              projection.thread.autoRouteOwnerRunId,
-              { ...queuedRun, ordinal },
-              projection.runs,
-            ) === null)
-        ) {
+        if (queuedKeepAuto && !bufferedWake && queuedRoute === null) {
           yield* Effect.logWarning("orchestration-v2.queued-auto-needs-route", {
             threadId,
-            runId: queuedRun.id,
+            runId: admittedRun.id,
           });
           yield* writeSystemEvents([
             {
               type: "run.updated",
               threadId,
-              runId: queuedRun.id,
-              providerInstanceId: queuedRun.providerInstanceId,
+              runId: admittedRun.id,
+              providerInstanceId: admittedRun.providerInstanceId,
               occurredAt: yield* DateTime.now,
               payload: {
-                ...withQueueHold(queuedRun, true),
-                ...pendingAutoRoute(projection, queuedRun),
+                ...withQueueHold(admittedRun, true),
+                ...pendingAutoRoute(projection, admittedRun),
               },
             },
           ]);
           markAdmitted();
           return;
         }
+        const queuedRaise =
+          queuedRoute && (yield* raiseRoute(projection, queuedRoute, queuedMessage));
+        const queuedRun: OrchestrationV2Run = queuedRaise
+          ? { ...admittedRun, autoRoute: queuedRaise, modelSelection: queuedRaise.selection }
+          : admittedRun;
         const commandId = CommandId.make(`command:system:start-queued:${queuedRun.id}`);
         const rootNodeId = queuedRun.rootNodeId;
         const attemptId = queuedRun.activeAttemptId;
@@ -10071,6 +10081,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         "Auto needs a verified route for this account and model. Retry to select a funded account.",
     });
 
+  /** The decision a turn starts on when its message, or the chat before it, asks for hard work. */
+  const raiseRoute = Effect.fn("Orchestrator.raiseRoute")(function* (
+    { thread, runs }: Pick<OrchestrationV2ThreadProjection, "runs" | "thread">,
+    decision: NonNullable<OrchestrationV2Run["autoRoute"]>,
+    message: Parameters<typeof needsRaise>[2],
+  ) {
+    const chat = runs.find((run) => run.id === thread.autoRouteOwnerRunId)?.autoRoute;
+    return providerRegistry !== undefined && needsRaise(decision, chat, message)
+      ? raisedRoute(decision, yield* providerRegistry.getProviders)
+      : undefined;
+  });
+
   // Check before a promotion can cancel the queued message or interrupt the target. A
   // replacement decision takes precedence over the one tied to the running attempt.
   const verifySteeringRoute = Effect.fn("Orchestrator.verifySteeringRoute")(function* (
@@ -10089,7 +10111,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     if (!route || (queued && !matchesQueuedConstraints(queued, route)))
       return yield* routeUnavailable(commandId);
-    return route;
+    // Joining a turn never raises the effort, and moving the chat keeps the raise it has.
+    return (yield* raiseRoute(projection, route, undefined)) ?? route;
   });
 
   const dispatchSteerIntoRun = Effect.fn("Orchestrator.dispatchSteerIntoRun")(function* (input: {
@@ -12569,6 +12592,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       boundRun?.modelSelection ??
       (staleLaunchRoute ? explicitRequest : command.modelSelection) ??
       resolvedThreadModelSelection(projection);
+    if (autoRoute === undefined && dispatchKeepsAuto(projection.thread, command, autoRoute)) {
+      modelSelection = followsRaise(
+        projection.thread.autoRouteOwnerRunId,
+        modelSelection,
+        projection.runs,
+      );
+    }
     if (staleLaunchRoute || boundRun !== undefined) {
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
       if (
@@ -13107,7 +13137,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         events,
         effects,
         projection,
-        modelSelection: steerSelection,
+        modelSelection: steerRoute?.selection ?? steerSelection,
         autoRoute: steerRoute,
         delegatedCompletion,
         ...(notification === undefined ? {} : { notification }),
@@ -13444,7 +13474,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const tail = queueTailSelectionOwner(projection);
       if (command.modelSelection === undefined)
         modelSelection = tail
-          ? resolveStartedAutoSelection(projection, tail.modelSelection)
+          ? resolveStartedAutoSelection(projection, queuedRunModelSelection(projection, tail))
           : resolvedThreadModelSelection(projection);
       // A queued reroute owns the decision for its selection. Use it only to enqueue.
       // At start the follow-up rechecks the actual owner, even if the queue changed.
@@ -13996,15 +14026,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const ordinal = nextRunOrdinal(projection);
     const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
     const keepAuto = dispatchKeepsAuto(projection.thread, command, autoRoute);
+    const currentRoute =
+      keepAuto && !isBufferedProviderNotification(command)
+        ? matchingAutoRoute(
+            projection.thread.autoRouteOwnerRunId,
+            { ordinal, modelSelection, autoRoute },
+            projection.runs,
+          )
+        : null;
+    const raised = currentRoute && (yield* raiseRoute(projection, currentRoute, command));
+    if (raised) modelSelection = raised.selection;
+    const startRoute = raised ?? autoRoute;
     const nextThreadModelSelection = threadSelectionWithAuto(modelSelection, keepAuto);
     const nextAutoRouteOwnerRunId =
-      autoRoute !== undefined
+      startRoute !== undefined
         ? runId
         : keepAuto && modelSelectionsEqual(projection.thread.modelSelection, modelSelection)
           ? projection.thread.autoRouteOwnerRunId
           : undefined;
     const threadSelectionChanged =
-      autoRoute !== undefined ||
+      startRoute !== undefined ||
       !modelPicksEqual(projection.thread.modelSelection, nextThreadModelSelection) ||
       projection.thread.providerInstanceId !== nextThreadModelSelection.instanceId ||
       projection.thread.autoRouteOwnerRunId !== nextAutoRouteOwnerRunId;
@@ -14222,7 +14263,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ordinal,
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
-        ...(autoRoute === undefined ? {} : { autoRoute }),
+        ...(startRoute === undefined ? {} : { autoRoute: startRoute }),
         ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
         providerThreadId,
         userMessageId: command.messageId,
@@ -15116,7 +15157,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerInstanceId: modelSelection.instanceId,
       modelSelection,
       ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
-      ...(autoRoute === undefined ? {} : { autoRoute }),
+      ...(startRoute === undefined ? {} : { autoRoute: startRoute }),
       providerThreadId: providerThread.id,
       userMessageId: command.messageId,
       demandId,
@@ -18499,18 +18540,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
     // A scheduled delivery steers on the thread's current pick, so /goal must suit that provider.
-    const modelSelection = queuedRunModelSelection(projection, queuedRun);
+    const queuedSelection = queuedRunModelSelection(projection, queuedRun);
     const target = projection.runs.find((run) => run.id === command.targetRunId);
     const steerRoute = queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage)
       ? yield* verifySteeringRoute(
           command.commandId,
           projection,
           target,
-          modelSelection,
+          queuedSelection,
           queuedRun.autoRoute,
           queuedRun,
         )
       : undefined;
+    const modelSelection = steerRoute?.selection ?? queuedSelection;
     const parsedGoalCommand = parseGoalCommand(queuedMessage);
     const goalCommand =
       parsedGoalCommand === null ||
