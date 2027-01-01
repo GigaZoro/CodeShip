@@ -2081,6 +2081,287 @@ const recoveryProviders = (now: DateTime.Utc, verifyAlternate = true) =>
     skills: [],
   }));
 
+const raiseEffort = (value: string) => [{ id: "reasoningEffort", value }];
+/** Both Codex accounts, whose model offers every effort. */
+const layerRaiseProviders = Layer.mock(ProviderRegistry.ProviderRegistry)({
+  getProviders: Effect.map(DateTime.now, (now) =>
+    recoveryProviders(now).map((provider) => ({
+      ...provider,
+      models: provider.models.map((model) => ({
+        ...model,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "reasoningEffort",
+              label: "Effort",
+              type: "select" as const,
+              options: ["low", "medium", "high", "xhigh"].map((id) => ({ id, label: id })),
+            },
+          ],
+        },
+      })),
+    })),
+  ),
+});
+
+it.layer(layerTest.pipe(Layer.provide(layerRaiseProviders)), perTest)(
+  "the effort of an Auto chat that is asked for hard work",
+  (it) => {
+    const usual = { ...modelSelection, options: raiseEffort("high") };
+    const top = { ...modelSelection, options: raiseEffort("xhigh") };
+    const routed = { ...autoDecision, selection: usual };
+    const raisedRun = {
+      modelSelection: top,
+      autoRoute: { ...routed, selection: top, effort: "xhigh", raisedFrom: usual },
+    };
+    const stays = {
+      modelSelection: usual,
+      requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+    };
+    const starts = { dispatchMode: { type: "start_immediately" } } as const;
+    const queues = { dispatchMode: { type: "queue_after_active" } } as const;
+    const hardText = "Find the root cause of the login loop";
+
+    /** An Auto chat whose first turn has started at the usual effort. */
+    const startChat = Effect.fn("startChat")(function* (name: string, firstText = "original") {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make(`effort-raise-${name.replaceAll(/\W+/g, "-")}`);
+      const { complete, leftQueue, message, wake } = wakeThread(threadId);
+      const project = () => orchestrator.getThreadProjection(threadId);
+      const runOf = (name: string) =>
+        Effect.map(project(), ({ runs }) =>
+          runs.find((run) => run.userMessageId === message(name).messageId)!,
+        );
+      yield* createWakeThread(threadId);
+      yield* orchestrator.dispatch({
+        ...message("original"),
+        ...stays,
+        ...starts,
+        text: firstText,
+        autoRoute: routed,
+      });
+      const first = (yield* project()).runs[0]!;
+      /** Ends one turn and waits for the queued message after it to start. */
+      const completeInto = Effect.fnUntraced(function* (ended: string, next: string) {
+        const started = yield* leftQueue((yield* runOf(next)).id);
+        yield* complete(yield* runOf(ended));
+        yield* Fiber.join(started);
+        return yield* runOf(next);
+      });
+      const expectChat = Effect.fnUntraced(function* (selection: ModelSelection, owner: string) {
+        const { thread } = yield* project();
+        assert.deepEqual(thread.modelSelection, { ...selection, quotaAwareAuto: true });
+        assert.equal(thread.autoRouteOwnerRunId, (yield* runOf(owner)).id);
+      });
+      return {
+        complete,
+        completeInto,
+        expectChat,
+        first,
+        message,
+        orchestrator,
+        project,
+        runOf,
+        threadId,
+        wake,
+      };
+    });
+
+    it.effect("starts a new chat's first turn at the top effort", () =>
+      Effect.gen(function* () {
+        const { expectChat, first } = yield* startChat("first message", hardText);
+        assert.deepInclude(first, raisedRun);
+        yield* expectChat(top, "original");
+      }),
+    );
+
+    it.effect("raises the turn of a later message and keeps the effort from then on", () =>
+      Effect.gen(function* () {
+        const { complete, expectChat, first, message, orchestrator, runOf } =
+          yield* startChat("later message");
+        assert.deepEqual(first.modelSelection, usual);
+        assert.deepEqual(first.autoRoute, routed);
+        yield* complete(first);
+        yield* orchestrator.dispatch({ ...message("hard"), ...stays, ...starts, text: hardText });
+        const hard = yield* runOf("hard");
+        assert.deepInclude(hard, raisedRun);
+        yield* expectChat(top, "hard");
+        yield* complete(hard);
+        // Sent from the selection the chat had before the raise, as a message read before it is.
+        yield* orchestrator.dispatch({ ...message("plain"), ...stays, ...starts });
+        const plain = yield* runOf("plain");
+        assert.deepEqual(plain.modelSelection, top);
+        assert.isUndefined(plain.autoRoute);
+        yield* expectChat(top, "hard");
+        yield* complete(plain);
+        // Auto moves the chat to another account without knowing of the raise.
+        const moved = { ...usual, instanceId: alternateInstanceId };
+        yield* orchestrator.dispatch({
+          ...message("moved"),
+          ...stays,
+          ...starts,
+          modelSelection: moved,
+          autoRoute: { ...autoDecision, selection: moved },
+          autoRoutePreviousRunId: plain.id,
+        });
+        const movedTop = { ...top, instanceId: alternateInstanceId };
+        const rerouted = yield* runOf("moved");
+        assert.deepEqual(rerouted.modelSelection, movedTop);
+        assert.deepEqual(rerouted.autoRoute?.raisedFrom, moved);
+        yield* expectChat(movedTop, "moved");
+      }),
+    );
+
+    it.effect("raises a queued message when its turn starts, with the messages behind it", () =>
+      Effect.gen(function* () {
+        const { completeInto, expectChat, message, orchestrator, runOf, wake } =
+          yield* startChat("queued message");
+        yield* orchestrator.dispatch({ ...message("hard"), ...stays, ...queues, text: hardText });
+        // A turn its account already started only shows its output.
+        yield* orchestrator.dispatch({ ...wake, text: hardText });
+        yield* orchestrator.dispatch({ ...message("next"), ...stays, ...queues });
+        assert.deepEqual((yield* runOf("hard")).modelSelection, usual);
+        yield* expectChat(usual, "original");
+        const hard = yield* completeInto("original", "hard");
+        assert.equal(hard.status, "starting");
+        assert.deepInclude(hard, raisedRun);
+        yield* expectChat(top, "hard");
+        assert.isUndefined((yield* completeInto("hard", "wake")).autoRoute);
+        const next = yield* completeInto("wake", "next");
+        assert.equal(next.status, "starting");
+        assert.isUndefined(next.queueNeedsAutoRoute);
+        assert.deepEqual(next.modelSelection, top);
+        yield* expectChat(top, "hard");
+      }),
+    );
+
+    it.effect("leaves the effort alone when the hard message is edited before it starts", () =>
+      Effect.gen(function* () {
+        const { completeInto, expectChat, message, orchestrator, runOf, threadId } =
+          yield* startChat("edited message");
+        yield* orchestrator.dispatch({ ...message("hard"), ...stays, ...queues, text: hardText });
+        yield* orchestrator.dispatch({
+          type: "queued-run.edit",
+          commandId: CommandId.make(`${threadId}:edit`),
+          threadId,
+          runId: (yield* runOf("hard")).id,
+          text: "Rename the Save button",
+        });
+        const started = yield* completeInto("original", "hard");
+        assert.equal(started.status, "starting");
+        assert.deepEqual(started.modelSelection, usual);
+        yield* expectChat(usual, "original");
+      }),
+    );
+
+    it.effect("keeps a model picked by hand, also behind a raise", () =>
+      Effect.gen(function* () {
+        const { completeInto, message, orchestrator, project } = yield* startChat("picked by hand");
+        yield* orchestrator.dispatch({ ...message("hard"), ...stays, ...queues, text: hardText });
+        yield* orchestrator.dispatch({
+          ...message("picked"),
+          ...queues,
+          modelSelection: usual,
+          text: hardText,
+        });
+        yield* completeInto("original", "hard");
+        const picked = yield* completeInto("hard", "picked");
+        assert.equal(picked.status, "starting");
+        assert.deepEqual(picked.modelSelection, usual);
+        assert.isUndefined(picked.autoRoute);
+        const { thread } = yield* project();
+        assert.deepEqual(thread.modelSelection, usual);
+        assert.isUndefined(thread.autoRouteOwnerRunId);
+      }),
+    );
+
+    it.effect("does not raise for an agent's message", () =>
+      Effect.gen(function* () {
+        const { complete, expectChat, first, message, orchestrator, runOf } =
+          yield* startChat("agent message");
+        yield* complete(first);
+        yield* orchestrator.dispatch({
+          ...message("agent"),
+          ...stays,
+          ...starts,
+          text: hardText,
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        assert.deepEqual((yield* runOf("agent")).modelSelection, usual);
+        yield* expectChat(usual, "original");
+      }),
+    );
+
+    it.effect("does not change the turn a hard message joins", () =>
+      Effect.gen(function* () {
+        const { expectChat, first, message, orchestrator, project, threadId } =
+          yield* startChat("steer");
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        yield* attachRunningTurn(threadId, first);
+        const steer = message("steer");
+        yield* orchestrator.dispatch({
+          ...steer,
+          ...stays,
+          text: hardText,
+          dispatchMode: { type: "steer_active", targetRunId: first.id },
+        });
+        const effects = (yield* outbox.listByCommandId(steer.commandId)).map(
+          ({ request }) => request,
+        );
+        assert.deepEqual(
+          effects.map((effect) => "modelSelection" in effect && effect.modelSelection),
+          [usual],
+        );
+        assert.deepEqual((yield* project()).runs[0]!.modelSelection, usual);
+        yield* expectChat(usual, "original");
+      }),
+    );
+
+    it.effect.each(["sent into the turn", "promoted from the queue"] as const)(
+      "keeps the raise when a message %s moves the chat to another account",
+      (how) =>
+        Effect.gen(function* () {
+          const { first, message, orchestrator, project, runOf, threadId } = yield* startChat(
+            `moved ${how}`,
+            hardText,
+          );
+          const moved = { ...usual, instanceId: alternateInstanceId };
+          const sent = {
+            ...message("moved"),
+            ...stays,
+            modelSelection: moved,
+            autoRoute: { ...autoDecision, selection: moved },
+            autoRoutePreviousRunId: first.id,
+          };
+          if (how === "promoted from the queue") {
+            yield* orchestrator.dispatch({ ...sent, ...queues });
+            yield* attachRunningTurn(threadId, first);
+            yield* orchestrator.dispatch({
+              type: "queued-message.promote-to-steer",
+              commandId: CommandId.make(`${threadId}:promote`),
+              threadId,
+              queuedRunId: (yield* runOf("moved")).id,
+              targetRunId: first.id,
+            });
+          } else {
+            yield* attachRunningTurn(threadId, first);
+            yield* orchestrator.dispatch({
+              ...sent,
+              dispatchMode: { type: "restart_active", targetRunId: first.id },
+            });
+          }
+          const { runs, thread } = yield* project();
+          const movedTop = { ...top, instanceId: alternateInstanceId };
+          const active = runs.find((run) => run.id === first.id)!;
+          assert.deepEqual(active.modelSelection, movedTop);
+          assert.deepEqual(active.autoRoute?.raisedFrom, moved);
+          assert.deepEqual(thread.modelSelection, { ...movedTop, quotaAwareAuto: true });
+        }),
+    );
+  },
+);
+
 for (const scenario of [
   "repo-cap",
   "thread-limit",

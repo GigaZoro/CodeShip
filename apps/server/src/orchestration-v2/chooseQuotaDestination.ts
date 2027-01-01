@@ -1,6 +1,5 @@
 import type { NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
-import { isReasoningEffortOption } from "@t3tools/contracts/model";
 import {
   type AutoCapabilityTier,
   type AutoRouteExclusion,
@@ -64,6 +63,7 @@ import {
   type AutoQuotaEntitlement,
   type AutoQuotaRoute,
 } from "./autoQuotaCapacity.ts";
+import { routeEffort } from "./autoEffortRaise.ts";
 import {
   autoQuotaChargeIntervals,
   autoQuotaSeriesKey,
@@ -1179,11 +1179,6 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   const winnerProvider = current.get(winner.route.selection.instanceId);
   const model = modelsBySlug(winnerProvider?.models ?? []).get(winner.route.selection.model);
   const descriptors = model?.capabilities?.optionDescriptors;
-  const effortOption = descriptors?.find(isReasoningEffortOption);
-  const selectedEffort = winner.route.selection.options?.find(
-    (o) => o.id === effortOption?.id,
-  )?.value;
-  const effort = effortOption?.options.find((o) => o.id === selectedEffort)?.label;
   const poolMinutes = binding?.window.windowDurationMins;
   const scope = binding?.window.scope;
   const poolScope =
@@ -1203,7 +1198,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     decidedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
     workClass,
     onCredits: winner.route.onCredits,
-    ...(effort && effort.length <= 64 ? { effort } : {}),
+    ...routeEffort(descriptors, winner.route.selection),
     ...(poolScope ? { poolScope } : {}),
     ...(poolMinutes !== undefined && Number.isSafeInteger(poolMinutes) && poolMinutes > 0
       ? { poolMinutes }

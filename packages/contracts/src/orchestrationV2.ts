@@ -1175,6 +1175,8 @@ export const AutoRouteDecision = Schema.Struct({
   linkedBinding: Schema.optional(QuotaProfileBinding),
   driver: ProviderDriverKind,
   selection: ModelSelection,
+  /** What Auto chose before the turn raised its effort for hard work, on the same account and model. */
+  raisedFrom: Schema.optional(ModelSelection),
   entitlement: Schema.NullOr(Schema.String),
   /** Private execution identity. Earlier decisions omitted it; anonymous routes explicitly store null. */
   accountBinding: Schema.optionalKey(Schema.NullOr(Schema.String)),

@@ -467,6 +467,18 @@ export const autoModelEffort = (model: AutoProfileModel, tier: AutoCapabilityTie
     tier,
   )?.option;
 
+/** `selection` at its model's effort for `tier`, or as it is when the model offers no efforts. */
+export function atTierEffort(
+  model: AutoProfileModel,
+  selection: ModelSelection,
+  tier: AutoCapabilityTier,
+): ModelSelection {
+  const effort = autoModelEffort(model, tier);
+  if (!effort) return selection;
+  const others = (selection.options ?? []).filter((option) => option.id !== effort.id);
+  return { ...selection, options: [effort, ...others] };
+}
+
 /** Every model `account` offers, its default first and legacy ones last. */
 function fallbackAutoProfiles(
   account: AutoProfileAccount,
