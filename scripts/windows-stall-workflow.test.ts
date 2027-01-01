@@ -132,6 +132,8 @@ describe("Windows stall diagnostics", () => {
       "Upgrade under load",
       "Web",
       "Other packages",
+      "Scripts",
+      "Workflow scripts",
     ]);
   });
 
