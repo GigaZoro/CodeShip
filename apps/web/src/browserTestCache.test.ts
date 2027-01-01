@@ -48,10 +48,10 @@ const open = async () => {
   const optimizer = server.environments.client!.depsOptimizer!;
   await optimizer.init();
   await optimizer.metadata.discovered.fixture?.processing;
-  return { server, output: optimizer.metadata.optimized.fixture!.file };
+  return { output: optimizer.metadata.optimized.fixture!.file };
 };
 
-it("gives each server its own bundle outside the checkout and removes it on close", async () => {
+it("gives each server its own bundle outside the checkout", async () => {
   const first = await open();
   const second = await open();
   // check-changed-receipt.cjs sweeps what a killed run leaves by this prefix.
@@ -66,18 +66,15 @@ it("gives each server its own bundle outside the checkout and removes it on clos
     expect(NodePath.relative(scratch, output).split(NodePath.sep)).toContain("node_modules");
   }
   expect(NodePath.dirname(first.output)).not.toBe(NodePath.dirname(second.output));
-
-  await first.server.close();
-  await expect(NodeFSP.stat(first.output)).rejects.toMatchObject({ code: "ENOENT" });
-  expect(await NodeFSP.readFile(second.output, "utf8")).toContain("original");
-
-  await second.server.close();
-  expect(await NodeFSP.readdir(scratch)).toEqual([]);
   expect(await NodeFSP.readdir(NodePath.join(root, "node_modules"))).toEqual(["fixture"]);
 });
 
-it("leaves nothing behind when the bundler writes after its server closed", async ({ signal }) => {
+it("lets a bundler finish its files after its server closed, then leaves nothing behind", async ({
+  signal,
+}) => {
   const script = `
+    import { writeFileSync } from "node:fs";
+    import { join } from "node:path";
     import { createServer } from "vite-plus";
     import { browserTestCachePlugin } from ${JSON.stringify(new URL("../vite/browserTestCache.ts", import.meta.url).href)};
     const [root, scratch] = process.argv.slice(-2);
@@ -86,7 +83,12 @@ it("leaves nothing behind when the bundler writes after its server closed", asyn
     const written = Promise.withResolvers();
     const gate = {
       name: "gate",
-      async generateBundle() { bundling.resolve(); await closed.promise; },
+      async generateBundle({ dir }) {
+        bundling.resolve();
+        await closed.promise;
+        // As Rolldown, part-way through its files. It fails when the folder is gone.
+        writeFileSync(join(dir, "late.js"), "");
+      },
       writeBundle() { written.resolve(); },
     };
     const server = await createServer({
@@ -97,8 +99,12 @@ it("leaves nothing behind when the bundler writes after its server closed", asyn
       optimizeDeps: { include: ["fixture"], rolldownOptions: { plugins: [gate] } },
       server: { middlewareMode: true, hmr: false, ws: false, watch: null },
     });
-    void server.environments.client.depsOptimizer.init();
+    const { client } = server.environments;
+    void client.depsOptimizer.init();
     await bundling.promise;
+    await client.waitForRequestsIdle();
+    // One turn later Vite waits for the bundle itself, so closing the server no longer cancels it.
+    await new Promise(setImmediate);
     await server.close();
     closed.resolve();
     await written.promise;

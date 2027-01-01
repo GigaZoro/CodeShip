@@ -13,7 +13,6 @@ import type { Plugin } from "vite-plus";
  */
 export function browserTestCachePlugin(parent = NodeOS.tmpdir()): Plugin {
   let folder: string;
-  let release: (() => void) | undefined;
   return {
     name: "t3code:browser-test-cache",
     config: {
@@ -31,7 +30,9 @@ export function browserTestCachePlugin(parent = NodeOS.tmpdir()): Plugin {
     configureServer({ config }) {
       NodeFS.mkdirSync(folder, { mode: 0o700 });
       config.server.fs.allow.push(folder);
-      release = () => {
+      // Not when the server closes: the bundler can still be writing then, and a write that fails
+      // ends a run whose tests passed. Node exits only after the bundler is done.
+      process.once("exit", () => {
         try {
           NodeFS.rmSync(folder, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
         } catch (cause) {
@@ -39,12 +40,7 @@ export function browserTestCachePlugin(parent = NodeOS.tmpdir()): Plugin {
             `Could not remove the browser test bundle ${folder}. ${String(cause)}`,
           );
         }
-      };
-      // A cancelled bundler still writes after its server closed, and only its end lets Node exit.
-      process.once("exit", release);
-    },
-    closeServer() {
-      release?.();
+      });
     },
   };
 }

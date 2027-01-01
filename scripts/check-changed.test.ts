@@ -7053,6 +7053,27 @@ it.each(["USER", "T3_TEST_NU_PATH", "PLAYWRIGHT_CACHE_FIXTURE", "TZ"])(
   },
 );
 
+it("keeps a group's temporary folder until the last work of its process has ended", () => {
+  using project = launcherFixture();
+  const config = NodePath.join(project.root, "vite.config.mjs");
+  // A browser bundler still writes there after Vitest has closed. Node waits for it, then says so here.
+  project.write(
+    "vite.config.mjs",
+    `import { existsSync } from "node:fs";
+    const groupTmp = process.env.TMPDIR ?? "";
+    if (/[\\\\/]g-[^\\\\/]+$/.test(groupTmp)) {
+      process.once("beforeExit", () => console.log("GROUP_TMP=" + groupTmp + " kept=" + existsSync(groupTmp)));
+    }
+    ${NodeFS.readFileSync(config, "utf8")}`,
+  );
+  project.write("fixture.test.ts", `import { it } from "vite-plus/test"; it("passes", () => {});`);
+  const result = project.runCachedGroup("fixture.test.ts", {});
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  const [, groupTmp, kept] = /GROUP_TMP=(.+) kept=(.+)/.exec(result.stdout) ?? [];
+  expect(kept, result.stdout).toBe("true");
+  expect(NodeFS.existsSync(groupTmp!)).toBe(false);
+});
+
 it("isolates test TMPDIR without busting cache, removes leaked files on pass and fail, and sweeps stale temp dirs", () => {
   using project = launcherFixture();
   const outerTmp1 = NodeFS.realpathSync(

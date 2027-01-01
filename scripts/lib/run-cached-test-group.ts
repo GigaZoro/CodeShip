@@ -667,20 +667,12 @@ async function runCachedTestGroup(args: string[]) {
   // Only check:changed passes the commit; test:cached groups don't key on HEAD.
   // Keep Git trace2 files in baseTmp so tests inspecting os.tmpdir() never see or disturb them.
   const checkGitTrace = baseTmp !== undefined ? traceCheckoutGit(baseTmp) : undefined;
-  let cleanupGroupTmp: (() => void) | undefined;
   if (baseTmp !== undefined) {
     try {
       const groupTmp = NodeFS.mkdtempSync(NodePath.join(baseTmp, TEST_GROUP_PREFIX));
       setProcessTempDir(groupTmp);
-      let removed = false;
-      const cleanup = () => {
-        if (removed) return;
-        removed = true;
-        process.off("exit", cleanup);
-        removeTempDir(groupTmp);
-      };
-      cleanupGroupTmp = cleanup;
-      process.on("exit", cleanup);
+      // Not right after the tests: a browser bundler can still be writing here (browserTestCache.ts).
+      process.once("exit", () => removeTempDir(groupTmp));
     } catch (error) {
       checkGitTrace?.();
       throw error;
@@ -978,7 +970,6 @@ async function runCachedTestGroup(args: string[]) {
       try {
         checkGitTrace?.();
       } finally {
-        cleanupGroupTmp?.();
         if (checkChanged && !isRetry) {
           const files = [...requested].map((file) => relativeTestPath(checkout, file));
           if (anyOrder) files.unshift(ANY_ORDER_FLAG);
