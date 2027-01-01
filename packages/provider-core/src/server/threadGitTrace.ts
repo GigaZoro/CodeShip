@@ -5,6 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { GitTraceProbeTimeoutFloor } from "@t3tools/shared/processDeadline";
 import {
   holdProcessGroup,
   ownProcessGroup,
@@ -49,11 +50,6 @@ const TRACE2_POSIX_TOTAL_PROBE_BUDGET_MS = 10_000;
 const TRACE2_WINDOWS_TOTAL_PROBE_BUDGET_MS = 30_000;
 const SHELL_PROBE_CONCURRENCY = 4;
 const TRACE2_EXIT_DRAIN_MS = 150;
-/** Live adapter tests lift all three deadlines so a stalled host cannot change the verdict. */
-export const GitTraceProbeTimeoutFloor = Context.Reference<Duration.Duration>(
-  "@t3tools/provider-core/server/threadGitTrace/GitTraceProbeTimeoutFloor",
-  { defaultValue: () => Duration.zero },
-);
 const TRACE2_SHELL_PROBE_MAX_STDOUT_BYTES = 256 * 1024;
 type StartableShellKind = "sh" | "bash" | "zsh" | "fish";
 const POSIX_MODE_ENV_NAMES = ["POSIXLY_CORRECT", "POSIX_PEDANTIC", "SHELLOPTS"];

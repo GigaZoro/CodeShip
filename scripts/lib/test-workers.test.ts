@@ -1,10 +1,19 @@
 // @effect-diagnostics nodeBuiltinImport:off - scans the repository's Vite configs on disk.
+// @test-input ../../vite.config.ts
+// @test-input ../../{apps,packages}/*/vite.config.ts
+// @test-input ../../packages/shared/src/testing/*.ts
+// @test-input ../../packages/shared/src/{HostProcess,i18n,processDeadline,windowsSystem}.ts
+// @test-input ../../apps/server/src/cloud/serviceProtocol.ts
+// @test-input ../../apps/server/src/testUtils/*.ts
+import { parseSync } from "vite-plus";
 import { playwright } from "vite-plus/test/browser-playwright";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { resolveConfig } from "vite-plus/test/node";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { readWorkspace } from "../../.github/scripts/ci-changes.cjs";
+import { importResolver } from "./import-targets.ts";
 import { resolveTestMaxWorkers } from "./test-workers.ts";
 
 const root = NodePath.resolve(import.meta.dirname, "../..");
@@ -72,6 +81,41 @@ const loadTestedProjects = () => {
 let loadedProjects: ReturnType<typeof loadTestedProjects> | undefined;
 const testedProjects = () => (loadedProjects ??= loadTestedProjects());
 
+/** Every repository file these files load when they are imported, themselves included. */
+const loadedBy = (entries: ReadonlyArray<string>) => {
+  const sources = NodeFS.globSync("{apps,packages}/*/{src,test}/**/*.{ts,tsx}", { cwd: root });
+  const packages = readWorkspace();
+  const { resolvePath, resolvePackage } = importResolver({
+    files: new Set(sources.map((file) => file.replaceAll(NodePath.sep, "/"))),
+    packages,
+  });
+  const loaded = new Set(entries);
+  for (const file of loaded) {
+    const { module } = parseSync(file, NodeFS.readFileSync(NodePath.join(root, file), "utf8"));
+    const specifiers = [
+      ...module.staticImports
+        .filter(({ entries }) => entries.length === 0 || entries.some(({ isType }) => !isType))
+        .map(({ moduleRequest }) => moduleRequest.value),
+      ...module.staticExports
+        .flatMap(({ entries }) => entries)
+        .flatMap(({ isType, moduleRequest }) =>
+          isType || !moduleRequest ? [] : moduleRequest.value,
+        ),
+    ];
+    for (const specifier of specifiers) {
+      const relative = specifier.startsWith(".");
+      const [target] = relative
+        ? resolvePath(NodePath.posix.join(NodePath.posix.dirname(file), specifier))
+        : resolvePackage(specifier);
+      if (target !== undefined) loaded.add(target);
+      else if (relative || packages.some(({ name }) => `${specifier}/`.startsWith(`${name}/`))) {
+        throw new Error(`${file} imports ${specifier}, which this test cannot find.`);
+      }
+    }
+  }
+  return loaded;
+};
+
 describe("vitest configs", () => {
   // A config without `maxWorkers: TEST_MAX_WORKERS` lets vitest start one worker per core, and
   // concurrent worktree runs then multiply that past the machine.
@@ -126,6 +170,37 @@ describe("vitest configs", () => {
     // client-runtime's tests end after Vitest's 5 s, which would hide what a longer wait saw last.
     // It leaves this list with AB#20921, which gives those tests more time.
     expect(missing(waitLimit).map(({ name }) => name)).toEqual(["packages/client-runtime"]);
+  });
+
+  // Vitest cannot replace what a module imports once a setup file has loaded that module, so a test's mock of
+  // it silently does nothing. Add a file here only if no test needs to mock what it imports.
+  it("the setup files of tests in Node load only files that no test needs to mock", async () => {
+    const setupFiles = (await testedProjects())
+      .flat()
+      .filter(({ browser }) => !browser)
+      .flatMap((project) => project.setupFiles);
+    const entries = setupFiles.map((file) =>
+      NodePath.relative(root, file).replaceAll(NodePath.sep, "/"),
+    );
+    expect([...loadedBy(entries)].sort()).toEqual([
+      "apps/server/src/cloud/serviceProtocol.ts",
+      "apps/server/src/testUtils/fileWatches.ts",
+      "apps/server/src/testUtils/localNetworkOnly.ts",
+      "apps/server/src/testUtils/machineSeats.ts",
+      "apps/server/src/testUtils/serverTestEnv.setup.ts",
+      "packages/shared/src/HostProcess.ts",
+      "packages/shared/src/i18n.ts",
+      "packages/shared/src/processDeadline.ts",
+      "packages/shared/src/testing/gitEnv.ts",
+      "packages/shared/src/testing/gitRepositoryEnv.ts",
+      "packages/shared/src/testing/locale.ts",
+      "packages/shared/src/testing/longTempDir.ts",
+      "packages/shared/src/testing/providerEnv.ts",
+      "packages/shared/src/testing/timeoutReport.ts",
+      "packages/shared/src/testing/waitLimit.ts",
+      "packages/shared/src/testing/waitLimitMs.ts",
+      "packages/shared/src/windowsSystem.ts",
+    ]);
   });
 
   it("reads each project with the settings Vitest gives it", async () => {
