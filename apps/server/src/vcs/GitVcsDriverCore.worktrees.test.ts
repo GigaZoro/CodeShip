@@ -1600,6 +1600,52 @@ it.layer(layerTest)("Git worktree creation", (it) => {
     }),
   );
 
+  it.effect.each([
+    { code: "EBUSY", tag: "Busy" },
+    { code: "EPERM", tag: "PermissionDenied" },
+    { code: "EACCES", tag: "PermissionDenied" },
+  ] as const)(
+    "unlocks a new worktree once another Windows program closes its lock file ($code)",
+    ({ code, tag }) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const fileSystem = yield* FileSystem.FileSystem;
+        let attempts = 0;
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            remove: (target, options) =>
+              Effect.suspend(() => {
+                if (NodePath.basename(target) !== "locked" || ++attempts > 2)
+                  return fileSystem.remove(target, options);
+                return Effect.fail(
+                  PlatformError.systemError({
+                    _tag: tag,
+                    module: "FileSystem",
+                    method: "remove",
+                    pathOrDescriptor: target,
+                    cause: Object.assign(new Error(code), { code }),
+                  }),
+                );
+              }),
+          }),
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provide(layerServerConfig),
+        );
+
+        yield* driver.createWorktree({
+          cwd,
+          path: NodePath.join(yield* makeTmpDir("git-worktrees-"), "held"),
+          refName: initialBranch,
+          newRefName: "feature/held",
+        });
+
+        assert.equal(attempts, 3);
+        assert.notInclude(yield* git(cwd, ["worktree", "list", "--porcelain"]), "locked");
+      }),
+  );
+
   it.effect("creates a worktree although no file for Git's trace can be made", () =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();

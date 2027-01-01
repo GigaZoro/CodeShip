@@ -1384,34 +1384,124 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
       }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
-    it.effect.each([
-      { command: "worktree list", code: "EAGAIN", reason: "host_exhausted" },
-      { command: "worktree list", code: "EACCES", reason: "no_answer" },
-      // Cleaning up the old entry wraps this failure in one of its own.
-      { command: "diff-index --cached", code: "EAGAIN", reason: "host_exhausted" },
-    ] as const)(
-      "a Git that gave no answer during recovery leaves the breaker closed: $command ($reason)",
-      ({ command, code, reason }) =>
+    // Each Git command on the way back is a place to read "Git could not start" as a verdict. Every
+    // one costs a whole recovery, so the commands are dealt out over three tests.
+    it.effect.each(
+      (
+        [
+          { state: "its branch is gone", code: "EACCES", reason: "no_answer" },
+          { state: "its entry is locked by CodeShip", code: "EAGAIN", reason: "host_exhausted" },
+        ] as const
+      ).flatMap((row) => [0, 1, 2].map((third) => ({ ...row, third }))),
+    )(
+      "no Git command that fails to start ends automatic recovery: $state ($third)",
+      ({ state, code, reason, third }) =>
         Effect.gen(function* () {
-          const { root, worktreePath, thread } = yield* missingWorktree("feat/unanswered");
-          git(root, "worktree", "lock", "--reason", MANAGED_WORKTREE_LOCK_REASON, worktreePath);
           const guard = yield* WorkspaceGuard.WorkspaceGuard;
           const store = yield* WorktreeOwnershipStore;
-          const automaticRun = guard.ensure(thread, {
-            entryPoint: "turn-start",
-            explicitRetry: false,
+          const { worktreesDir } = yield* ServerConfig.ServerConfig;
+          const branch = "feat/lost";
+          const locked = state === "its entry is locked by CodeShip";
+          const template = makeRepo();
+          if (locked) {
+            git(template, "checkout", "-q", "-b", branch);
+            commit(template, "work");
+            git(template, "checkout", "-q", "main");
+          }
+          const head = git(template, "rev-parse", locked ? branch : "main");
+
+          /** Loses a checkout in a repository of its own, and refuses one Git start on its way back. */
+          const recover = Effect.fn("test.recover")(function* (pass: string, refused?: string) {
+            const root = `${template}-${pass}`;
+            const worktreePath = NodePath.join(worktreesDir, pass, "lost");
+            NodeFS.cpSync(template, root, { recursive: true });
+            if (locked) {
+              git(root, "worktree", "add", "-q", worktreePath, branch);
+              git(root, "worktree", "lock", "--reason", MANAGED_WORKTREE_LOCK_REASON, worktreePath);
+              NodeFS.rmSync(worktreePath, { recursive: true });
+            }
+            const ownProject = ProjectId.make(`project-${pass}`);
+            projects.set(ownProject, { id: ownProject, workspaceRoot: root } as unknown as Project);
+            const automaticRun = guard.ensure(
+              { ...threadAt(worktreePath, branch), projectId: ownProject },
+              { entryPoint: "turn-start", explicitRetry: false, refreshIndexInBackground: false },
+            );
+            const worktrees = () => git(root, "worktree", "list", "--porcelain");
+            const gitDir = NodePath.join(root, ".git");
+            const repository = () =>
+              JSON.stringify([
+                NodeFS.readdirSync(gitDir, { recursive: true, encoding: "utf8" })
+                  .sort()
+                  .map((name) => {
+                    const file = NodePath.join(gitDir, name);
+                    return [
+                      name,
+                      NodeFS.statSync(file).isFile() && NodeFS.readFileSync(file, "hex"),
+                    ];
+                  }),
+                worktrees(),
+                NodeFS.existsSync(worktreePath),
+              ]);
+            const before = repository();
+
+            const starts = new Set<string>();
+            const run = yield* Effect.exit(automaticRun).pipe(
+              Effect.provideService(RefusedGitStart, (args) => {
+                // The same command has the same name in every pass and in all three tests.
+                const call = args
+                  .join(" ")
+                  .replaceAll(worktreePath, "<worktree>")
+                  .replaceAll(root, "<root>")
+                  .replaceAll(head, "<head>")
+                  .replace(/t3-create-\S+/, "t3-create");
+                let nth = 1;
+                while (starts.has(`${call} #${nth}`)) nth += 1;
+                starts.add(`${call} #${nth}`);
+                return `${call} #${nth}` === refused ? code : undefined;
+              }),
+            );
+            const recovered = Exit.isSuccess(run);
+            assert.deepEqual(
+              {
+                refused: refused !== undefined && starts.has(refused) ? refused : undefined,
+                outcome: recovered ? run.value._tag : reasonOf(run),
+                breaker: yield* store.readRecoveryBreaker(worktreePath),
+              },
+              {
+                refused,
+                outcome: recovered || refused === undefined ? "recovered" : reason,
+                breaker: null,
+              },
+            );
+            if (!recovered) {
+              // From an untouched repository the next run is the one that refuses nothing.
+              if (repository() === before) return starts;
+              yield* automaticRun;
+            }
+            assert.strictEqual(
+              git(worktreePath, "status", "--porcelain=v2", "--branch"),
+              `# branch.oid ${head}\n# branch.head ${branch}`,
+              refused,
+            );
+            const locks = locked ? [`locked ${MANAGED_WORKTREE_LOCK_REASON}`] : null;
+            assert.deepInclude(
+              // A failed run can lose CodeShip's lock with the entry, and the next one cannot know of it.
+              recovered ? [locks] : [locks, null],
+              worktrees().match(/^locked.*$/gm),
+              refused,
+            );
+            return starts;
           });
 
-          const unanswered = yield* Effect.exit(automaticRun).pipe(
-            Effect.provideService(RefusedGitStart, (args) =>
-              args.join(" ").includes(command) ? code : undefined,
-            ),
+          const starts = yield* recover("p0");
+          assert.isAbove(starts.size, 10);
+          yield* Effect.forEach(
+            // Some commands start at the same moment, so the order they came in differs per test.
+            [...starts].sort(),
+            (refused, index) =>
+              index % 3 === third ? recover(`p${index + 1}`, refused) : Effect.void,
+            { concurrency: 4, discard: true },
           );
-          assert.strictEqual(reasonOf(unanswered), reason);
-          assert.isNull(yield* store.readRecoveryBreaker(worktreePath));
-
-          assert.strictEqual((yield* automaticRun)._tag, "recovered");
-          assert.isTrue(isLive(worktreePath));
         }).pipe(Effect.provide(layerGuardWithStore)),
     );
 

@@ -52,6 +52,7 @@ import {
   gitSubcommand,
   normalizeLegacyWorktreeList,
 } from "@t3tools/shared/git";
+import { isWindowsRenameLock } from "@t3tools/shared/atomicWrite";
 import { summarizeChangedFiles } from "@t3tools/shared/changedFileKind";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
@@ -7704,11 +7705,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // Git writes the lock reason during registration, before checkout or user hooks can run.
   const releaseWorktreeRegistration = Effect.fn("releaseWorktreeRegistration")(function* (
     cwd: string,
+    commonDir: string,
     reason: string,
     remove: boolean,
   ) {
-    const commonDir = yield* readGitCommonDir(cwd);
-    if (commonDir === null) return;
     const registrations = path.join(commonDir, "worktrees");
     const entries = yield* fileSystem.readDirectory(registrations).pipe(
       Effect.catchIf(
@@ -7718,20 +7718,24 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     );
     for (const entry of entries) {
       const adminDir = path.join(registrations, entry);
+      const lockFile = path.join(adminDir, "locked");
       const locked = yield* fileSystem
-        .readFileString(path.join(adminDir, "locked"))
+        .readFileString(lockFile)
         .pipe(Effect.orElseSucceed(() => ""));
       if (locked.replace(/\r?\n$/, "") !== reason) continue;
+      // All `git worktree unlock` does. A Git that could not start would leave the lock behind, and
+      // recovery takes a lock it does not know for a person's.
+      yield* fileSystem.remove(lockFile).pipe(
+        retryWhileOsBusy({
+          ...GIT_CLASH_RETRY,
+          while: (error) => hostPlatform === "win32" && isWindowsRenameLock(error),
+        }),
+      );
+      if (!remove) continue;
       // gitdir can be relative to the registration with worktree.useRelativePaths enabled.
       const gitdir = yield* fileSystem.readFileString(path.join(adminDir, "gitdir"));
       const registered = path.dirname(path.resolve(adminDir, gitdir.replace(/\r?\n$/, "")));
-      yield* runGit("GitVcsDriver.createWorktree.unlock", cwd, [
-        "worktree",
-        "unlock",
-        "--",
-        registered,
-      ]);
-      if (remove) yield* removeWorktree({ cwd, path: registered, force: true });
+      yield* removeWorktree({ cwd, path: registered, force: true });
     }
   });
 
@@ -7777,10 +7781,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             { allowNonZeroExit: true },
           )
         : null;
-    const lockReason =
+    // Found before anything is created, so that taking the lock off again needs no Git.
+    const lockDir =
       addHelp && `${addHelp.stdout}\n${addHelp.stderr}`.includes("--reason")
-        ? `t3-create-${yield* random.uuidV4()}`
-        : undefined;
+        ? (commonDir ?? (yield* readGitCommonDir(input.cwd)))
+        : null;
+    const lockReason = lockDir === null ? undefined : `t3-create-${yield* random.uuidV4()}`;
+    const releaseCreationLock = (remove: boolean) =>
+      lockDir !== null && lockReason !== undefined
+        ? releaseWorktreeRegistration(input.cwd, lockDir, lockReason, remove)
+        : Effect.void;
 
     if (newRefName) {
       // Kept apart from the checkout so the shared-config lock only covers the tracking write.
@@ -7901,7 +7911,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             // so one that carries the lock reason is unlocked first.
             Effect.onError(() =>
               (lockReason
-                ? releaseWorktreeRegistration(input.cwd, lockReason, true)
+                ? releaseCreationLock(true)
                 : removeWorktree({ cwd: input.cwd, path: worktreePath, force: true })
               ).pipe(Effect.ignore),
             ),
@@ -8025,12 +8035,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.onError((cause) =>
         newRefName && !claimed
           ? // A failed hook keeps its worktree, as Git does; only a cancel abandons it.
-            (Cause.hasInterrupts(cause)
-              ? lockReason
-                ? releaseWorktreeRegistration(input.cwd, lockReason, true)
-                : Effect.void
-              : Effect.void
-            ).pipe(
+            (Cause.hasInterrupts(cause) ? releaseCreationLock(true) : Effect.void).pipe(
               Effect.andThen(
                 deleteLocalBranch({ cwd: input.cwd, refName: newRefName, force: true }),
               ),
@@ -8041,13 +8046,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           : Effect.void,
       ),
       Effect.onExit(() =>
-        lockReason
-          ? releaseWorktreeRegistration(input.cwd, lockReason, false).pipe(
-              Effect.catch((cause) =>
-                Effect.logWarning("could not unlock a created worktree", { cause }),
-              ),
-            )
-          : Effect.void,
+        releaseCreationLock(false).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("could not unlock a created worktree", { cause }),
+          ),
+        ),
       ),
     );
 
