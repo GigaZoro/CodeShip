@@ -4,6 +4,7 @@ import type {
   OrchestrationV2Run,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
+import { redactSensitiveText } from "@t3tools/shared/redaction";
 import * as Struct from "effect/Struct";
 
 type RunStatus = OrchestrationV2Run["status"];
@@ -90,9 +91,15 @@ export const assertLastRun = (chat: EndedChat, status: RunStatus, phase: string)
   );
 };
 
-/** The warnings and errors of a server log, without the start-up lines that print its token. */
+/**
+ * The warnings and errors of a server log. An entry ends before the first line that is neither
+ * indented nor a closing bracket: the server prints its pairing banner without a timestamp, so the
+ * banner and its QR code would otherwise count as details of the warning above them.
+ */
 export const serverProblems = (log: string) =>
-  log
-    .split(/^(?=\[[\d:.]+\] )/m)
-    .filter((entry) => /^\S+ (?:WARN|ERROR|FATAL) /.test(entry))
-    .join("");
+  redactSensitiveText(
+    Array.from(
+      log.matchAll(/^\[[\d:.]+\] (?:WARN|ERROR|FATAL) .*(?:\r?\n(?:[ \t]|[\]})]).*)*/gm),
+      ([entry]) => entry,
+    ).join("\n"),
+  );

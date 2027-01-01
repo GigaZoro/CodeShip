@@ -5,13 +5,17 @@ import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ENVIRONMENT_DESCRIPTOR_PATH } from "@t3tools/contracts/environment";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { leaderLeavingChild, processPipe } from "@t3tools/shared/testing/leftoverChild";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
+import { RpcClient } from "effect/rpc";
 import * as TestClock from "effect/testing/TestClock";
 
 import { connectRpc, startServerProcess, waitForEnvironment } from "./environment.ts";
@@ -205,66 +209,131 @@ const socketServer = Effect.fn(function* (
   return `http://127.0.0.1:${address.port}`;
 });
 
-it.live("a client whose socket dropped signs in again with a credential that has not run out", () =>
+/** The test clock, reporting each wait but the ping's, so a test moves time only once one began. */
+const observedClock = Effect.gen(function* () {
+  const clock = yield* Clock.Clock;
+  const waits = yield* Queue.unbounded<Duration.Duration>();
+  return {
+    waits,
+    provide: Effect.provideService(Clock.Clock, {
+      ...clock,
+      sleep: (duration) => {
+        if (Duration.toSeconds(duration) < 5) Queue.offerUnsafe(waits, duration);
+        return clock.sleep(duration);
+      },
+    }),
+  };
+});
+
+it.effect(
+  "a client whose socket dropped signs in again with a credential that has not run out",
+  () =>
+    Effect.gen(function* () {
+      const signIns: Array<string | undefined> = [];
+      const reconnected = yield* Deferred.make<void>();
+      const origin = yield* socketServer((socket, authorization) => {
+        signIns.push(authorization);
+        if (signIns.length === 1) socket.terminate();
+        else Deferred.doneUnsafe(reconnected, Effect.void);
+      });
+      const connection = yield* observedClock;
+
+      yield* connectRpc(origin, "session-token").pipe(connection.provide);
+      yield* TestClock.adjust(yield* Queue.take(connection.waits));
+      yield* Deferred.await(reconnected);
+
+      expect(signIns).toEqual(["Bearer session-token", "Bearer session-token"]);
+    }).pipe(Effect.scoped),
+);
+
+const threadId = ThreadId.make("thread-1");
+const commandId = CommandId.make("command-1");
+type Client = Effect.Success<ReturnType<typeof connectRpc>>;
+const read = {
+  request: "a thread read",
+  sent: { tag: "orchestration.getThreadProjection" },
+  send: (client: Client) =>
+    client["orchestration.getThreadProjection"]({ threadId }).pipe(Effect.flip),
+  error: { _tag: "OrchestrationV2GetThreadProjectionError", threadId, message: "answered" },
+};
+const command = {
+  request: "a command",
+  sent: { tag: "orchestration.dispatchCommand", commandId },
+  send: (client: Client) =>
+    client["orchestration.dispatchCommand"]({ type: "thread.archive", commandId, threadId }).pipe(
+      Effect.flip,
+    ),
+  error: {
+    _tag: "OrchestrationV2DispatchCommandError",
+    commandId,
+    commandType: "thread.archive",
+    message: "answered",
+  },
+};
+
+/** A server that gives the first request `first`, and every later one `error` as its answer. */
+const answeringServer = Effect.fn(function* (
+  error: object,
+  first: (socket: NodeWS.WebSocket) => void,
+) {
+  const sent: Array<{ readonly tag: string; readonly commandId?: string }> = [];
+  const origin = yield* socketServer((socket) =>
+    socket.on("message", (data) => {
+      const request = JSON.parse(String(data));
+      if (request._tag !== "Request") return;
+      sent.push({ tag: request.tag, commandId: request.payload.commandId });
+      if (sent.length === 1) return first(socket);
+      socket.send(
+        JSON.stringify({
+          _tag: "Exit",
+          requestId: request.id,
+          exit: { _tag: "Failure", cause: [{ _tag: "Fail", error }] },
+        }),
+      );
+    }),
+  );
+  return { origin, sent };
+});
+
+it.effect.each([read, command])("$request that lost its socket is sent again unchanged", (row) =>
   Effect.gen(function* () {
-    const signIns: Array<string | undefined> = [];
-    const reconnected = yield* Deferred.make<void>();
-    const origin = yield* socketServer((socket, authorization) => {
-      signIns.push(authorization);
-      if (signIns.length === 1) socket.terminate();
-      else Deferred.doneUnsafe(reconnected, Effect.void);
-    });
+    const server = yield* answeringServer(row.error, (socket) => socket.terminate());
+    const connection = yield* observedClock;
+    const connected = yield* Queue.unbounded<void>();
+    const client = yield* connectRpc(server.origin, "session-token").pipe(
+      connection.provide,
+      Effect.provideService(RpcClient.ConnectionHooks, {
+        onConnect: Effect.sync(() => Queue.offerUnsafe(connected, undefined)),
+        onDisconnect: Effect.void,
+      }),
+    );
+    yield* Queue.take(connected);
 
-    yield* connectRpc(origin, "session-token");
-    yield* Deferred.await(reconnected);
+    const answer = yield* row.send(client).pipe(Effect.forkChild);
+    yield* TestClock.adjust(yield* Queue.take(connection.waits));
+    yield* Queue.take(connected);
+    yield* TestClock.adjust("1 second");
 
-    expect(signIns).toEqual(["Bearer session-token", "Bearer session-token"]);
+    expect((yield* Fiber.join(answer)).message).toBe("answered");
+    expect(server.sent).toEqual([row.sent, row.sent]);
   }).pipe(Effect.scoped),
 );
 
-it.live("a request that lost its socket is sent again, a command with the same id", () =>
+it.effect("a request with an unreadable answer fails at once", () =>
   Effect.gen(function* () {
-    const threadId = ThreadId.make("thread-1");
-    const commandId = CommandId.make("command-1");
-    const sent: Array<{ readonly tag: string; readonly commandId?: string }> = [];
-    const origin = yield* socketServer((socket) =>
-      socket.on("message", (data) => {
-        const request = JSON.parse(String(data));
-        if (request._tag !== "Request") return;
-        const again = sent.some(({ tag }) => tag === request.tag);
-        sent.push({ tag: request.tag, commandId: request.payload.commandId });
-        if (!again) return socket.terminate();
-        const error =
-          request.tag === "orchestration.dispatchCommand"
-            ? {
-                _tag: "OrchestrationV2DispatchCommandError",
-                commandId,
-                commandType: "thread.archive",
-                message: "answered",
-              }
-            : { _tag: "OrchestrationV2GetThreadProjectionError", threadId, message: "answered" };
-        socket.send(
-          JSON.stringify({
-            _tag: "Exit",
-            requestId: request.id,
-            exit: { _tag: "Failure", cause: [{ _tag: "Fail", error }] },
-          }),
-        );
-      }),
-    );
-    const client = yield* connectRpc(origin, "session-token");
+    const server = yield* answeringServer(read.error, (socket) => socket.send("{"));
+    const client = yield* connectRpc(server.origin, "session-token");
+    const caller = yield* observedClock;
 
-    const read = yield* Effect.flip(client["orchestration.getThreadProjection"]({ threadId }));
-    const command = yield* Effect.flip(
-      client["orchestration.dispatchCommand"]({ type: "thread.archive", commandId, threadId }),
+    const outcome = yield* Effect.raceFirst(
+      read.send(client).pipe(
+        caller.provide,
+        Effect.map(({ message }) => message),
+      ),
+      Queue.take(caller.waits).pipe(Effect.as("waited to send it again")),
     );
 
-    expect([read.message, command.message]).toEqual(["answered", "answered"]);
-    expect(sent).toEqual([
-      { tag: "orchestration.getThreadProjection" },
-      { tag: "orchestration.getThreadProjection" },
-      { tag: "orchestration.dispatchCommand", commandId },
-      { tag: "orchestration.dispatchCommand", commandId },
-    ]);
+    expect(outcome).toContain("Error decoding message");
+    expect(server.sent).toEqual([read.sent]);
   }).pipe(Effect.scoped),
 );

@@ -106,26 +106,37 @@ describe("assertLastRun", () => {
   });
 });
 
-it("keeps only the warnings and errors of a server log, with their details", () => {
-  const log = [
-    "Token: SECRET",
-    "[03:21:48.100] INFO (#1): listening",
-    "[03:21:48.202] ERROR (#2): provider-turn-start.failed",
-    "  {",
-    "    code: 'workspace_missing'",
-    "  }",
-    "[03:21:48.300] WARN (#3): process start was slow",
-    "",
-  ].join("\n");
+describe("serverProblems", () => {
+  const warning = ["[03:21:48.300] WARN (#3): keybindings failed {", "  path: '/x'", "}"];
 
-  expect(serverProblems(log)).toBe(
-    [
+  it("keeps only the warnings and errors of a server log, with their details", () => {
+    const error = [
       "[03:21:48.202] ERROR (#2): provider-turn-start.failed",
       "  {",
       "    code: 'workspace_missing'",
       "  }",
-      "[03:21:48.300] WARN (#3): process start was slow",
+    ];
+    const log = ["[03:21:48.100] INFO (#1): listening", ...error, ...warning, ""].join("\n");
+
+    expect(serverProblems(log)).toBe([...error, ...warning].join("\n"));
+  });
+
+  it("leaves out the pairing banner right after a warning, its QR code included", () => {
+    const banner = [
+      "T3.CodeShip server is ready.",
+      "Token: PAIRING",
+      "Pairing URL: http://127.0.0.1:5000/pair#token=PAIRING",
       "",
-    ].join("\n"),
-  );
+      "  █▀▀▀█ ▄▀  ",
+      "",
+    ];
+
+    expect(serverProblems([...warning, ...banner].join("\n"))).toBe(warning.join("\n"));
+  });
+
+  it("redacts a credential inside a warning", () => {
+    expect(serverProblems("[03:21:48.300] WARN (#3): refused token=PAIRING")).not.toContain(
+      "PAIRING",
+    );
+  });
 });

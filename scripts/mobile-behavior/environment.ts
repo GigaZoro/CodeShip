@@ -40,7 +40,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { RpcClient, RpcSerialization } from "effect/rpc";
+import { RpcClient, RpcClientError, RpcSerialization } from "effect/rpc";
 import { Socket } from "effect/socket";
 
 const REPO_ROOT = NodePath.resolve(import.meta.dirname, "../..");
@@ -199,18 +199,19 @@ export const startServerProcess = Effect.fn("environment.startServerProcess")(
   ),
 );
 
+const isRpcClientError = Schema.is(RpcClientError.RpcClientError);
+const isSocketFailure = Schema.is(Socket.SocketErrorReason);
+
 /**
- * A call that is sent again when the socket drops before its answer. Each call of this client may
- * run twice: the server answers a command id it has seen from its receipt.
+ * A call that is sent again, up to 30 times, when the socket drops before its answer. A repeat is
+ * safe for each call of this client: the server answers a command id it has seen from its receipt.
  */
 const resent =
-  <Payload, A, E extends { readonly _tag: string }, R>(
-    call: (payload: Payload) => Effect.Effect<A, E, R>,
-  ) =>
+  <Payload, A, E, R>(call: (payload: Payload) => Effect.Effect<A, E, R>) =>
   (payload: Payload) =>
     call(payload).pipe(
       Effect.retry({
-        while: (error) => error._tag === "RpcClientError",
+        while: (error) => isRpcClientError(error) && isSocketFailure(error.reason),
         schedule: Schedule.spaced("1 second"),
         times: 30,
       }),
