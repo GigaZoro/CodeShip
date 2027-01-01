@@ -1052,12 +1052,19 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       said: "Git said: fatal: Could not write new index file.",
     },
     {
+      name: "repeats with one worker and names a helper the computer had no room for",
+      printed: "error: cannot fork() for checkout--worker: Resource temporarily unavailable",
+      adds: 2,
+      said: "This computer is out of processes, open files or memory",
+      logs: '"reason":"host_exhausted"',
+    },
+    {
       name: "does not repeat a known failure",
       printed: "fatal: 'feature/late' is already checked out at '/elsewhere'",
       adds: 1,
       said: "(branch_checked_out_in_worktree)",
     },
-  ])("$name that Git printed past the stored output", ({ printed, adds, said }) =>
+  ])("$name that Git printed past the stored output", ({ printed, adds, said, logs = said }) =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();
       const { initialBranch } = yield* initRepoWithCommit(cwd);
@@ -1070,12 +1077,15 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/late" })
         .pipe(Effect.flip, Effect.provide(Logger.layer([logger])));
 
-      assert.equal(worktreeAdds().length, adds);
+      assert.deepEqual(
+        worktreeAdds().map((args) => args[1]),
+        ["checkout.workers=0", "checkout.workers=1"].slice(0, adds),
+      );
       assert.include(error.message, said);
       assert.equal(error.stderrLength, stderr.length);
       const logged = JSON.stringify(warnings);
       if (adds === 2) {
-        assert.include(logged, said);
+        assert.include(logged, logs);
         assert.include(logged, `"stderrLength":${stderr.length}`);
       }
     }),

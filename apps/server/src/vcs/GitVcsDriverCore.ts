@@ -1129,6 +1129,9 @@ export function gitErrorLines(stderr: string, errorShapes?: ReadonlyMap<string, 
     .join(" | ");
 }
 
+/** What the caller already knows stopped Git; its output can claim something else. */
+type GitShortage = "disk_full" | "host_exhausted";
+
 /**
  * What a failed Git command leaves on its error: the exit code, the output sizes, and with
  * `quoteGitLines` the shapes of Git's last lines, their values removed (gitDiagnosticLine). A
@@ -1146,8 +1149,7 @@ export function gitFailureFacts(
   },
   options: {
     readonly quoteGitLines?: boolean | undefined;
-    /** What the caller already knows stopped Git; its output can claim something else. */
-    readonly shortage?: "disk_full" | "host_exhausted" | undefined;
+    readonly shortage?: GitShortage | undefined;
   } = {},
 ) {
   // Git says last why it stopped, and stderr can be cut off before that.
@@ -1174,8 +1176,9 @@ export function gitFailureFacts(
 export function unexpectedExit(
   command: Parameters<typeof gitCommandContext>[0],
   result: GitVcsDriver.ExecuteGitResult,
+  shortage?: GitShortage,
 ) {
-  const facts = gitFailureFacts(result);
+  const facts = gitFailureFacts(result, { shortage });
   return new GitCommandError({
     ...gitCommandContext(command),
     ...facts,
@@ -2111,7 +2114,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     });
   });
 
-  /** Runs Git once and returns the result of any exit code, whatever `allowNonZeroExit` says. */
+  /**
+   * Runs Git once and returns the result of any exit code, whatever `allowNonZeroExit` says, unless
+   * the computer had no room for Git: that exit code says nothing about the repository.
+   */
   const executeRaw: GitVcsDriver.GitVcsDriver["Service"]["execute"] = Effect.fnUntraced(
     function* (input) {
       const callBeforeGitExecute = yield* GitVcsDriver.BeforeGitExecute;
@@ -2252,19 +2258,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const [stdout, stderr, exitCode] = yield* withDeadline(waitForExit());
         yield* trace2Monitor.flush;
 
-        if (isHostExhaustedGitExit(input, { code: exitCode, stderr: stderr.text })) {
-          const facts = gitFailureFacts(
-            { exitCode, stdout: stdout.text, stderr: stderr.text },
-            { shortage: "host_exhausted" },
-          );
-          return yield* new GitCommandError({
-            ...gitCommandContext(commandInput),
-            ...facts,
-            detail: gitFailureDetail(facts.reason ?? null),
-          });
-        }
-
-        return {
+        const result: GitVcsDriver.ExecuteGitResult = {
           exitCode,
           stdout: stdout.text,
           stderr: stderr.text,
@@ -2273,8 +2267,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...(stdout.truncated ? { stdoutLength: stdout.length } : {}),
           ...(stderr.truncated ? { stderrLength: stderr.length } : {}),
           ...(stderr.truncated && lastGitLines ? { lastGitLines: lastGitLines.lines } : {}),
-          ...(exitCode === 0 ? {} : yield* trace2Monitor.failure),
-        } satisfies GitVcsDriver.ExecuteGitResult;
+        };
+        const printed = [result.stderr, ...(result.lastGitLines ?? [])].join("\n");
+        if (isHostExhaustedGitExit(input, { code: exitCode, stderr: printed }))
+          return yield* unexpectedExit(commandInput, result, "host_exhausted");
+        return exitCode === 0 ? result : { ...result, ...(yield* trace2Monitor.failure) };
       });
 
       return yield* runGitCommand().pipe(Effect.scoped);
@@ -7782,15 +7779,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         : stockCheckout
     ).pipe(
       // A failure nobody can name may be a one-off, so it is repeated once where nothing is left of
-      // it. One worker starts no helper processes, whose death is one way to fail like this.
+      // it. One worker starts no helper processes, whose death is one way to fail like this, and a
+      // computer with no room for those can still have room for Git alone.
       Effect.catchIf(
-        (error) => error.reason === undefined && error.exitCode !== undefined,
+        (error) =>
+          error.exitCode !== undefined &&
+          (error.reason === undefined || error.reason === "host_exhausted"),
         (error) =>
           Effect.gen(function* () {
             if (!(yield* leftNothing)) return yield* error;
             yield* Effect.logWarning(
-              "git worktree add failed for an unknown reason and left nothing behind; repeating it once",
+              "git worktree add failed and left nothing behind; repeating it once",
               {
+                reason: error.reason ?? "unknown",
                 exitCode: error.exitCode,
                 stderrLength: error.stderrLength,
                 diagnostics: error.diagnostics,
