@@ -1194,12 +1194,12 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
 
   // Git cannot open a folder as its config, and dies as it does when the file is being replaced.
   it.effect.each([
-    ["the main checkout", "main"],
-    ["a folder of the main checkout", "main/folder"],
-    ["a linked worktree", "linked"],
-    ["a folder of a linked worktree", "linked/folder"],
-    ["a checkout whose repository is elsewhere", "apart"],
-  ] as const)("repeats a status in %s that died reading the config", ([, folder]) =>
+    ["the main checkout", "main", "main/.git"],
+    ["a folder of the main checkout", "main/folder", "main/.git"],
+    ["a linked worktree", "linked", "main/.git/worktrees/linked"],
+    ["a folder of a linked worktree", "linked/folder", "main/.git/worktrees/linked"],
+    ["a checkout whose repository is elsewhere", "apart", "repository"],
+  ] as const)("repeats a status in %s that died reading the config", ([, folder, gitDir]) =>
     Effect.gen(function* () {
       const root = yield* makeTmpDir();
       const main = NodePath.join(root, "main");
@@ -1209,24 +1209,66 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       yield* git(root, ["init", "--quiet", "--separate-git-dir=repository", "apart"]);
       const cwd = NodePath.join(root, folder);
       NodeFS.mkdirSync(cwd, { recursive: true });
-      const config = NodePath.join(root, folder === "apart" ? "repository" : "main/.git", "config");
-      NodeFS.renameSync(config, `${config}.saved`);
-      NodeFS.mkdirSync(config);
+      // As `git sparse-checkout` does.
+      yield* git(cwd, ["config", "extensions.worktreeConfig", "true"]);
+      yield* git(cwd, ["config", "--worktree", "core.sparseCheckout", "false"]);
       const args = ["status", "--porcelain"];
-      const { driver, starts } = yield* countStarts(args, () => {
-        NodeFS.rmdirSync(config);
-        NodeFS.renameSync(`${config}.saved`, config);
-      });
+      for (const file of [
+        folder === "apart" ? "repository/config" : "main/.git/config",
+        `${gitDir}/config.worktree`,
+      ]) {
+        const config = NodePath.join(root, file);
+        NodeFS.renameSync(config, `${config}.saved`);
+        NodeFS.mkdirSync(config);
+        const { driver, starts } = yield* countStarts(args, () => {
+          NodeFS.rmdirSync(config);
+          NodeFS.renameSync(`${config}.saved`, config);
+        });
 
-      const result = yield* driver.execute({
-        operation: "test.status",
-        cwd,
-        args,
-        allowNonZeroExit: true,
-      });
+        const result = yield* driver.execute({
+          operation: "test.status",
+          cwd,
+          args,
+          allowNonZeroExit: true,
+        });
 
-      assert.equal(result.exitCode, 0);
-      assert.equal(starts(), 2);
+        assert.equal(result.exitCode, 0, file);
+        assert.equal(starts(), 2, file);
+      }
+    }),
+  );
+
+  it.effect("asks once which config is its own, however often it repeats a status", () =>
+    Effect.gen(function* () {
+      const commands: Array<string | undefined> = [];
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.sync(() => {
+          const subcommand = ["config", "status", "rev-parse"].find(
+            (name) => ChildProcess.isStandardCommand(command) && command.args.includes(name),
+          );
+          commands.push(subcommand);
+          if (subcommand === "rev-parse")
+            return makeSuccessfulHandle("/repo/.git\n/repo/.git/worktrees/linked\n");
+          return subcommand === "status" && commands.length < 6
+            ? makeUnreadableFilesHandle("/repo/.git/worktrees/linked/config.worktree")
+            : makeSuccessfulHandle("");
+        }),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+
+      yield* driver
+        .execute({
+          operation: "test.status",
+          cwd: yield* makeTmpDir(),
+          args: ["status", "--porcelain"],
+        })
+        .pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }));
+
+      // With hooks off, each status first reads which ones the config defines.
+      assert.equal(commands.join(" "), "config status rev-parse config status config status");
     }),
   );
 
@@ -1239,7 +1281,8 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       const spawner = ChildProcessSpawner.make((command) =>
         Effect.gen(function* () {
           if (!ChildProcess.isStandardCommand(command)) return makeSuccessfulHandle("");
-          if (command.args[0] === "rev-parse") return makeSuccessfulHandle("/repo/.git\n");
+          if (command.args[0] === "rev-parse")
+            return makeSuccessfulHandle("/repo/.git\n/repo/.git/worktrees/linked\n");
           statuses += 1;
           if (statuses > atOnce) return makeSuccessfulHandle("");
           if (statuses === atOnce) yield* Deferred.succeed(allRun, undefined);
@@ -1359,6 +1402,7 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       ],
     ],
     ["short status", ["status", "--porcelain"]],
+    ["short status, with a config.worktree,", ["status", "--porcelain"]],
   ] as const)(
     "does not repeat a %s that ran a program and died reading the config of a submodule",
     ([name, command]) =>
@@ -1386,8 +1430,15 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
         // With another date than the index has, Git reads the file again, through the filter.
         NodeFS.utimesSync(NodePath.join(cwd, "README.md"), 1, 1);
         NodeFS.rmSync(ran, { force: true });
-        NodeFS.rmSync(NodePath.join(nested, ".git", "config"));
-        NodeFS.mkdirSync(NodePath.join(nested, ".git", "config"));
+        if (name.includes("config.worktree"))
+          yield* git(nested, ["config", "extensions.worktreeConfig", "true"]);
+        const config = NodePath.join(
+          nested,
+          ".git",
+          name.includes("config.worktree") ? "config.worktree" : "config",
+        );
+        NodeFS.rmSync(config, { force: true });
+        NodeFS.mkdirSync(config);
         const args = command.map((arg) => arg.replace("PROGRAM", program));
         const { driver, starts } = yield* countStarts(args);
 

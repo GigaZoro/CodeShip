@@ -809,11 +809,14 @@ const onlyUnreadableFile = (stderr: string) => {
   return files.size === 1 ? [...files][0] : undefined;
 };
 
+// What Git calls its own config from anywhere in a main checkout.
+const MAIN_CHECKOUT_CONFIG = /^\.git\/config(?:\.worktree)?$/;
+
 /** The one rule for whether a run that failed on what another Git was writing starts again. */
 const canStartAgain = (
   input: GitVcsDriver.ExecuteGitInput,
   result: GitVcsDriver.ExecuteGitResult,
-  isOwnConfig: (status: GitVcsDriver.ExecuteGitInput, file: string) => Effect.Effect<boolean>,
+  ownConfigFiles: Effect.Effect<ReadonlyArray<string>>,
 ): boolean | Effect.Effect<boolean> => {
   const { reason } = gitFailureFacts(result);
   if (reason !== "config_unreadable" && reason !== "worktree_registration_incomplete") return false;
@@ -822,7 +825,10 @@ const canStartAgain = (
   if (result.repeatable === undefined && gitSubcommand(input.args) === "status") {
     // Git reads its own config before it runs anything, but the user's again for each submodule.
     const file = onlyUnreadableFile(result.stderr);
-    return file === ".git/config" || (file !== undefined && isOwnConfig(input, file));
+    if (file === undefined) return false;
+    return (
+      MAIN_CHECKOUT_CONFIG.test(file) || Effect.map(ownConfigFiles, (files) => files.includes(file))
+    );
   }
   return input.leftNothing ?? reason === "config_unreadable";
 };
@@ -2443,25 +2449,36 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     );
 
-  // Git writes the common folder the same way in both outputs. The failed status still holds its turn
+  // Git writes both folders as it does in the warnings of the status. That one still holds its turn
   // in `execute`, so this takes none: it could wait for one forever.
-  const isOwnConfig = ({ operation, cwd, env, args }: GitVcsDriver.ExecuteGitInput, file: string) =>
+  const readOwnConfigFiles = ({ operation, cwd, env, args }: GitVcsDriver.ExecuteGitInput) =>
     executeRetryingUnreadableConfig({
       operation,
       cwd,
       ...(env === undefined ? {} : { env }),
-      args: [...args.slice(0, args.indexOf("status")), "rev-parse", "--git-common-dir"],
+      args: [
+        ...args.slice(0, args.indexOf("status")),
+        "rev-parse",
+        "--git-common-dir",
+        "--git-dir",
+      ],
       timeoutMs: 5_000,
     }).pipe(
-      Effect.map(({ stdout }) => file === `${gitOutputLine(stdout)}/config`),
+      // It runs no hook, so none has to be looked up and turned off.
+      Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }),
+      Effect.map(({ stdout }) => {
+        const [commonDir, gitDir] = stdout.split(/\r?\n/);
+        return [`${commonDir}/config`, `${gitDir}/config.worktree`];
+      }),
       // Without an answer there is no proof, and the status reports its own failure.
-      Effect.orElseSucceed(() => false),
+      Effect.orElseSucceed(() => []),
     );
 
-  const executeRetryingUnreadableConfig = (
+  const executeRetryingUnreadableConfig = Effect.fnUntraced(function* (
     input: GitVcsDriver.ExecuteGitInput,
-  ): ReturnType<typeof executeRaw> =>
-    executeRaw(input).pipe(
+  ): Effect.fn.Return<GitVcsDriver.ExecuteGitResult, GitCommandError> {
+    const ownConfigFiles = yield* Effect.cached(Effect.suspend(() => readOwnConfigFiles(input)));
+    return yield* executeRaw(input).pipe(
       Effect.filterOrFail(
         (result) => result.exitCode === 0,
         (result) => ({ _tag: "FailedGitResult" as const, result }),
@@ -2470,7 +2487,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ...GIT_CLASH_RETRY,
         while: (error) =>
           error._tag === "FailedGitResult"
-            ? canStartAgain(input, error.result, isOwnConfig)
+            ? canStartAgain(input, error.result, ownConfigFiles)
             : // Reading the hooks failed (hookLimits), so Git was never started.
               error.reason === "config_unreadable",
       }),
@@ -2481,6 +2498,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             : Effect.fail(unexpectedExit(input, result)),
       }),
     );
+  });
 
   const execute: GitVcsDriver.GitVcsDriver["Service"]["execute"] = (input) =>
     Effect.andThen(countGitSpawn, executeRetryingUnreadableConfig(input)).pipe(
