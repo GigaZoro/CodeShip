@@ -33,6 +33,7 @@ import * as NodeCrypto from "node:crypto";
 import { readServerDurations, shardFiles } from "./lib/server-test-durations.ts";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
@@ -65,6 +66,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { Argument, Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import type { MinimatchOptions } from "minimatch";
 
 import {
   alternateObjectDirectory,
@@ -1701,7 +1703,7 @@ const MANIFEST = /(?:^|\/)package\.json$/;
 export const isMachineBashInput = (file: string) =>
   (CODE.test(file) || MANIFEST.test(file)) && !isReferenceRepoPath(file);
 // Tests that list the checkout's files, each with the filter it lists them by. A glob beside the test
-// would state that filter a second time, and passes over hidden names.
+// would state that filter a second time.
 const CHECKOUT_LISTERS: ReadonlyArray<readonly [test: string, lists: (file: string) => boolean]> = [
   [
     "scripts/command-arguments.test.ts",
@@ -1713,6 +1715,31 @@ const CHECKOUT_LISTERS: ReadonlyArray<readonly [test: string, lists: (file: stri
 ];
 // Tests that enumerate inputs at runtime can declare relative path patterns.
 const TEST_INPUT = /^\s*\/\/\s*@test-input\s+(\.{1,2}\/\S+)\s*$/gm;
+const requireInstalled = NodeModule.createRequire(import.meta.url);
+// What Node's own `path.posix.matchesGlob` gives the same matcher, and `dot`, which it does not offer:
+// a test that lists a folder also reads names that start with a dot.
+const INPUT_GLOB: MinimatchOptions = {
+  dot: true,
+  nocase: ["darwin", "win32"].includes(HostProcess.Platform.defaultValue()),
+  nocaseMagicOnly: true,
+  nocomment: true,
+  nonegate: true,
+  optimizationLevel: 2,
+  platform: "linux",
+  windowsPathsNoEscape: true,
+};
+// Node's own answer counts too. Without `dot` the matcher holds back a period inside nested extglobs
+// even in the middle of a name, so each of the two selects names that the other passes over.
+const inputGlob = (pattern: string) => {
+  // Not imported above: a checkout rebased onto this package has it only after this run's own install.
+  const { Minimatch } = requireInstalled("minimatch") as typeof import("minimatch");
+  const glob = new Minimatch(pattern, INPUT_GLOB);
+  return (file: string) => NodePath.posix.matchesGlob(file, pattern) || glob.match(file);
+};
+const declaresInput = (test: string, text: string, changed: ReadonlyArray<string>) =>
+  Array.from(text.matchAll(TEST_INPUT), ([, pattern]) =>
+    inputGlob(NodePath.posix.join(NodePath.posix.dirname(test), pattern!)),
+  ).some((matches) => changed.some(matches));
 // SQLite can move any read of a table to a new index, and only the read's own plan test sees it.
 const MIGRATION = /^apps\/server\/src\/persistence\/(?:CodeShip)?Migrations\/[^.]+\.ts$/;
 const isPlanTest = (file: string, text: string) =>
@@ -1759,12 +1786,7 @@ export const testsReaching = (input: {
     if (isTest(file)) {
       if (trackErased && (TYPE_TEST.test(file) || TYPE_ASSERTION.test(text))) typeTests.add(file);
       if (migrates && isPlanTest(file, text)) tests.add(file);
-      for (const [, pattern] of text.matchAll(TEST_INPUT)) {
-        const glob = NodePath.posix.join(NodePath.posix.dirname(file), pattern!);
-        if (input.changed.some((changed) => NodePath.posix.matchesGlob(changed, glob))) {
-          tests.add(file);
-        }
-      }
+      if (declaresInput(file, text, input.changed)) tests.add(file);
     }
     if (readerTargets !== undefined && (isTest(file) || isTestSupport(file))) {
       // Preserve tests and helpers referencing an erased file by quoted repo-relative path.
@@ -1880,14 +1902,7 @@ export const directTests = (input: {
   for (const file of testFiles) {
     if (tests.has(file)) continue;
     const text = input.read(file);
-    let matched = false;
-    for (const [, pattern] of text.matchAll(TEST_INPUT)) {
-      const glob = NodePath.posix.join(NodePath.posix.dirname(file), pattern!);
-      if (input.changed.some((changed) => NodePath.posix.matchesGlob(changed, glob))) {
-        matched = true;
-        break;
-      }
-    }
+    let matched = declaresInput(file, text, input.changed);
     if (!matched) {
       for (const match of text.matchAll(RELATIVE_REFERENCE)) {
         const specifier = match[1]!;

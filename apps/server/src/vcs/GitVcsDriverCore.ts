@@ -1449,6 +1449,8 @@ const makeTrace2File = Effect.fnUntraced(function* (
               exitCodes,
             }),
       ),
+      // scope-close-awaited: by nobody, on purpose. Only this fiber closes the scope, and all it
+      // holds is the trace file.
       Effect.ensuring(Scope.close(scope, Exit.void)),
       Effect.catchCause((cause) =>
         Effect.logWarning("could not clean up after the trace of a Git command", { cause }),

@@ -5474,6 +5474,87 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
   });
 
   it.each([
+    ["./**/*.ts", "server/src/vcs/trace.ts", true],
+    ["./**/*.ts", "server/src/vcs/.trace.ts", true],
+    ["./**/*.ts", "server/src/.vcs/.git/trace.ts", true],
+    ["./**/*.ts", "server/src/..vcs/trace.ts", true],
+    ["./**/*.ts", "server/src/vcs/.ts", true],
+    ["../../.github/**", ".github/scripts/.added.cjs", true],
+    ["../../{.github,docs}/**", ".github/scripts/.added.cjs", true],
+    ["../.env", "server/.env", true],
+    ["./vcs/trace{.ts,.tsx}", "server/src/vcs/trace.ts", true],
+    ["./vcs/{trace,.trace}{.ts,.tsx}", "server/src/vcs/.trace.tsx", true],
+    ["./{**/.trace,index}.ts", "server/src/vcs/git/.trace.ts", true],
+    ["../[.]env", "server/.env", true],
+    ["../?env", "server/.env", true],
+    ["../../#fixtures/*.ts", "#fixtures/.trace.ts", true],
+    ["../../!(docs)/**/*.md", ".github/readme.md", true],
+    ["./vcs\\*.ts", "server/src/vcs/.trace.ts", true],
+    ["./!(!(generated)@([._-]debug|[._-]dev).ts)", "server/src/trace.dev.ts", true],
+    ["./.vcs/!(!(generated)@([._-]debug|[._-]dev).ts)", "server/src/.vcs/trace.dev.ts", true],
+    ["./!(generated)@([._-]debug|[._-]dev).ts", "server/src/trace.dev.ts", true],
+    ["./!(generated)@([._-]debug|[._-]dev).ts", "server/src/.trace.dev.ts", true],
+    ["./**/*.ts", "server/src/vcs/.trace.md", false],
+    ["./**/*.ts", "server/.trace.ts", false],
+    ["../.env", "server/env", false],
+    ["../.env", "server/_.env", false],
+    ["./vcs/trace{.ts,.tsx}", "server/src/vcs/trace.tsx.md", false],
+    ["../../!(docs)/**/*.md", "server/src/vcs/trace.ts", false],
+    ["../../!(docs)/**/*.md", "docs/readme.md", false],
+  ])("a test that declares %s is selected when %s is added or deleted: %s", (glob, changed, is) => {
+    const guard = "server/src/guard.test.ts";
+    for (const files of [[guard, changed], [guard]]) {
+      const input = {
+        changed: [changed],
+        files: new Set(files),
+        packages: [],
+        read: (file: string) => (file === guard ? `// @test-input ${glob}\n` : ""),
+      };
+      assert.deepStrictEqual(testsReaching(input), is ? [guard] : []);
+      assert.deepStrictEqual(directTests(input), is ? [guard] : []);
+    }
+  });
+
+  it("a declared pattern reads a period as any letter, and keeps what path.matchesGlob matches", () => {
+    const pieces = String.raw`a ba / * ** ? ! # \ .. [ab] {a,#} !(a) +(ba|#)`.split(" ");
+    const then = (heads: ReadonlyArray<string>) =>
+      heads.flatMap((head) => pieces.map((piece) => `${head}${piece}`));
+    const upToThree = [pieces, then(pieces), then(then(pieces))].flat();
+    const nested = ["!(!(a)@([b#]a|#)a)", "!(a)@([b#]a|#)a"];
+    // Each pattern is declared by a test of its own, so one selection asks them all.
+    const declared = new Map(
+      [...upToThree, "a\\b\\a", "a\\..\\**", ...nested].map((glob, index) => [
+        `${index}.test.ts`,
+        NodePath.posix.normalize(`./${glob}`),
+      ]),
+    );
+    // Node's matcher holds back only the period. Asked with `b` in the place of each period, it says
+    // which names a test that lists the folder reads.
+    const period = (text: string) => text.replaceAll("b", ".");
+    const names = String.raw`a A # ! aa #a !a a\a a/a #/a !/a a/#/a a/a.ts ba a/ba ba/a aba #baa`;
+    for (const name of names.split(" ")) {
+      const changed = period(name);
+      const input = {
+        changed: [changed],
+        files: new Set(declared.keys()),
+        packages: [],
+        read: (file: string) => `// @test-input ./${period(declared.get(file)!)}\n`,
+      };
+      const matching = [...declared]
+        .filter(
+          ([, glob]) =>
+            NodePath.posix.matchesGlob(name, glob) ||
+            NodePath.posix.matchesGlob(changed, period(glob)),
+        )
+        .map(([file]) => file)
+        .sort();
+      assert.isNotEmpty(matching, changed);
+      assert.deepStrictEqual([...testsReaching(input)].sort(), matching, changed);
+      assert.deepStrictEqual([...directTests(input)].sort(), matching, changed);
+    }
+  });
+
+  it.each([
     "apps/mobile/src/fixtures/package.json",
     ".repos/vendor/package.json",
     ".REPOS/vendor/package.json",
@@ -6540,6 +6621,9 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     if (args.slice(0, 3).join(' ') === 'exec node --test' && process.env.RUN_NODE_TESTS) {
       process.exit(spawnSync(process.execPath, args.slice(2), { stdio: 'inherit' }).status ?? 1);
     }
+    if (args[0] === 'install' && process.env.INSTALLS) {
+      fs.symlinkSync(process.env.INSTALLS, path.join('node_modules', path.basename(process.env.INSTALLS)), 'junction');
+    }
     if (args.includes('--dry-run')) {
       const plan = Object.fromEntries((process.env.CACHED_TASKS ?? '').split(' ').filter((task) => task && args.includes(task.split('#').at(-1)))
         .map((task) => [task, { steps: [{ cache: { status: 'hit' } }] }]));
@@ -6622,6 +6706,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     export const probeHostCapabilities = async () =>
       JSON.parse(readFileSync(${JSON.stringify(capabilities)}, "utf8"));`,
   );
+  // Without minimatch, as a checkout that rebased onto it and has not installed since.
   const linkedPackages = [
     "effect",
     "@effect/platform-node",
@@ -8804,6 +8889,25 @@ it("stops before any check when the lockfile does not install", () => {
   expect(result.status, result.stdout + result.stderr).toBe(1);
   expect(result.stdout + result.stderr).toContain("check:changed could not install pnpm-lock.yaml");
   expect(project.calls().map(({ args }) => args[0])).toEqual(["install"]);
+});
+
+it("selects tests by their declared inputs with a package its own install brings", () => {
+  using project = launcherFixture();
+  project.write(
+    "packages/example/guard.test.ts",
+    `// @test-input ./data/*
+import { expect, it } from "vite-plus/test";
+it("guards the data", () => expect(1).toBe(1));
+`,
+  );
+  project.commit("a test that lists a folder");
+  project.write("packages/example/data/.hidden", "changed\n");
+  const minimatch = NodeFS.realpathSync(
+    NodePath.join(import.meta.dirname, "node_modules/minimatch"),
+  );
+  const result = project.run("", "", project.source, [], { INSTALLS: minimatch });
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout).toContain("pass  test (1 files)");
 });
 
 const webPlaywright = "apps/web/node_modules/playwright/cli.js";

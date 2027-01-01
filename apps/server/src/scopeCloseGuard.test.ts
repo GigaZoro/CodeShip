@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- a synchronous source scan with no Effect runtime.
+// @test-input ./**/*.ts
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
