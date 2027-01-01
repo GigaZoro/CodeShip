@@ -1,4 +1,5 @@
 import type { WorktreeSubmodules } from "@t3tools/contracts/environment";
+import { removeTree } from "../process/removeTree.ts";
 import {
   GitCommandError,
   type VcsCreateRefInput,
@@ -1569,7 +1570,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             ),
           ),
         (directory) =>
-          fileSystem.remove(directory, { recursive: true, force: true }).pipe(
+          removeTree(directory, { force: true }).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("Could not remove private checkpoint objects", {
                 reason: cause.reason._tag,

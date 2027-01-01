@@ -1,5 +1,6 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Linking without elevation on Windows needs junctions and exact file IDs, which Effect's FileSystem lacks.
 import * as NodeFSP from "node:fs/promises";
+import { removeTree } from "../../process/removeTree.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - SHA-256 fingerprints compare bounded file contents, not filesystem timestamps.
 import * as NodeCrypto from "node:crypto";
 
@@ -912,7 +913,7 @@ const ensureSymlink = Effect.fn("CodexHomeLayout.ensureSymlink")(function* (inpu
       }
     }
 
-    yield* input.fileSystem.remove(link, { recursive: true }).pipe(
+    yield* removeTree(link).pipe(
       Effect.catchTags({
         PlatformError: (cause) =>
           new CodexShadowHomeFileSystemError({

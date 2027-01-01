@@ -1,5 +1,6 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Effect's symlink has no type argument, and Windows needs a junction to link without elevation.
 import * as NodeFSP from "node:fs/promises";
+import { removeTree } from "../process/removeTree.ts";
 
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
@@ -503,7 +504,7 @@ export const acquireAntigravityRuntimeTemp = Effect.fn("AntigravityAuth.acquireR
     return yield* Effect.acquireRelease(
       fs.makeTempDirectory({ directory: root, prefix: "run-" }),
       (directory) => {
-        const remove = fs.remove(directory, { recursive: true, force: true });
+        const remove = removeTree(directory, { force: true });
         const warn = (error: PlatformError.PlatformError) =>
           Effect.logWarning("Could not remove an Antigravity runtime temp directory.", {
             reason: error.reason._tag,

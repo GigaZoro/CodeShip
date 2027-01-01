@@ -1,4 +1,5 @@
 import * as Context from "effect/Context";
+import { removeTree } from "../process/removeTree.ts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -513,7 +514,7 @@ export const make = Effect.gen(function* () {
       });
     }
     // Preserve the workspace directory after removing partial contents; retry while interrupted git closes files.
-    yield* fileSystem.remove(normalized, { recursive: true, force: true }).pipe(
+    yield* removeTree(normalized, { force: true }).pipe(
       Effect.andThen(fileSystem.makeDirectory(normalized, { recursive: true })),
       Effect.retry({ schedule: Schedule.spaced("200 millis"), times: 5 }),
       Effect.mapError(

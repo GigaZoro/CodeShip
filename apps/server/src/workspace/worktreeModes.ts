@@ -1,4 +1,5 @@
 import { GitCommandError } from "@t3tools/contracts/git";
+import { temporaryTree } from "../process/removeTree.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -106,7 +107,7 @@ export const reproduceTrackedModes = Effect.fn("WorktreeRelease.reproduceTracked
   const path = yield* Path.Path;
   yield* modeRows(cwd, files, index);
   const temporary = () =>
-    fs.makeTempDirectoryScoped({ directory: path.dirname(cwd), prefix: ".t3-restore-" });
+    temporaryTree(fs, { directory: path.dirname(cwd), prefix: ".t3-restore-" });
   const stage = yield* temporary();
   const destination = trial ? yield* temporary() : cwd;
   yield* checkout(

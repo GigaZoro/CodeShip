@@ -1,4 +1,5 @@
 import type { ThemeAppearance } from "@t3tools/shared/themePalettes";
+import { removeTree } from "../process/removeTree.ts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -560,7 +561,7 @@ const scratchDirectory = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   return yield* Effect.acquireRelease(
     fileSystem.makeTempDirectory({ prefix: "t3-html-preview-" }),
-    (directory) => fileSystem.remove(directory, { recursive: true }).pipe(Effect.ignore),
+    (directory) => removeTree(directory).pipe(Effect.ignore),
   ).pipe(
     Effect.mapError(
       (cause) =>

@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Effect has no incremental digest.
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { removeTree, temporaryTree } from "../process/removeTree.ts";
 import type { ProviderInstallState } from "@t3tools/contracts/providerSetup";
 import type { ServerProviderCompatibilityAdvisory } from "@t3tools/contracts/server";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
@@ -761,7 +762,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
         continue;
       const directory = path.join(managedDirectory, entry);
       if (leases.has(directory)) continue;
-      yield* fs.remove(directory, { recursive: true, force: true }).pipe(Effect.ignore);
+      yield* removeTree(directory, { force: true }).pipe(Effect.ignore);
     }
   }).pipe(
     gate.withPermitsIfAvailable(1),
@@ -836,7 +837,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
         yield* activate();
         return;
       }
-      const staging = yield* fs.makeTempDirectoryScoped({
+      const staging = yield* temporaryTree(fs, {
         directory: managedDirectory,
         prefix: ".install-",
       });
@@ -1205,7 +1206,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
                 );
             }
           }
-          yield* fs.remove(managedDirectory, { recursive: true, force: true });
+          yield* removeTree(managedDirectory, { force: true });
           yield* SubscriptionRef.update(
             state,
             (current) =>
@@ -1252,7 +1253,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
           onSome: (date) => date.getTime(),
         });
         if (now - modifiedAt < STAGING_STALE_AFTER_MS) continue;
-        yield* fs.remove(target, { recursive: true, force: true }).pipe(Effect.ignore);
+        yield* removeTree(target, { force: true }).pipe(Effect.ignore);
       }
       // Keep the empty root to avoid racing new staging directories; unreadable roots remain removable.
       const remaining = yield* fs.readDirectory(managedDirectory).pipe(Effect.option);

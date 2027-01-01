@@ -1,6 +1,8 @@
-// @effect-diagnostics nodeBuiltinImport:off - worker and file watch callbacks append outside any fiber.
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off - worker and file watch callbacks append outside any fiber.
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+
+const WRITE_STALL_MS = 30_000;
 
 export type CrashStream = "samples" | "events" | "incidents";
 
@@ -46,6 +48,7 @@ export async function openCrashStore(
   directory: string,
   options: {
     readonly limits?: CrashStoreLimits | undefined;
+    readonly captureWrite?: () => ((elapsedMs: number) => void) | undefined;
     readonly onError?: ((error: unknown) => void) | undefined;
   } = {},
 ) {
@@ -116,12 +119,22 @@ export async function openCrashStore(
     for (let next = waiting.shift(); next !== undefined; next = waiting.shift()) {
       waitingBytes -= next.bytes;
       const startedAt = performance.now();
+      let report = options.captureWrite?.();
+      const stalled = () => {
+        const notify = report;
+        report = undefined;
+        notify?.(Math.round(performance.now() - startedAt));
+      };
+      const deadline = report && setTimeout(stalled, WRITE_STALL_MS + 1).unref();
       try {
         await write(next);
       } catch (error) {
         options.onError?.(error);
       }
-      slowestWriteMs = Math.max(slowestWriteMs, performance.now() - startedAt);
+      if (deadline) clearTimeout(deadline);
+      const elapsedMs = performance.now() - startedAt;
+      if (elapsedMs > WRITE_STALL_MS) stalled();
+      slowestWriteMs = Math.max(slowestWriteMs, elapsedMs);
     }
     draining = undefined;
   };

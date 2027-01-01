@@ -1,3 +1,5 @@
+import { failNamingFolderHolders } from "../process/windowsFolderHolders.ts";
+import { removeTree } from "../process/removeTree.ts";
 import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   GitCommandError,
@@ -1002,6 +1004,17 @@ const make = Effect.gen(function* () {
         verdicts.clear();
       }
     }
+    const removeLeftovers = (target: string) =>
+      removeTree(target, { force: true }).pipe(
+        Effect.catch(failNamingFolderHolders(target)),
+        Effect.as(true),
+        Effect.catch((cause) =>
+          Effect.sync(() => {
+            kept.push({ path: target, reason: failureDetail(cause) });
+            return false;
+          }),
+        ),
+      );
     const removeOne = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
       if (!(yield* exists(checkout.worktreePath))) {
         return yield* git
@@ -1075,24 +1088,20 @@ const make = Effect.gen(function* () {
       );
       if (!projectGone && input.force && input.inspect === undefined) {
         // Forced: what is left are files the thread wrote beside the links.
-        projectGone = yield* fileSystem.remove(projectPath, { recursive: true, force: true }).pipe(
-          Effect.as(true),
-          Effect.orElseSucceed(() => false),
-        );
+        projectGone = yield* removeLeftovers(projectPath);
       }
       if (projectGone) removed.push(projectPath);
-      else kept.push({ path: projectPath, reason: "has files that exist only in this folder" });
+      else if (!kept.some((item) => item.path === projectPath))
+        kept.push({ path: projectPath, reason: "has files that exist only in this folder" });
     }
     if (kept.length === 0) {
       let rootGone = yield* removeLinks(taskFolder.root).pipe(Effect.orElseSucceed(() => false));
       if (!rootGone && input.force && input.inspect === undefined) {
-        rootGone = yield* fileSystem.remove(taskFolder.root, { recursive: true, force: true }).pipe(
-          Effect.as(true),
-          Effect.orElseSucceed(() => false),
-        );
+        rootGone = yield* removeLeftovers(taskFolder.root);
       }
       if (!rootGone) {
-        kept.push({ path: taskFolder.root, reason: "has files that exist only in this folder" });
+        if (!kept.some((item) => item.path === taskFolder.root))
+          kept.push({ path: taskFolder.root, reason: "has files that exist only in this folder" });
       } else if (input.forget) {
         yield* store.remove(taskFolder.root);
         neverLaidOut.delete(taskFolder.root);

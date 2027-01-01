@@ -2,6 +2,7 @@
 // Screencasts ignore emulated device scale; real 2x keeps captures sharp.
 // --disable-gpu uses cheaper software compositing while preserving SwiftShader WebGL.
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { removeTree } from "../process/removeTree.ts";
 import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts/browserProfile";
 import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import {
@@ -1229,7 +1230,7 @@ const make = Effect.gen(function* () {
       if (tab.isolatedContext) void closed.then(() => page.context().close()).catch(constVoid);
     }
     void tab.recording?.encoder.close().catch(constVoid);
-    void NodeFSP.rm(downloadDir(tab), { recursive: true, force: true }).catch(constVoid);
+    void runPromise(removeTree(downloadDir(tab), { force: true })).catch(constVoid);
     reportLiveTabs();
     if (closeSession) {
       runFork(manager.close({ threadId: tab.threadId, tabId: tab.tabId }).pipe(Effect.ignore));
@@ -1656,10 +1657,8 @@ const make = Effect.gen(function* () {
 
   const downloadsRoot = NodePath.join(config.stateDir, "server-browser", "downloads");
   // Saved downloads are indexed in memory, so an earlier run's files can never be opened again.
-  yield* Effect.tryPromise({
-    try: () => NodeFSP.rm(downloadsRoot, { recursive: true, force: true }),
-    catch: (cause) => new ServerBrowserDownloadsCleanupError({ cause }),
-  }).pipe(
+  yield* removeTree(downloadsRoot, { force: true }).pipe(
+    Effect.mapError((cause) => new ServerBrowserDownloadsCleanupError({ cause })),
     Effect.catch((cause) =>
       Effect.logWarning("server preview could not clear earlier downloads", { cause }),
     ),

@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- Owns Playwright resources and their idle timer outside the Effect runtime.
 import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts/browserProfile";
+import { removeTree } from "../process/removeTree.ts";
+import * as Effect from "effect/Effect";
 import { constVoid } from "effect/Function";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
@@ -316,10 +318,9 @@ export class ServerBrowserContexts {
         const context = await pending.catch(() => undefined);
         await context?.close();
       }
-      await NodeFSP.rm(profileDirectory(this.options.profilesDir, profileId), {
-        recursive: true,
-        force: true,
-      });
+      await Effect.runPromise(
+        removeTree(profileDirectory(this.options.profilesDir, profileId), { force: true }),
+      );
     })();
     this.clearing.set(key, clearing);
     try {

@@ -1,4 +1,5 @@
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { removeTree } from "../process/removeTree.ts";
 import {
   PROVIDER_SKILL_MAX_BYTES,
   PROVIDER_SKILL_MAX_FILES,
@@ -409,14 +410,10 @@ const make = Effect.gen(function* () {
         }),
       );
       if (replacing) {
-        yield* fileSystem.remove(backup, { recursive: true, force: true }).pipe(Effect.ignore);
+        yield* removeTree(backup, { force: true }).pipe(Effect.ignore);
       }
     });
-    yield* publish.pipe(
-      Effect.ensuring(
-        fileSystem.remove(staging, { recursive: true, force: true }).pipe(Effect.ignore),
-      ),
-    );
+    yield* publish.pipe(Effect.ensuring(removeTree(staging, { force: true }).pipe(Effect.ignore)));
   });
 
   /** Accounts on one provider home read the same skills, so each picks up a change to them. */

@@ -1,4 +1,5 @@
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import { temporaryTree } from "../process/removeTree.ts";
 import {
   type PullRequestDetail,
   PullRequestOperationError,
@@ -315,7 +316,7 @@ const make = Effect.gen(function* () {
       },
       { concurrency: 4 },
     );
-    const directory = yield* fileSystem.makeTempDirectoryScoped({
+    const directory = yield* temporaryTree(fileSystem, {
       directory: config.worktreesDir,
       prefix: "review-guide-",
     });

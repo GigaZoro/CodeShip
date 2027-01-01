@@ -30,7 +30,12 @@ import {
 import { folderHoldersOf, formatFolderHolders } from "../process/windowsFolderHolders.ts";
 import { matchesSavedCaches } from "../workspace/setupCacheBackup.ts";
 import { verifyCopies, verifySavedPair, type SavedCopy } from "../workspace/worktreeBackup.ts";
-import { existingWorkspacePath } from "../workspace/workspaceLease.ts";
+import { removeTree } from "../process/removeTree.ts";
+import {
+  existingWorkspacePath,
+  withWorkspaceLease,
+  observeWorkspaceStarts,
+} from "../workspace/workspaceLease.ts";
 import { gitObjectIdPattern, type ReleaseRequest } from "../workspace/WorktreeOwnershipStore.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 import { removeEmptyDirectory } from "./removeEmptyDirectory.ts";
@@ -609,11 +614,267 @@ export const isLinkedWorktree = Effect.fn("WorktreeRemoval.isLinkedWorktree")(fu
   );
 });
 
+const removalIntent = Schema.Struct({
+  cwd: Schema.String,
+  worktreePath: Schema.String,
+  adminDir: Schema.String,
+  registration: Schema.String,
+  directory: Schema.String,
+  pointer: Schema.String,
+  contents: Schema.String,
+});
+type RemovalIntent = typeof removalIntent.Type;
+const intentJson = Schema.fromJsonString(removalIntent);
+const decodeIntent = Schema.decodeUnknownEffect(intentJson);
+const encodeIntent = Schema.encodeEffect(intentJson);
+
+const publishRemovalRecord = (
+  record: string,
+  contents: Uint8Array,
+  directory = NodePath.dirname(record),
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const temp = yield* fs.makeTempFileScoped({ directory, prefix: "t3-removal-" });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const handle = yield* fs.open(temp, { flag: "w" });
+          yield* handle.writeAll(contents);
+          yield* handle.sync;
+        }),
+      );
+      yield* fs.link(temp, record);
+    }),
+  );
+const intentDirectory = (stateDir: string) => NodePath.join(stateDir, "worktree-removals");
+const intentPath = (stateDir: string, root: string) =>
+  NodePath.join(
+    intentDirectory(stateDir),
+    NodeCrypto.createHash("sha256").update(NodePath.resolve(root).toLowerCase()).digest("hex") +
+      ".json",
+  );
+
+const presentEntry = (target: string) =>
+  Effect.tryPromise({
+    try: async () => !!(await NodeFSP.lstat(target).catch(missingSetupPath)),
+    catch: removalIoError("inspect path", target),
+  });
+
+const registrationStamp = (admin: string) =>
+  Effect.tryPromise({
+    try: async () => {
+      const hash = NodeCrypto.createHash("sha256");
+      for (const name of ["", "gitdir", "HEAD", "index", "commondir"]) {
+        const file = NodePath.join(admin, name);
+        const stat = await NodeFSP.lstat(file, { bigint: true }).catch(missingSetupPath);
+        if (!stat && name === "index") continue;
+        if (!stat || !stat.ino || !(name ? stat.isFile() : stat.isDirectory()))
+          throw new Error("Missing Git registration");
+        // Publishing the hard-link lock changes the backlink's ctime and the directory mtime.
+        hash.update(name + filesystemIdentity(stat.ino, stat.birthtimeNs));
+        if (name) hash.update(filesystemIdentity(stat.size, stat.mtimeNs));
+      }
+      return hash.digest("hex");
+    },
+    catch: removalIoError("inspect registration", admin),
+  });
+
+const changedRemoval = (intent: RemovalIntent) =>
+  removalIoError(
+    "verify removal",
+    intent.worktreePath,
+  )(new Error("Checkout or registration changed"));
+
+const verifyRegistration = Effect.fnUntraced(function* (intent: RemovalIntent) {
+  const fs = yield* FileSystem.FileSystem;
+  const { adminDir, worktreePath } = intent;
+  if (
+    (yield* registrationStamp(adminDir)) !== intent.registration ||
+    NodePath.relative(
+      NodePath.resolve(
+        adminDir,
+        gitOutputLine(yield* fs.readFileString(NodePath.join(adminDir, "gitdir"))),
+      ),
+      NodePath.join(worktreePath, ".git"),
+    ) !== ""
+  )
+    return yield* changedRemoval(intent);
+});
+
+// A private sibling leaves a new checkout at the old name outside the child's reach.
+// The trusted server record survives a hard stop, including the gap before Git unregisters.
+const finishRemoval = Effect.fnUntraced(function* <A, E, R>(
+  record: string,
+  intent: RemovalIntent,
+  resume: boolean,
+  unregister: Effect.Effect<A, E, R>,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const { worktreePath, adminDir, directory, pointer, contents } = intent;
+  const stage = windowsRemovalStage(worktreePath, directory);
+  const marker = NodePath.join(stage, ".git");
+  let progress = record;
+  const verified = record.endsWith(".complete");
+  const changed = changedRemoval(intent);
+  const locked = ownsWindowsRemovalLock(adminDir);
+  const original = presentEntry(worktreePath);
+  const staged = presentEntry(stage);
+  const checkStage = Effect.gen(function* () {
+    if (
+      (yield* original) ||
+      (yield* checkoutDirectoryIdentity(stage)) !== directory ||
+      (yield* gitFileIdentity(marker)) !== pointer ||
+      (yield* fs.readFileString(marker)) !== contents
+    )
+      return yield* changed;
+    yield* verifyRegistration(intent);
+    if (!(yield* locked)) return yield* changed;
+  });
+  const restore = Effect.gen(function* () {
+    yield* verifyRegistration(intent);
+    if (!(yield* locked)) return;
+    if (yield* staged) {
+      if ((yield* original) || (yield* checkoutDirectoryIdentity(stage)) !== directory) return;
+      if (!(yield* presentEntry(marker)))
+        yield* fs.writeFileString(marker, contents, { flag: "wx" });
+      else if (
+        (yield* gitFileIdentity(marker)) !== pointer ||
+        (yield* fs.readFileString(marker)) !== contents
+      )
+        return;
+      yield* fs.rename(stage, worktreePath);
+    }
+    if ((yield* checkoutDirectoryIdentity(worktreePath)) !== directory) return;
+    yield* clearWindowsRemovalLock(adminDir);
+    yield* fs.remove(progress);
+  });
+  if (!resume) {
+    if (
+      (yield* staged) ||
+      (yield* presentEntry(record + ".complete")) ||
+      (yield* checkoutDirectoryIdentity(worktreePath)) !== directory ||
+      (yield* gitFileIdentity(NodePath.join(worktreePath, ".git"))) !== pointer
+    )
+      return yield* changed;
+    yield* verifyRegistration(intent);
+    yield* fs.makeDirectory(NodePath.dirname(record), { recursive: true });
+    yield* publishRemovalRecord(record, Buffer.from(yield* encodeIntent(intent)));
+    yield* fs
+      .link(NodePath.join(adminDir, "gitdir"), NodePath.join(adminDir, "locked"))
+      .pipe(Effect.tapError(() => fs.remove(record)));
+    yield* fs.rename(worktreePath, stage).pipe(Effect.tapError(() => restore));
+  }
+  if (yield* original) return yield* changed;
+  if (!verified) {
+    yield* checkStage;
+    // The NTFS walker denies delete sharing on the root, excluding an old child after restart.
+    const finishedNs = yield* Effect.tryPromise({
+      try: async () => (await NodeFSP.lstat(record, { bigint: true })).mtimeNs,
+      catch: removalIoError("inspect removal record", record),
+    });
+    yield* removeTree(stage, { checkout: { identity: directory, finishedNs } }).pipe(
+      Effect.tapError(() => (resume ? Effect.void : restore.pipe(Effect.ignore({ log: true })))),
+    );
+    yield* checkStage;
+    // A vanished stage alone is not proof of success. Commit proof before unlinking .git.
+    const remaining = yield* fs.readDirectory(stage);
+    if (remaining.length !== 1 || remaining[0] !== ".git") return yield* changed;
+    yield* fs.rename(record, record + ".complete");
+    progress = record + ".complete";
+  }
+  if (yield* staged) {
+    yield* verifyRegistration(intent);
+    if (!(yield* locked) || (yield* checkoutDirectoryIdentity(stage)) !== directory)
+      return yield* changed;
+    yield* removeEmptyWindowsRemovalStage(stage, pointer, directory).pipe(
+      Effect.flatMap((removed) => (removed ? Effect.void : Effect.fail(changed))),
+      Effect.tapError(() => (resume ? Effect.void : restore.pipe(Effect.ignore({ log: true })))),
+    );
+  }
+  yield* verifyRegistration(intent);
+  if ((yield* original) || (yield* staged)) return yield* changed;
+  if (yield* locked) {
+    if (!(yield* clearWindowsRemovalLock(adminDir))) return yield* changed;
+  } else if (!resume || (yield* presentEntry(NodePath.join(adminDir, "locked"))))
+    return yield* changed;
+  if (yield* original) return yield* changed;
+  // A returned Git refusal is handled by the existing leftover-metadata policy. Interruption
+  // leaves the record intact for the next sweep.
+  const result = yield* unregister.pipe(Effect.tapError(() => fs.remove(progress)));
+  yield* fs.remove(progress);
+  return result;
+});
+
+export const resumeOrdinaryRemovals = Effect.fn("WorktreeRemoval.resumeOrdinary")(function* (
+  stateDir: string,
+  execute: GitVcsDriver.GitVcsDriver["Service"]["execute"],
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const records = yield* fs.readDirectory(intentDirectory(stateDir)).pipe(
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.succeed([]),
+    ),
+  );
+  const held: RemovalIntent[] = [];
+  for (const name of records) {
+    if (!/^[a-f0-9]{64}\.json(?:\.complete)?$/.test(name)) continue;
+    const record = NodePath.join(intentDirectory(stateDir), name);
+    const intent = yield* fs.readFileString(record).pipe(Effect.flatMap(decodeIntent));
+    const { cwd, worktreePath, adminDir, directory } = intent;
+    const stage = windowsRemovalStage(worktreePath, directory);
+    const git = (args: string[]) => execute({ operation: "WorktreeRemoval.resume", cwd, args });
+    yield* withWorkspaceLease(
+      worktreePath,
+      Effect.gen(function* () {
+        const begin = yield* observeWorkspaceStarts(worktreePath, { allowMissing: true });
+        if (
+          record.replace(/\.complete$/, "") !== intentPath(stateDir, worktreePath) ||
+          (yield* begin) !== null
+        )
+          return yield* changedRemoval(intent);
+        if (yield* presentEntry(worktreePath)) {
+          if (
+            (yield* presentEntry(stage)) ||
+            (yield* checkoutDirectoryIdentity(worktreePath)) !== directory ||
+            (yield* gitFileIdentity(NodePath.join(worktreePath, ".git"))) !== intent.pointer
+          )
+            return yield* changedRemoval(intent);
+          yield* verifyRegistration(intent);
+          yield* clearWindowsRemovalLock(adminDir);
+          yield* fs.remove(record);
+          return;
+        }
+        if (!(yield* presentEntry(stage)) && !(yield* presentEntry(adminDir))) {
+          yield* fs.remove(record);
+          return;
+        }
+        const common = gitOutputLine((yield* git(["rev-parse", "--git-common-dir"])).stdout);
+        if (
+          (yield* existingWorkspacePath(NodePath.resolve(cwd, common, "worktrees"))) !==
+          (yield* existingWorkspacePath(NodePath.dirname(adminDir)))
+        )
+          return yield* changedRemoval(intent);
+        yield* finishRemoval(record, intent, true, git(["worktree", "remove", "--", worktreePath]));
+      }),
+    ).pipe(
+      Effect.scoped,
+      Effect.catch((error) => {
+        held.push(intent);
+        return Effect.logWarning("Holding interrupted checkout removal", { worktreePath, error });
+      }),
+    );
+  }
+  return held;
+});
+
 interface PrepareLinkedWorktreeRemovalInput<A, E, R, VE = never> {
   readonly operation: string;
   readonly cwd: string;
   readonly worktreePath: string;
   readonly force: boolean;
+  readonly stateDir?: string;
   readonly release?: Pick<
     ReleaseRequest,
     | "identity"
@@ -879,22 +1140,26 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
 
   const inspectError = (cause: unknown) => refuse(`cannot inspect '${worktreePath}'`, cause);
   if (!input.release || input.force) {
-    const contents = yield* fileSystem.readFileString(gitFile).pipe(Effect.mapError(inspectError));
-    return fileSystem.remove(worktreePath, { recursive: true }).pipe(
-      Effect.tapError(() =>
-        Effect.gen(function* () {
-          if (!(yield* fileSystem.exists(gitFile)))
-            yield* fileSystem.writeFileString(gitFile, contents, { flag: "wx" });
-        }).pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("Could not restore Git pointer after worktree removal failed", {
-              error,
-            }),
-          ),
-        ),
-      ),
-      Effect.andThen(input.run([...statusConfig, "worktree", "remove", "--", worktreePath])),
-      Effect.catch(failedToDelete([worktreePath])),
+    if (!input.stateDir) return yield* refuse("missing removal record directory");
+    const directory = yield* checkoutDirectoryIdentity(worktreePath).pipe(
+      Effect.mapError(inspectError),
+    );
+    const intent: RemovalIntent = {
+      cwd: input.cwd,
+      worktreePath,
+      adminDir,
+      directory,
+      registration: yield* registrationStamp(adminDir).pipe(Effect.mapError(inspectError)),
+      contents: yield* fileSystem.readFileString(gitFile).pipe(Effect.mapError(inspectError)),
+      pointer: yield* gitFileIdentity(gitFile).pipe(Effect.mapError(inspectError)),
+    };
+    return finishRemoval(
+      intentPath(input.stateDir, worktreePath),
+      intent,
+      false,
+      input.run([...statusConfig, "worktree", "remove", "--", worktreePath]),
+    ).pipe(
+      Effect.catch(failedToDelete([worktreePath, windowsRemovalStage(worktreePath, directory)])),
     );
   }
   const approved = input.release;
@@ -1081,22 +1346,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
         });
         const contents = Buffer.from(encoded);
         if (contents.length > MAX_REMOVAL_PLAN_BYTES) return yield* changed;
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const temp = yield* fileSystem.makeTempFileScoped({
-              directory: commonDir,
-              prefix: "t3-removal-",
-            });
-            yield* Effect.scoped(
-              Effect.gen(function* () {
-                const handle = yield* fileSystem.open(temp, { flag: "w" });
-                yield* handle.writeAll(contents);
-                yield* handle.sync;
-              }),
-            );
-            yield* fileSystem.link(temp, planFile);
-          }),
-        );
+        yield* publishRemovalRecord(planFile, contents, commonDir);
       }
     }
     for (const entry of deletionOrder) {
@@ -1225,8 +1475,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
 
 /**
  * Git for Windows before 2.54 follows NTFS junctions; newer Git leaves them behind.
- * On Windows, mirror Git's removal checks. The returned effect deletes with Node's
- * `rm`, which unlinks junctions without following them, then drops Git registration.
+ * Mirror Git's removal checks and unlink junctions by handle before unregistering.
  * Receipt-based cleanup can verify ownership after the potentially long preflight.
  */
 export const prepareLinkedWorktreeRemoval = Effect.fn(
@@ -1254,13 +1503,18 @@ export const prepareLinkedWorktreeRemoval = Effect.fn(
     });
   return Effect.scoped(
     Effect.gen(function* () {
-      const writeGitFile = fileSystem.writeFileString(gitFile, `gitdir: ${adminDir}\n`);
+      const originalDirectory = yield* checkoutDirectoryIdentity(input.worktreePath).pipe(
+        Effect.mapError((cause) => refuse("cannot identify annexed checkout", cause)),
+      );
+      const writeGitFile = fileSystem.writeFileString(gitFile, `gitdir: ${adminDir}\n`, {
+        flag: "wx",
+      });
       // A kept worktree's annexed files resolve only through the symlink; a gitdir
       // file is the fallback when it cannot be recreated.
       yield* Effect.addFinalizer(() =>
-        fileSystem.exists(input.worktreePath).pipe(
-          Effect.flatMap((kept) =>
-            kept
+        checkoutDirectoryIdentity(input.worktreePath).pipe(
+          Effect.flatMap((currentDirectory) =>
+            currentDirectory === originalDirectory
               ? fileSystem.remove(gitFile, { force: true }).pipe(
                   Effect.andThen(fileSystem.symlink(adminDir, gitFile)),
                   Effect.catch(() => writeGitFile),

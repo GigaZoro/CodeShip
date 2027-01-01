@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeBuffer from "node:buffer";
+import { temporaryTree } from "../process/removeTree.ts";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeChildProcess from "node:child_process";
@@ -3334,9 +3335,7 @@ const checkSavedTree = Effect.fn("WorktreeRelease.checkSavedTree")(function* (
   if (!names.length) return "The saved tree has no tracked files.";
   // When resuming, the project's index belongs to an unrelated branch.
   const dir =
-    operation !== "inspect"
-      ? yield* fs.makeTempDirectoryScoped({ prefix: "codeship-verify-" })
-      : null;
+    operation !== "inspect" ? yield* temporaryTree(fs, { prefix: "codeship-verify-" }) : null;
   const indexFile = dir ? NodePath.join(dir, "index") : undefined;
   if (indexFile) yield* readGit(cwd, ["read-tree", head], { indexFile });
   const attributes = yield* readGit(

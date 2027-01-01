@@ -1,4 +1,5 @@
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { removeTree } from "../process/removeTree.ts";
 import { readRegularFileUtf8 } from "@t3tools/shared/regularFile";
 import { trackRuntimeDirectory } from "@t3tools/shared/runtimeDirectoryIdentity";
 import * as Cause from "effect/Cause";
@@ -454,9 +455,9 @@ const pinnedRuntimeTransaction = Effect.fn("cloud.pinned_runtime.promote")(funct
                 ),
             ),
           );
-        yield* fs.remove(displaced, { recursive: true, force: true }).pipe(Effect.ignore);
+        yield* removeTree(displaced, { force: true }).pipe(Effect.ignore);
         if (displaced !== previous)
-          yield* fs.remove(previous, { recursive: true, force: true }).pipe(Effect.ignore);
+          yield* removeTree(previous, { force: true }).pipe(Effect.ignore);
       }),
     ).pipe(
       Effect.mapError(
@@ -625,9 +626,7 @@ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(
     );
     if (!published) yield* validateInstalledRuntime(input, paths);
     return paths;
-  }).pipe(
-    Effect.ensuring(fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)),
-  );
+  }).pipe(Effect.ensuring(removeTree(stagingDir, { force: true }).pipe(Effect.ignore)));
 });
 
 export const ensurePinnedRuntimeInstalled = (input: PinnedRuntimeInstallInput) =>
@@ -1246,7 +1245,7 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
     const target = path.join(versionsDir, `${PINNED_RUNTIME_PRUNED_PREFIX}${version}`);
     // Renaming first means an interrupted removal never leaves a partial tree that still carries
     // its sentinel and would pass for a complete install.
-    yield* fs.remove(target, { recursive: true, force: true }).pipe(
+    yield* removeTree(target, { force: true }).pipe(
       Effect.andThen(fs.rename(versionDir, target)),
       Effect.andThen(Effect.sync(() => pruned.add(target))),
       Effect.catch((cause) =>
@@ -1276,7 +1275,7 @@ export const prunePinnedRuntimes = Effect.fn("cloud.pinned_runtime.prune")(funct
   const removed: Array<string> = [];
   for (const target of pruned) {
     const name = path.basename(target);
-    yield* fs.remove(target, { recursive: true, force: true }).pipe(
+    yield* removeTree(target, { force: true }).pipe(
       Effect.andThen(
         Effect.sync(() => {
           if (name.startsWith(PINNED_RUNTIME_PRUNED_PREFIX)) {
