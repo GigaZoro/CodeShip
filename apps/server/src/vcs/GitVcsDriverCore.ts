@@ -49,7 +49,6 @@ import {
   dedupeRemoteBranchesWithLocalMatches,
   gitOutputLine,
   gitSubcommand,
-  gitSubcommandWords,
   normalizeLegacyWorktreeList,
 } from "@t3tools/shared/git";
 import { summarizeChangedFiles } from "@t3tools/shared/changedFileKind";
@@ -669,6 +668,8 @@ const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFai
   // On Windows a reader that opens .git/config while another git renames config.lock over it
   // gets an access error instead of ENOENT.
   [/unknown error occurred while reading the configuration files/i, "config_unreadable"],
+  // `git config` itself prints this instead.
+  [/^fatal: error processing config file\(s\)/im, "config_unreadable"],
   // Git (seen on 2.39) lists every worktree to refuse a branch checked out twice, and dies on
   // one a parallel `worktree add` is still registering. It dies before creating anything.
   [
@@ -759,22 +760,36 @@ function classifyGitFailure(stderr: string): GitCommandFailureReason | null {
   return null;
 }
 
-// All that Git prints when it dies reading its config, which it does before it acts. After a hook it
-// adds words of its own, on the hook's last line where that is still open, so only the whole output
-// tells the two apart. Windows warns about the file first.
-const GIT_DIED_READING_CONFIG =
-  /^(?:warning: [^\r\n]*\r?\n)*fatal: unknown error occurred while reading the configuration files\r?\n$/;
+// Run twice, these leave nothing twice, whatever they start. They are also the frequent ones, so only
+// the others get a trace.
+const READING_COMMANDS: ReadonlySet<string | undefined> = new Set([
+  "cat-file",
+  "check-attr",
+  "check-ignore",
+  "check-ref-format",
+  "cherry",
+  "config",
+  "count-objects",
+  "diff",
+  "diff-files",
+  "diff-index",
+  "diff-tree",
+  "for-each-ref",
+  "grep",
+  "log",
+  "ls-files",
+  "ls-tree",
+  "merge-base",
+  "rev-list",
+  "rev-parse",
+  "show",
+  "show-ref",
+  "status",
+  "var",
+  "version",
+]);
 
-const RELAYING_COMMANDS = new Set(["hook", "checkout", "restore", "clone", "pull", "submodule"]);
-
-/**
- * Whether Git can end this command with the exit code and the words of a hook, or of another Git
- * it started, and add nothing itself. Only the trace then tells whether a hook ran.
- */
-const relaysWhatItStarts = (args: ReadonlyArray<string>) => {
-  const [command = "", action] = gitSubcommandWords(args);
-  return RELAYING_COMMANDS.has(command) || (command === "worktree" && action === "add");
-};
+const isReading = (args: ReadonlyArray<string>) => READING_COMMANDS.has(gitSubcommand(args));
 
 /** The one rule for whether a run that failed on what another Git was writing starts again. */
 const canStartAgain = (
@@ -783,16 +798,8 @@ const canStartAgain = (
 ): boolean | Effect.Effect<boolean> => {
   const { reason } = gitFailureFacts(result);
   if (reason !== "config_unreadable" && reason !== "worktree_registration_incomplete") return false;
-  // `git stash` saves before it cleans up, so a second start would save twice.
-  if (gitSubcommand(input.args) === "stash") return false;
-  // The work of a hook or a filter must not be done twice, so it takes proof that none ran.
-  const ranUserProgram =
-    result.ranUserProgram ??
-    (relaysWhatItStarts(input.args) ||
-      result.exitCode !== 128 ||
-      result.stdout !== "" ||
-      !GIT_DIED_READING_CONFIG.test(result.stderr));
-  if (ranUserProgram) return false;
+  // A hook can print the same and end Git with it, so Git's own words prove nothing.
+  if (!result.repeatable && !isReading(input.args)) return false;
   return input.leftNothing ?? reason === "config_unreadable";
 };
 
@@ -1276,7 +1283,7 @@ interface Trace2Monitor {
   readonly flush: Effect.Effect<void, never>;
   /** What the trace adds to a failed result, read once Git has exited. */
   readonly failure: Effect.Effect<
-    Pick<GitVcsDriver.ExecuteGitResult, "errorShapes" | "ranUserProgram">
+    Pick<GitVcsDriver.ExecuteGitResult, "errorShapes" | "repeatable">
   >;
 }
 
@@ -1333,87 +1340,110 @@ const UNTRACED: Trace2Monitor = { env: {}, flush: Effect.void, failure: Effect.s
 const TRACE_TAIL_READ_BYTES = 1024 * 1024;
 
 /**
- * Whether a `child_start` event is Git starting more of itself or a connection. Hooks, filters,
- * merge drivers and file system monitors are the user's, and most carry no class of their own.
+ * Whether a `child_start` event is Git starting more of itself. Anything else can be the user's: a
+ * hook, a filter or a file system monitor, and also a connection, which starts their ssh command or
+ * credential helper.
  */
-function startsOnlyGit(
-  { child_class: childClass, argv, use_shell: usesShell }: Record<string, unknown>,
-  startedByHttpHelper: boolean,
-): boolean {
+function startsOnlyGit({
+  child_class: childClass,
+  argv,
+  use_shell: usesShell,
+}: Record<string, unknown>): boolean {
   // Before any name: a configured hook, or a filter, can be a `git` command too.
-  if (typeof childClass !== "string" || childClass === "hook") return false;
-  // Git's HTTP helper starts credential helpers and nothing else.
-  if (startedByHttpHelper || childClass.startsWith("transport/")) return true;
+  if (typeof childClass !== "string" || childClass === "hook" || usesShell !== false) return false;
   const program: unknown = Array.isArray(argv) ? argv[0] : undefined;
-  if (typeof program !== "string" || usesShell !== false) return false;
-  return (
-    program === "git" || (childClass === "dashed" && /^git-(?:submodule$|remote-)/.test(program))
-  );
+  if (program === "git") return true;
+  // Any other `git-*` program is an extension, such as git-lfs or another remote helper.
+  const own = /^git-(?:submodule|remote-(?:https?|ftps?))$/;
+  return childClass === "dashed" && typeof program === "string" && own.test(program);
 }
 
 /**
- * Whether Git started a program of the user's, or undefined when the trace may lack an event. Git
- * stops tracing for good at a failed write, so it is complete only when every Git in it also wrote
+ * Whether a whole trace proves that the command can run again and do nobody's work twice. Git stops
+ * tracing for good at a failed write, so the trace is whole only when every Git in it also wrote
  * its last event.
  */
-function traceRanUserProgram(trace: string, cutOff: boolean): boolean | undefined {
-  const httpSessions = new Set<string>();
+function isRepeatable(trace: string): boolean {
   const seen = new Set<string>();
   const ended = new Set<string>();
-  let complete = !cutOff;
   for (const line of trace.split("\n")) {
     if (line === "") continue;
     const decoded = decodeTrace2Record(line);
-    if (Result.isFailure(decoded) || typeof decoded.success.sid !== "string") {
-      complete = false;
-      continue;
-    }
+    if (Result.isFailure(decoded) || typeof decoded.success.sid !== "string") return false;
     const { event, sid, name } = decoded.success;
-    if (event === "cmd_name" && name === "remote-curl") httpSessions.add(sid);
-    if (event === "child_start" && !startsOnlyGit(decoded.success, httpSessions.has(sid)))
-      return true;
+    if (event === "child_start" && !startsOnlyGit(decoded.success)) return false;
+    // It saves before it cleans up, so a second start would save twice.
+    if (event === "cmd_name" && name === "stash") return false;
     seen.add(sid);
     // The id of a Git starts with that of the Git that started it.
     if (sid.includes("/")) seen.add(sid.slice(0, sid.lastIndexOf("/")));
     if (event === "atexit") ended.add(sid);
   }
-  return complete && seen.size > 0 && seen.size === ended.size ? false : undefined;
+  return seen.size > 0 && seen.size === ended.size;
 }
 
-const makeTrace2File = Effect.gen(function* () {
+/** The working trees whose file system monitor (`core.fsmonitor`) Git started under this trace. */
+function tracedMonitors(trace: string): ReadonlySet<string> {
+  const worktrees = new Map<unknown, unknown>();
+  const monitored = new Set<string>();
+  for (const line of trace.split("\n")) {
+    if (!/"(?:def_repo|fsmonitor)"/.test(line)) continue;
+    const decoded = decodeTrace2Record(line);
+    if (Result.isFailure(decoded)) continue;
+    const { event, sid, child_class: childClass, worktree } = decoded.success;
+    if (event === "def_repo") worktrees.set(sid, worktree);
+    const repository = worktrees.get(sid);
+    if (event === "child_start" && childClass === "fsmonitor" && typeof repository === "string")
+      monitored.add(repository);
+  }
+  return monitored;
+}
+
+const makeTrace2File = Effect.fnUntraced(function* (
+  stopMonitor: (worktree: string) => Effect.Effect<unknown, GitCommandError>,
+) {
   const fs = yield* FileSystem.FileSystem;
-  // A process that Git left running, such as its fsmonitor daemon, can hold the file, which Windows
-  // then does not remove. The command neither fails on that nor waits for it.
-  const fileScope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
-    Scope.close(scope, Exit.void).pipe(
+  const makeTrace = Effect.gen(function* () {
+    const scope = yield* Scope.make();
+    const file = yield* fs
+      .makeTempFileScoped({ prefix: `t3code-git-trace2-${process.pid}-`, suffix: ".json" })
+      .pipe(Scope.provide(scope));
+    const read = yield* Effect.cached(
+      Effect.gen(function* () {
+        const size = Number((yield* fs.stat(file)).size);
+        const offset = Math.max(0, size - TRACE_TAIL_READ_BYTES);
+        const chunks = yield* Stream.runCollect(fs.stream(file, { offset }));
+        return { text: decodeGitText(Buffer.concat(chunks)), whole: offset === 0 };
+      }),
+    );
+    return { scope, file, read };
+  });
+  // A monitor that Git started outlives the command and keeps the trace open: it writes to it at
+  // each `git status`, for as long as it runs, and Windows does not remove the file. The next
+  // `git status` starts another one, without a trace. The command neither waits for this nor fails
+  // on it.
+  const trace = yield* Effect.acquireRelease(makeTrace, ({ scope, read }) =>
+    read.pipe(
+      Effect.flatMap(({ text }) =>
+        Effect.forEach(tracedMonitors(text), stopMonitor, { discard: true }),
+      ),
+      Effect.ensuring(Scope.close(scope, Exit.void)),
       Effect.catchCause((cause) =>
-        Effect.logWarning("could not remove the trace file of a Git command", { cause }),
+        Effect.logWarning("could not clean up after the trace of a Git command", { cause }),
       ),
       Effect.forkDetach({ startImmediately: true }),
     ),
   );
-  const traceFilePath = yield* fs
-    .makeTempFileScoped({ prefix: `t3code-git-trace2-${process.pid}-`, suffix: ".json" })
-    .pipe(Scope.provide(fileScope));
-  const readFailure = Effect.gen(function* () {
-    const size = Number((yield* fs.stat(traceFilePath)).size);
-    const offset = Math.max(0, size - TRACE_TAIL_READ_BYTES);
-    const chunks = yield* Stream.runCollect(fs.stream(traceFilePath, { offset }));
-    const trace = decodeGitText(Buffer.concat(chunks));
-    const ranUserProgram = traceRanUserProgram(trace, offset > 0);
-    return {
-      errorShapes: gitErrorShapes(trace),
-      ...(ranUserProgram === undefined ? {} : { ranUserProgram }),
-    };
-  });
+  const readFailure = Effect.map(trace.read, ({ text, whole }) => ({
+    errorShapes: gitErrorShapes(text),
+    repeatable: whole && isRepeatable(text),
+  }));
   return {
-    traceFilePath,
+    traceFilePath: trace.file,
     env: {
-      GIT_TRACE2_EVENT: traceFilePath,
+      GIT_TRACE2_EVENT: trace.file,
       // Brief events leave out `file`, which tells Git's own errors from another tool's.
       GIT_TRACE2_EVENT_BRIEF: "0",
-      // Inherited when a traced Git started this server; that Git writes no event here.
-      GIT_TRACE2_PARENT_SID: undefined,
     },
     failure: readFailure.pipe(
       Effect.catch((cause) =>
@@ -1426,8 +1456,9 @@ const makeTrace2File = Effect.gen(function* () {
 });
 
 const createTrace2Monitor = Effect.fnUntraced(function* (
-  input: Pick<GitVcsDriver.ExecuteGitInput, "operation" | "cwd" | "args" | "tracesErrors">,
+  input: Pick<GitVcsDriver.ExecuteGitInput, "operation" | "cwd" | "args">,
   progress: GitVcsDriver.ExecuteGitProgress | undefined,
+  stopMonitor: (worktree: string) => Effect.Effect<unknown, GitCommandError>,
 ): Effect.fn.Return<
   Trace2Monitor,
   PlatformError.PlatformError,
@@ -1439,9 +1470,9 @@ const createTrace2Monitor = Effect.fnUntraced(function* (
     !progress?.onCredentialHelperStarted &&
     !progress?.onCredentialHelperFinished
   ) {
-    if (!input.tracesErrors && !relaysWhatItStarts(input.args)) return UNTRACED;
+    if (isReading(input.args)) return UNTRACED;
     // A command runs without its trace: it only explains a failure that may never come.
-    return yield* makeTrace2File.pipe(
+    return yield* makeTrace2File(stopMonitor).pipe(
       Effect.map(({ env, failure }) => ({ env, flush: Effect.void, failure })),
       Effect.catch((cause) =>
         Effect.logWarning("could not create a trace file for a Git command", { cause }).pipe(
@@ -1453,7 +1484,7 @@ const createTrace2Monitor = Effect.fnUntraced(function* (
 
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const { traceFilePath, env, failure } = yield* makeTrace2File;
+  const { traceFilePath, env, failure } = yield* makeTrace2File(stopMonitor);
   const hookStartByChildKey = new Map<string, { hookName: string; startedAtMs: number }>();
   const credentialHelperByChildKey = new Map<string, string>();
   const traceTailState = yield* Ref.make<TraceTailState>({
@@ -1888,30 +1919,31 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
    * Asked with hooks on and not through `execute`, as the hooks directory is below.
    */
   const readConfiguredHooks = Effect.fnUntraced(function* (cwd: string) {
-    const args = ["config", "--null", "--get-regexp", "^hook\\..+\\.(command|event|enabled)$"];
+    // Asked for the hooks alone, Git leaves out those of a file it cannot open and reports success.
+    const args = ["config", "--null", "--list"];
     // `git config` alone reads only the file `GIT_CONFIG` names, and a push reads all of them.
-    const env = { GIT_CONFIG: undefined };
-    const command = { operation: "GitVcsDriver.configuredHooks", cwd, args, env };
+    const env = { ...ENGLISH_DIAGNOSTICS, GIT_CONFIG: undefined };
+    const maxOutputBytes = 16 * 1024 * 1024;
+    const command = { operation: "GitVcsDriver.configuredHooks", cwd, args, env, maxOutputBytes };
     const listed = yield* executeRaw(command).pipe(
       Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }),
     );
-    // Git exits 1 when no key matches.
-    if (listed.exitCode === 1 && listed.stdout === "") return [];
-    const unreadable = new GitCommandError({
-      ...gitCommandContext(command),
-      ...gitFailureFacts(listed),
-      detail: "Could not read the hooks in Git's configuration.",
-    });
-    if (listed.exitCode !== 0 || listed.stdoutTruncated) return yield* unreadable;
+    if (listed.exitCode !== 0 || listed.stdoutTruncated) {
+      return yield* new GitCommandError({
+        ...gitCommandContext(command),
+        ...gitFailureFacts(listed),
+        detail: "Could not read the hooks in Git's configuration.",
+      });
+    }
     const sections = new Map<string, { command: string; events: Array<string>; off: boolean }>();
     // One `key\nvalue` per record, or the key alone for a valueless one. A key holds no newline.
     for (const record of listed.stdout.split("\0")) {
       if (record === "") continue;
       const end = record.indexOf("\n");
-      const key = /^hook\.(.+)\.(command|event|enabled)$/.exec(
+      const key = /^hook\.(.+)\.(command|event|enabled)$/s.exec(
         end === -1 ? record : record.slice(0, end),
       );
-      if (key === null) return yield* unreadable;
+      if (key === null) continue;
       const value = end === -1 ? undefined : record.slice(end + 1);
       const section = sections.get(key[1]!) ?? { command: "", events: [], off: false };
       sections.set(key[1]!, section);
@@ -1943,7 +1975,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const readPushHooks = Effect.fn("readPushHooks")(function* (cwd: string) {
     // Without --path-format, which Git before 2.31 echoes: the path is absolute or from `cwd`.
     const args = ["rev-parse", "--git-path", "hooks"];
-    const command = { operation: "GitVcsDriver.pushHooks", cwd, args };
+    const command = { operation: "GitVcsDriver.pushHooks", cwd, args, env: ENGLISH_DIAGNOSTICS };
     const context = gitCommandContext(command);
     const located = yield* executeRaw(command).pipe(
       Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }),
@@ -2151,6 +2183,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     });
   });
 
+  const stopFileSystemMonitor = (cwd: string): Effect.Effect<unknown, GitCommandError> =>
+    executeRaw({
+      operation: "GitVcsDriver.stopFileSystemMonitor",
+      cwd,
+      args: ["fsmonitor--daemon", "stop"],
+    }).pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }));
+
   /** Runs Git once and returns the result of any exit code, whatever `allowNonZeroExit` says. */
   const executeRaw: GitVcsDriver.GitVcsDriver["Service"]["execute"] = Effect.fnUntraced(
     function* (input) {
@@ -2186,7 +2225,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             );
 
       const startGitProcess = Effect.fnUntraced(function* () {
-        const trace2Monitor = yield* createTrace2Monitor(commandInput, input.progress).pipe(
+        const trace2Monitor = yield* createTrace2Monitor(
+          commandInput,
+          input.progress,
+          stopFileSystemMonitor,
+        ).pipe(
           Effect.provideService(Path.Path, path),
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.mapError(
@@ -2442,7 +2485,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ? { keepLineCallbacksAfterTruncation: true }
         : {}),
       ...(progress ? { progress } : {}),
-      ...(options.quoteGitLines ? { tracesErrors: true } : {}),
       ...(options.writesSharedConfig ? { writesSharedConfig: true } : {}),
       ...(options.pushes ? { pushes: true } : {}),
       ...(options.leftNothing ? { leftNothing: options.leftNothing } : {}),
