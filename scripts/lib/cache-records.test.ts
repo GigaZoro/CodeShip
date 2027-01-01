@@ -16,6 +16,7 @@ import {
   splitVerboseRun,
 } from "./cache-records.ts";
 import { EDITED_TEST, TEST_GROUP_RUNNER } from "./cached-tests.ts";
+import { ANY_ORDER_FLAG } from "./test-groups.ts";
 import {
   cachedOutputs,
   commandKey,
@@ -36,23 +37,22 @@ describe("recordedGroups", () => {
     Effect.gen(function* () {
       const cache = yield* tempDirectory;
       const value = "a pass";
-      const runner = `lib/${TEST_GROUP_RUNNER}`;
       createViteCacheDb(cache, "v22", [{ key: testGroupKey(["z.test.ts"]), value }]);
       createViteCacheDb(cache, "v23", [
         { key: testGroupKey(["scripts/b.test.ts", "scripts/a.test.ts"], "scripts", "1"), value },
         { key: testGroupKey(["scripts/b.test.ts", "scripts/a.test.ts"], "scripts", "2"), value },
         { key: testGroupKey(["apps/web/src/é.test.tsx"], "apps/web"), value },
-        {
-          key: commandKey("scripts", "node", [runner, `${EDITED_TEST}./c.test.ts`, "--"]),
-          value,
-        },
+        { key: testGroupKey([ANY_ORDER_FLAG, "scripts/a.test.ts"], "scripts"), value },
+        { key: testGroupKey(["scripts/a.test.ts"], "scripts"), value },
       ]);
       const { groups, unreadable } = recordedGroups(cache);
       assert.sameDeepMembers(groups, [
         ["z.test.ts"],
         ["scripts/b.test.ts", "scripts/a.test.ts"],
         ["apps/web/src/é.test.tsx"],
-        ["scripts/c.test.ts"],
+        // What passed in random order is another pass than the same file's in its own order.
+        [ANY_ORDER_FLAG, "scripts/a.test.ts"],
+        ["scripts/a.test.ts"],
       ]);
       assert.strictEqual(unreadable, 0);
     }).pipe(Effect.scoped),
@@ -63,6 +63,7 @@ describe("recordedGroups", () => {
       const cache = yield* tempDirectory;
       const whole = testGroupKey(["a.test.ts"]);
       const runner = `scripts/lib/${TEST_GROUP_RUNNER}`;
+      const mode = "--allow-excluded";
       createViteCacheDb(
         cache,
         "v23",
@@ -70,12 +71,17 @@ describe("recordedGroups", () => {
           "a key of another kind",
           whole.subarray(0, 60),
           commandKey("scripts", "node_modules/.bin/tsc", ["--noEmit"]),
-          commandKey("", "node", [runner, "./a.test.ts"]),
-          commandKey("", "node", [runner, "--"]),
-          commandKey("", "node", [runner, "./a.ts", "--"]),
+          commandKey("", "node", [runner, mode, "./a.test.ts"]),
+          commandKey("", "node", [runner, mode, "--"]),
+          commandKey("", "node", [runner, mode, ANY_ORDER_FLAG, "--"]),
+          commandKey("", "node", [runner, mode, "./a.ts", "--"]),
+          // Each of these ran its file in a way the comparison would not repeat.
+          commandKey("", "node", [runner, "./a.test.ts", "--"]),
+          commandKey("", "node", [runner, mode, "--another-way", "./a.test.ts", "--"]),
+          commandKey("", "node", [runner, "--require-all", `${EDITED_TEST}./a.test.ts`, "--"]),
         ].map((key) => ({ key, value: "a pass" })),
       );
-      assert.deepStrictEqual(recordedGroups(cache), { groups: [], unreadable: 6 });
+      assert.deepStrictEqual(recordedGroups(cache), { groups: [], unreadable: 10 });
     }).pipe(Effect.scoped),
   );
 

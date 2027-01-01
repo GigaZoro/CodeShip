@@ -116,6 +116,7 @@ import {
 import { checkoutCache, recordedGroups } from "./lib/cache-records.ts";
 import { CANARY_TEST } from "./lib/compare-cached-passes.ts";
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
+import { ANY_ORDER_FLAG } from "./lib/test-groups.ts";
 import { TEST_TIMEOUT_MS } from "./lib/test-workers.ts";
 import { commandKey, createViteCacheDb, tracedTempDir } from "./lib/vite-task-cache.testkit.ts";
 import { decide, hasManifestTestScript, readWorkspace } from "../.github/scripts/ci-changes.cjs";
@@ -6255,6 +6256,7 @@ function cachedGroupFixture() {
   for (const file of [
     "scripts/lib/cached-tests.ts",
     "scripts/lib/server-test-durations.ts",
+    "scripts/lib/test-groups.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
     "scripts/lib/windows-stall.ts",
@@ -6374,6 +6376,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/lib/repository-command-source.ts",
     "scripts/lib/cached-tests.ts",
     "scripts/lib/server-test-durations.ts",
+    "scripts/lib/test-groups.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
     "scripts/lib/windows-stall.ts",
@@ -8947,7 +8950,7 @@ const auditFixture = () => {
         shared.map((partition) => {
           const { groups, unreadable } = recordedGroups(NodePath.join(partitions, partition));
           expect(unreadable).toBe(0);
-          return [partition.split("-")[0], groups];
+          return [partition.split("-")[0], groups.toSorted()];
         }),
       );
     },
@@ -9008,8 +9011,8 @@ it("reruns a cached test whose input a later commit edits, and renews trust in t
 
   const audit = project.audit();
   expect(audit.status, audit.stdout + audit.stderr).toBe(0);
-  // Only the test that does not read the edited file still has a pass for this commit.
-  expect(audit.stdout).toContain("cache audit: clean, 1 cached passes compared");
+  // Only the test that does not read the edited file still has its passes for this commit, one of them in random order.
+  expect(audit.stdout).toContain("cache audit: clean, 2 cached passes compared");
   expect(audit.stdout).toContain("✓ blind.test.ts (1 test)");
   expect(project.findings().cleanAt).not.toBe(stale);
   // A folder it left behind would change the listing every cached pass was recorded with.
@@ -9042,10 +9045,12 @@ it("retires every recorded pass and suspends the one that an uncached run contra
 
   const audit = project.audit();
   expect(audit.status, audit.stdout + audit.stderr).toBe(1);
-  expect(audit.stdout).toContain("cache audit: contradiction, 2 cached passes compared");
-  expect(audit.stdout).toContain(
-    "ALERT: blind.test.ts failed twice uncached, but its cached pass still matched",
-  );
+  expect(audit.stdout).toContain("cache audit: contradiction, 4 cached passes compared");
+  for (const recordedAs of ["blind.test.ts", "--any-order blind.test.ts"]) {
+    expect(audit.stdout).toContain(
+      `ALERT: blind.test.ts failed twice uncached, but its cached pass still matched (recorded as: ${recordedAs}).`,
+    );
+  }
   const { epoch, suspended } = project.findings();
   expect(epoch).not.toBe("one");
   expect(Object.keys(suspended)).toEqual(["blind.test.ts"]);
@@ -9345,16 +9350,14 @@ it("fails a run during which a comparison found wrong passes, and no later run r
   const overtaken = project.run("", "test-cache", file, [], { ...REPLAYS, EDIT_TEXT });
   expect(overtaken.status, overtaken.stdout + overtaken.stderr).toBe(1);
   expect(overtaken.stdout).toContain(OVERTAKEN);
-  expect(project.sharedGroups()).toEqual({ one: [["fixture.test.ts"]] });
+  const both = [[ANY_ORDER_FLAG, "fixture.test.ts"], ["fixture.test.ts"]];
+  expect(project.sharedGroups()).toEqual({ one: both });
 
   const again = project.run();
   expect(again.status, again.stdout + again.stderr).toBe(0);
   expect(again.stdout).toContain("✓ fixture.test.ts (1 test)");
   expect(again.stdout).not.toContain("cache hit, replaying");
-  expect(project.sharedGroups()).toEqual({
-    one: [["fixture.test.ts"]],
-    two: [["fixture.test.ts"]],
-  });
+  expect(project.sharedGroups()).toEqual({ one: both, two: both });
 });
 
 it("fails a Windows job during which a comparison found wrong passes", () => {
@@ -10247,8 +10250,8 @@ it("drives check:changed knip steps from the shared structured knip passes witho
   const result = project.run();
   expect(result.status, result.stdout + result.stderr).toBe(0);
   const commands = project.calls().map(({ args }) => args);
-  expect(commands).toContainEqual(["run", "knip:check:files"]);
-  expect(commands).toContainEqual(["run", "knip:check:exports"]);
+  expect(commands).toContainEqual([...REPLAYABLE.split(" "), "knip:check:files"]);
+  expect(commands).toContainEqual([...REPLAYABLE.split(" "), "knip:check:exports"]);
 
   const repoManifest = JSON.parse(
     NodeFS.readFileSync(NodePath.resolve(import.meta.dirname, "../package.json"), "utf8"),

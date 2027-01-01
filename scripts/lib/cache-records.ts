@@ -6,8 +6,9 @@ import * as NodeUtil from "node:util";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { EDITED_TEST, isTestFile, TEST_GROUP_RUNNER } from "./cached-tests.ts";
+import { ALLOW_EXCLUDED_FLAG, isTestFile, TEST_GROUP_RUNNER } from "./cached-tests.ts";
 import { cacheVersions, databaseName, seedVersion } from "./staged-test-cache.ts";
+import { ANY_ORDER_FLAG, groupFiles } from "./test-groups.ts";
 
 /**
  * Where a checkout keeps the type check, knip and license passes that check:changed may replay in this epoch of the
@@ -106,9 +107,9 @@ function keyCommand(key: Uint8Array) {
 }
 
 /**
- * The test files of the group a key's command runs, in their order, or undefined where Vite+ wrote a key this module
- * does not know. What the group printed cannot tell them: a worker that was replaced prints its files apart from the
- * others.
+ * The test group a key's command runs, or undefined where the key, or a flag in it, is none this module knows: a pass
+ * that ran another way must not count as one of these. What the group printed cannot tell its files: a worker that was
+ * replaced prints its own apart from the others.
  */
 function keyGroup(key: unknown) {
   if (!(key instanceof Uint8Array)) return undefined;
@@ -122,12 +123,14 @@ function keyGroup(key: unknown) {
   const runner = args.findIndex((arg) => NodePath.posix.basename(arg) === TEST_GROUP_RUNNER);
   const end = args.indexOf("--");
   if (runner === -1 || end === -1) return undefined;
-  const files = args
-    .slice(runner + 1, end)
-    .filter((arg) => !arg.startsWith("--"))
-    .map((arg) => (arg.startsWith(EDITED_TEST) ? arg.slice(EDITED_TEST.length) : arg))
-    .map((file) => NodePath.posix.join(cwd, file));
-  return files.length > 0 && files.every(isTestFile) ? files : undefined;
+  const [mode, ...named] = args.slice(runner + 1, end);
+  const group = named.map((item) =>
+    item === ANY_ORDER_FLAG ? item : NodePath.posix.join(cwd, item),
+  );
+  const files = groupFiles(group);
+  return mode === ALLOW_EXCLUDED_FLAG && files.length > 0 && files.every(isTestFile)
+    ? group
+    : undefined;
 }
 
 /** Whether the cache holds records at all. One whose tables this module does not know throws. */
@@ -146,7 +149,7 @@ function holdsRecords(database: NodeSqlite.DatabaseSync, version: string) {
   return true;
 }
 
-/** Every group of test files with a pass in `cache`, and how many passes name none. */
+/** Every test group with a pass in `cache`, and how many passes name none. */
 export function recordedGroups(cache: string) {
   const groups = new Map<string, ReadonlyArray<string>>();
   let unreadable = 0;
@@ -157,9 +160,9 @@ export function recordedGroups(cache: string) {
     });
     if (!holdsRecords(database, version)) continue;
     for (const { key } of database.prepare("SELECT key FROM cache_entries").iterate()) {
-      const files = keyGroup(key);
-      if (files === undefined) unreadable += 1;
-      else groups.set(files.join("\0"), files);
+      const group = keyGroup(key);
+      if (group === undefined) unreadable += 1;
+      else groups.set(group.join("\0"), group);
     }
   }
   return { groups: [...groups.values()], unreadable };

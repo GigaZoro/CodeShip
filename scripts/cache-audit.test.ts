@@ -91,6 +91,7 @@ describe("cache-audit due", () => {
       "scripts/cache-audit.ts",
       "scripts/lib/cache-audit.ts",
       "scripts/lib/command-line.ts",
+      "scripts/lib/test-groups.ts",
       ".github/scripts/git-limits.cjs",
     ]) {
       NodeFS.cpSync(NodePath.join(import.meta.dirname, "..", file), NodePath.join(root, file));

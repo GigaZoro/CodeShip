@@ -10,6 +10,7 @@ import {
   readServerDurations,
   serverDurationMs,
 } from "./server-test-durations.ts";
+import { ANY_ORDER_FLAG, groupFiles, isAnyOrder } from "./test-groups.ts";
 import { rerunAfterTimeout } from "../../.github/scripts/git-history.cjs";
 import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-limits.cjs";
 
@@ -148,8 +149,8 @@ export const testGroupTask = (files: readonly string[]) =>
  */
 export const RETRIED_TEST_MARKER = "__T3_RETRIED_TEST__=";
 
-/** The group runner's flag to run the tests of its one file in random order. */
-export const ANY_ORDER_FLAG = "--any-order";
+/** The group runner's flag for a check:changed group, which passes the files its package's test config leaves out. */
+export const ALLOW_EXCLUDED_FLAG = "--allow-excluded";
 
 /** `skipped`: ran with no passing test. `excluded`: the package's test config leaves the file out. */
 export type TestFileResult = "passed" | "skipped" | "excluded";
@@ -780,7 +781,7 @@ function groupPackageTestFiles(
 ): Array<ReadonlyArray<string>> {
   if (recorded !== undefined) {
     const own = new Set(entries);
-    return recorded.filter((group) => own.has(group[0]!));
+    return recorded.filter((group) => own.has(groupFiles(group)[0]!));
   }
   const cacheable = entries.filter((file) => !uncachedFiles.has(file));
   const groups: Array<ReadonlyArray<string>> = [];
@@ -816,7 +817,7 @@ export function replayableGroups(
   platform: NodeJS.Platform = process.platform,
 ) {
   const normalizedRoot = NodePath.resolve(root);
-  const files = [...new Set(recorded.flat())].filter(
+  const files = [...new Set(recorded.flatMap(groupFiles))].filter(
     (file) => isTestFile(file) && isFileAt(NodePath.join(normalizedRoot, file)),
   );
   const { packages, uncachedFiles } = resolveTestPackages(
@@ -831,8 +832,9 @@ export function replayableGroups(
     ),
   );
   return recorded.filter((group) => {
-    const directory = owner.get(group[0] ?? "");
-    return directory !== undefined && group.every((file) => owner.get(file) === directory);
+    const files = groupFiles(group);
+    const directory = owner.get(files[0] ?? "");
+    return directory !== undefined && files.every((file) => owner.get(file) === directory);
   });
 }
 
@@ -1060,8 +1062,8 @@ export function cachedTestTasks(
       !recorded.every(
         (group): group is Array<string> =>
           Array.isArray(group) &&
-          group.length > 0 &&
-          group.every((file) => typeof file === "string" && requested.has(file)),
+          groupFiles(group).length > 0 &&
+          groupFiles(group).every((file) => typeof file === "string" && requested.has(file)),
       ))
   ) {
     throw new Error("Invalid recorded test groups");
@@ -1103,7 +1105,7 @@ export function cachedTestTasks(
     // check:changed runs the tests beside a change as `vp test run --passWithNoTests` would, so a
     // test the package's config leaves out passes there, while test:cached and a job whose caller
     // named its files refuse one.
-    const mode = changed ? (named ? " --require-all" : " --allow-excluded") : "";
+    const mode = changed ? (named ? " --require-all" : ` ${ALLOW_EXCLUDED_FLAG}`) : "";
     const program = `${nodeCommand} ${quoteArgument(runner)}${mode}`;
 
     // Each install has its own module cache, which separate Vitest runs would race to rebuild.
@@ -1134,15 +1136,11 @@ export function cachedTestTasks(
       .map((group) => ({
         priority: group.some((file) => priorityFiles.has(file)),
         entries: [
-          { files: group, flag: "", task: testGroupTask(group) },
-          ...group
-            .filter((file) => anyOrderFiles.has(file))
-            .map((file) => ({
-              files: [file],
-              flag: ANY_ORDER_FLAG,
-              task: testGroupTask([ANY_ORDER_FLAG, file]),
-            })),
-        ].filter(({ task }) => !skip.has(task)),
+          group,
+          ...group.filter((file) => anyOrderFiles.has(file)).map((file) => [ANY_ORDER_FLAG, file]),
+        ]
+          .map((entry) => ({ group: entry, files: groupFiles(entry), task: testGroupTask(entry) }))
+          .filter(({ task }) => !skip.has(task)),
       }))
       .filter(({ entries }) => entries.length > 0);
     let chains = activeGroups.map(({ entries }) => entries);
@@ -1168,7 +1166,9 @@ export function cachedTestTasks(
     } else if (priorityFiles.size > 0) {
       const direct = activeGroups
         .filter(({ priority }) => priority)
-        .flatMap(({ entries }) => entries.filter(({ flag }) => !flag).map(({ task }) => task));
+        .flatMap(({ entries }) =>
+          entries.filter(({ group }) => !isAnyOrder(group)).map(({ task }) => task),
+        );
       for (const { priority, entries } of activeGroups) {
         if (!priority) prerequisites.set(entries[0]!.task, direct);
       }
@@ -1178,21 +1178,21 @@ export function cachedTestTasks(
         prerequisites.set(task, [chain[index]!.task]);
       }
     }
-    for (const { files: group, flag, task } of activeGroups.flatMap(({ entries }) => entries)) {
+    for (const { group, files, task } of activeGroups.flatMap(({ entries }) => entries)) {
       onGroup?.(task, group);
       const dependsOn: Array<string> = [];
       if (run !== undefined) dependsOn.push(runTask);
       dependsOn.push(...(prerequisites.get(task) ?? []));
-      const uncachedGroup = uncachedFiles.has(group[0]!);
+      const uncachedGroup = uncachedFiles.has(files[0]!);
       // Vite+ reports VITE_CACHE_PATH to Vite's loadEnv and keys the group by it, so it is set
       // empty here and removed again in each test by packages/shared/src/testing/providerEnv.ts.
       const prefix = changed ? `${uncachedGroup ? `${requestFile}= ` : ""}VITE_CACHE_PATH= ` : "";
       const allowEmpty =
         changed &&
-        (!named || group.some((file) => editedFiles.has(file))) &&
+        (!named || files.some((file) => editedFiles.has(file))) &&
         !command.split(/\s+/).includes("--passWithNoTests");
       tasks[task] = {
-        command: `${prefix}${program}${flag && ` ${flag}`} ${group.map(argument).join(" ")} --${options(allowEmpty)}`,
+        command: `${prefix}${program}${isAnyOrder(group) ? ` ${ANY_ORDER_FLAG}` : ""} ${files.map(argument).join(" ")} --${options(allowEmpty)}`,
         ...(directory === normalizedRoot
           ? {}
           : { cwd: relativeTestPath(normalizedRoot, directory) }),

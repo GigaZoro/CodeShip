@@ -32,6 +32,7 @@ import {
   whyUncached,
   writeCacheAudit,
 } from "./cache-audit.ts";
+import { ANY_ORDER_FLAG } from "./test-groups.ts";
 
 const NOW = Date.UTC(2026, 11, 31, 12);
 const MINUTE = 60_000;
@@ -326,7 +327,7 @@ describe("passCounts", () => {
   });
 });
 
-const group = (...files: Array<string>): CachedClaim => ({ kind: "tests", files });
+const group = (...items: Array<string>): CachedClaim => ({ kind: "tests", group: items });
 const typecheck: CachedClaim = { kind: "task", check: "p#typecheck" };
 const passed = (...checks: Array<string>): UncachedResult => ({
   checks,
@@ -425,6 +426,36 @@ describe("judgeClaim", () => {
       { verdict: "contradicted", checks: ["p#typecheck"] },
     ],
     [
+      "takes a file's pass in its own order for none in random order",
+      group(ANY_ORDER_FLAG, "a"),
+      [[passed("a")], [passed("a")]],
+      { verdict: "undecided" },
+    ],
+    [
+      "confirms a pass in random order by that order alone",
+      group(ANY_ORDER_FLAG, "a"),
+      [[failed(["a"], "a")], [passed(ANY_ORDER_FLAG, "a")]],
+      { verdict: "confirmed" },
+    ],
+    [
+      "counts no failure in random order against the file's own order",
+      group("a"),
+      [[failed(["a"], "a")], [failed([ANY_ORDER_FLAG, "a"], "a")]],
+      { verdict: "suspected" },
+    ],
+    [
+      "contradicts the file whose random order twice failed",
+      group(ANY_ORDER_FLAG, "a"),
+      [[passed("a")], [failed([ANY_ORDER_FLAG, "a"], "a")], [failed([ANY_ORDER_FLAG, "a"], "a")]],
+      { verdict: "contradicted", checks: ["a"] },
+    ],
+    [
+      "contradicts the file whose random order twice failed without naming it",
+      group(ANY_ORDER_FLAG, "a"),
+      [[passed("a")], [failed([ANY_ORDER_FLAG, "a"])], [failed([ANY_ORDER_FLAG, "a"])]],
+      { verdict: "contradicted", checks: ["a"] },
+    ],
+    [
       "counts no run that was stopped as a failure",
       typecheck,
       [[failed(["p#typecheck"])], [unsettled("p#typecheck")]],
@@ -441,6 +472,11 @@ describe("disjointRuns", () => {
     expect(disjointRuns([ab, bc, c, d, typecheck])).toEqual([[ab, c, d, typecheck], [bc]]);
     expect(disjointRuns([])).toEqual([]);
   });
+
+  it("keeps a file's random order apart from its own order, and from nothing else", () => {
+    const [a, b] = [group(ANY_ORDER_FLAG, "a"), group(ANY_ORDER_FLAG, "b")];
+    expect(disjointRuns([group("a", "c"), a, b])).toEqual([[group("a", "c"), b], [a]]);
+  });
 });
 
 describe("unsettledChecks", () => {
@@ -449,6 +485,12 @@ describe("unsettledChecks", () => {
     expect(unsettledChecks([first])).toEqual([unsettled("b", "c"), unsettled("d")]);
     expect(unsettledChecks([first, [passed("d", "b")]])).toEqual([unsettled("b", "c")]);
     expect(unsettledChecks([first, [failed(["b", "c"], "c")], [passed("d")]])).toEqual([]);
+  });
+
+  it("lets a pass in random order settle nothing that a file's own order left open", () => {
+    expect(unsettledChecks([[unsettled("a")], [passed(ANY_ORDER_FLAG, "a")]])).toEqual([
+      unsettled("a"),
+    ]);
   });
 
   it("names what was stopped after a failure, whichever run it was in and whatever another says", () => {

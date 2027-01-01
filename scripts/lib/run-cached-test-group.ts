@@ -17,7 +17,7 @@ import {
 } from "vite-plus/test/node";
 import { shuffle } from "vite-plus/test/plugins/utils-helpers";
 import {
-  ANY_ORDER_FLAG,
+  ALLOW_EXCLUDED_FLAG,
   CHECKOUT_HEAD_ENV,
   EDITED_TEST,
   GROUP_TIME_MARKER,
@@ -29,6 +29,7 @@ import {
   type TestFileResult,
 } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
+import { ANY_ORDER_FLAG } from "./test-groups.ts";
 import { SLOW_TEST_TIMEOUT_RATIO, testDurationOutlier } from "./windows-stall.ts";
 import { formatTestFailureMarker } from "../../.github/scripts/check-test-failures.cjs";
 
@@ -593,7 +594,7 @@ async function runCachedTestGroup(args: string[]) {
   // check:changed passes the files its package config leaves out, as `vp test run` would, but a file a
   // Windows job names has to run (`--require-all`). Either mode also reports to check:changed. Neither
   // decides whether a file that never started runs again.
-  const checkChanged = args[0] === "--allow-excluded" || args[0] === "--require-all";
+  const checkChanged = args[0] === ALLOW_EXCLUDED_FLAG || args[0] === "--require-all";
   const anyOrder = args[Number(checkChanged)] === ANY_ORDER_FLAG;
   const flags = args.slice(0, Number(checkChanged) + Number(anyOrder));
   const argv = args.slice(flags.length);
@@ -605,7 +606,7 @@ async function runCachedTestGroup(args: string[]) {
     edited.add(NodePath.resolve(path));
     return path;
   });
-  const allowExcluded = args[0] === "--allow-excluded" || edited.size === files.length;
+  const allowExcluded = args[0] === ALLOW_EXCLUDED_FLAG || edited.size === files.length;
   const packageArgs = separator < 0 ? [] : argv.slice(separator + 1);
   const cli = createCLI();
   if (files.includes("--help")) {

@@ -1,9 +1,11 @@
 // What the daily uncached comparison (`vp run cache:audit`) found, and whether check:changed may replay cached passes.
-// Node built-ins only: the scheduler's run condition (scripts/cache-audit.ts) reads this without an install.
+// Nothing it imports needs an install: the scheduler's run condition (scripts/cache-audit.ts) reads this without one.
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+
+import { groupFiles, groupName, isAnyOrder } from "./test-groups.ts";
 
 const HOUR = 60 * 60 * 1000;
 /** A cached pass counts only this long after the last clean comparison started. */
@@ -314,13 +316,16 @@ export function auditAlerts({ audit, unreadable }: RecordedAudit, now: number) {
 
 /** A cached pass that this commit's inputs would replay now. */
 export type CachedClaim =
-  | { readonly kind: "tests"; readonly files: ReadonlyArray<string> }
+  | { readonly kind: "tests"; readonly group: ReadonlyArray<string> }
   | { readonly kind: "task"; readonly check: string };
 
 export const claimName = (claim: CachedClaim) =>
-  claim.kind === "tests" ? claim.files.join(", ") : claim.check;
+  claim.kind === "tests" ? groupName(claim.group) : claim.check;
 
-const checksOf = (claim: CachedClaim) => (claim.kind === "tests" ? claim.files : [claim.check]);
+/** How a run of exactly this pass names it. */
+const recordedAs = (claim: CachedClaim) => (claim.kind === "tests" ? claim.group : [claim.check]);
+
+const checksOf = (claim: CachedClaim) => groupFiles(recordedAs(claim));
 
 /**
  * Splits passes to run again into runs no test file is in twice. A failure names its file and not the group it ran
@@ -343,7 +348,7 @@ export function disjointRuns(claims: ReadonlyArray<CachedClaim>) {
 
 /** What one uncached test group or task came to. */
 export interface UncachedResult {
-  /** The group's files in their order, or the task. */
+  /** The test group, or the task. */
   readonly checks: ReadonlyArray<string>;
   /**
    * Unsettled unless the task runner's own summary says that it ran and how it ended: an exit code alone also comes
@@ -364,20 +369,23 @@ export type Verdict =
   | { readonly verdict: "contradicted"; readonly checks: ReadonlyArray<string> };
 
 /**
- * Judges a cached pass by the uncached runs so far: the first ran every check in groups of its own, and each later
- * one ran the claim exactly as recorded. Only two failures of the same check contradict the pass, since a flaky
- * test, or another one in the group, can fail a single run.
+ * Judges a cached pass by the uncached runs so far: the first ran every check in groups of its own, no test in random
+ * order, and each later one ran the claim exactly as recorded. Only two failures of the same check contradict the pass,
+ * since a flaky test, or another one in the group, can fail a single run.
  */
 export function judgeClaim(claim: CachedClaim, runs: ReadonlyArray<UncachedRun>): Verdict {
   const checks = checksOf(claim);
   const own = new Set(checks);
-  const asRecorded = checks.join("\0");
+  const recorded = recordedAs(claim);
+  const asRecorded = recorded.join("\0");
   const failures = new Map<string, number>();
   let passed = false;
   for (const [index, run] of runs.entries()) {
     const exact = run.filter((result) => result.checks.join("\0") === asRecorded);
     const results =
-      index === 0 ? run.filter(({ checks }) => checks.some((c) => own.has(c))) : exact;
+      index === 0 && !isAnyOrder(recorded)
+        ? run.filter(({ checks }) => checks.some((check) => own.has(check)))
+        : exact;
     const failed = results.filter(({ outcome }) => outcome === "failed");
     const named = failed.flatMap(({ failing }) => failing.filter((check) => own.has(check)));
     // Without a name, only a run of exactly these checks tells whose failure it was.
@@ -400,11 +408,16 @@ export function judgeClaim(claim: CachedClaim, runs: ReadonlyArray<UncachedRun>)
 
 /**
  * What these runs leave open, by the groups and tasks that did not run to their end. The first run had every check,
- * and a later one settles what it left. No other run answers for one that was stopped after it named a failure.
+ * and a later one settles what it left, unless it ran in random order. No other run answers for one that was stopped
+ * after it named a failure.
  */
 export function unsettledChecks([first = [], ...later]: ReadonlyArray<UncachedRun>) {
   const settled = new Set(
-    later.flat().flatMap(({ outcome, checks }) => (outcome === "unsettled" ? [] : checks)),
+    later
+      .flat()
+      .flatMap(({ outcome, checks }) =>
+        outcome === "unsettled" || isAnyOrder(checks) ? [] : checks,
+      ),
   );
   return [
     ...first.filter(

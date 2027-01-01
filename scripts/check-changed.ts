@@ -119,7 +119,6 @@ import {
   isRepositoryCommandSource,
 } from "./lib/repository-command-source.ts";
 import {
-  ANY_ORDER_FLAG,
   ARGUMENT_CHARACTERS,
   CANARY_FOLDER_ENV,
   cachedTestTasks,
@@ -170,6 +169,7 @@ import {
   stageTestCache,
   testCachePartition,
 } from "./lib/staged-test-cache.ts";
+import { groupFiles, groupName } from "./lib/test-groups.ts";
 
 const GiB = 1024 ** 3;
 // The audit runs every test uncached beside the machine's other checks, and no landing waits for it.
@@ -2458,8 +2458,8 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   const fs = yield* FileSystem.FileSystem;
   const failFast = (options.landing ?? false) || (options.failFast ?? false);
   const groups = new Map<string, readonly string[]>();
-  cachedTestTasks(yield* encodeTestRequest(request), undefined, platform, (task, files) =>
-    groups.set(task, files),
+  cachedTestTasks(yield* encodeTestRequest(request), undefined, platform, (task, group) =>
+    groups.set(task, group),
   );
   const remaining = new Set(groups.keys());
   const completed: Array<string> = [];
@@ -2469,8 +2469,8 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   // The files each group had named as failing when something stopped it, which no later attempt answers for.
   const interrupted = new Map<string, ReadonlySet<string>>();
   const resultsSoFar = () =>
-    [...groups].map(([task, files]): UncachedResult => ({
-      checks: files,
+    [...groups].map(([task, group]): UncachedResult => ({
+      checks: group,
       ...(outcomes.get(task) ?? { outcome: "unsettled", failing: [] }),
       interrupted: [...(interrupted.get(task) ?? [])],
     }));
@@ -2516,9 +2516,9 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     // A group reports its time as the last thing it does.
     const reachedEnd = new Set(timings.entries.map(({ files }) => testGroupTask(files)));
     for (const { task_name: task, result: ended } of tasks) {
-      const files = groups.get(task);
+      const group = groups.get(task);
       const end = taskEnd(ended);
-      if (files === undefined || end === undefined) continue;
+      if (group === undefined || end === undefined) continue;
       const failure = ended.Spawned?.outcome.Failed;
       if (
         failure &&
@@ -2531,7 +2531,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       if (!resume || !remaining.delete(task)) continue;
       settled.add(task);
       if (failure) rejected.add(task);
-      for (const file of files) (failure ? failedFiles : passedFiles).add(file);
+      for (const file of groupFiles(group)) (failure ? failedFiles : passedFiles).add(file);
     }
     const retrySerially = limit > 1 && tasks.some((task) => remaining.has(task.task_name));
     const retrying =
@@ -2574,7 +2574,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       output += kept;
       discarded += details + named.map((test) => `\n${formatTestFailureMarker(test)}`).join("");
       for (const task of failed)
-        for (const file of groups.get(task.task_name) ?? []) discardedFiles.add(file);
+        for (const file of groupFiles(groups.get(task.task_name) ?? [])) discardedFiles.add(file);
     } else {
       output += failures.cleanedOutput;
     }
@@ -2585,15 +2585,15 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
         return completed && reachedEnd.has(task) ? [task] : [];
       }),
     );
-    for (const [task, files] of groups) {
-      const failing = files.filter((file) => named.some((test) => test.file === file));
+    for (const [task, group] of groups) {
+      const failing = groupFiles(group).filter((file) => named.some((test) => test.file === file));
       if (ended.has(task)) {
         if (failedExits.has(task)) outcomes.set(task, { outcome: "failed", failing });
       } else if (failing.length > 0) {
         interrupted.set(task, new Set([...(interrupted.get(task) ?? []), ...failing]));
       }
       if (rejected.has(task) && failing.length === 0) {
-        yield* Console.log(`FAIL: ${files.join(", ")}`);
+        yield* Console.log(`FAIL: ${groupName(group)}`);
       }
     }
     for (const test of named) {
@@ -2630,10 +2630,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     yield* Console.log(
       "Slowest test groups run:\n" +
         slowest
-          .map(([, { files, ms }]) => {
-            const names = files.join(files[0] === ANY_ORDER_FLAG ? " " : ", ");
-            return `  ${formatSlowTestDuration(ms)}  ${names}`;
-          })
+          .map(([, { files, ms }]) => `  ${formatSlowTestDuration(ms)}  ${groupName(files)}`)
           .join("\n"),
     );
   return {
@@ -4206,11 +4203,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         catch: String,
       });
       const groups = replayableGroups(recorded.groups, requestUncached, root, platform);
-      const byTask = new Map(groups.map((files) => [testGroupTask(files), files]));
+      const byTask = new Map(groups.map((group) => [testGroupTask(group), group]));
       yield* fs.writeFileString(
         tests.request,
         yield* encodeTestRequest({
-          files: [...new Set(groups.flat())],
+          files: [...new Set(groups.flatMap(groupFiles))],
           groupSize: CHANGED_TEST_GROUP_SIZE,
           uncached: requestUncached,
           groups,
@@ -4219,8 +4216,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       const plan = yield* tests.testCache(["--dry-run", "--json"], () => {});
       const testClaims = (yield* replayedChecks(plan.output)).flatMap(
         (task): Array<CachedClaim> => {
-          const files = byTask.get(task);
-          return files === undefined ? [] : [{ kind: "tests", files }];
+          const group = byTask.get(task);
+          return group === undefined ? [] : [{ kind: "tests", group }];
         },
       );
       const checks = yield* Effect.forEach(checkouts, (checkout) => taskClaims(checkout, epoch), {
@@ -4270,14 +4267,14 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       everything: uncached(cachedTasks, vitestTests),
       again: (unconfirmed) => {
         const groups = unconfirmed.flatMap((claim) =>
-          claim.kind === "tests" ? [claim.files] : [],
+          claim.kind === "tests" ? [claim.group] : [],
         );
         const checks = new Set(
           unconfirmed.flatMap((claim) => (claim.kind === "task" ? [claim.check] : [])),
         );
         return uncached(
           cachedTasks.filter(({ check }) => checks.has(check)),
-          [...new Set(groups.flat())],
+          [...new Set(groups.flatMap(groupFiles))],
           groups,
         );
       },

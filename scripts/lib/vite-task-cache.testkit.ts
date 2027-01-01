@@ -7,6 +7,7 @@ import * as NodeSqlite from "node:sqlite";
 import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
 
 import { TEST_GROUP_RUNNER } from "./cached-tests.ts";
+import { ANY_ORDER_FLAG } from "./test-groups.ts";
 
 /**
  * Where a fixture workspace of a nested `vp run --cache` goes. Vite+'s fspy tracks no path under /dev, such as Linux's
@@ -47,14 +48,16 @@ export const commandKey = (
 ): Buffer => Buffer.concat([text(cwd), kind(0), text(program), texts(args), text(env)]);
 
 /** The key of a test group's pass, whose files are inside the package directory `cwd`. */
-export const testGroupKey = (files: ReadonlyArray<string>, cwd = "", env = "") =>
+export const testGroupKey = (group: ReadonlyArray<string>, cwd = "", env = "") =>
   commandKey(
     cwd,
     "node",
     [
       NodePath.posix.relative(cwd, `scripts/lib/${TEST_GROUP_RUNNER}`),
       "--allow-excluded",
-      ...files.map((file) => `./${NodePath.posix.relative(cwd, file)}`),
+      ...group.map((item) =>
+        item === ANY_ORDER_FLAG ? item : `./${NodePath.posix.relative(cwd, item)}`,
+      ),
       "--",
       "--fsModuleCachePath",
       "node_modules/.vitest-cache",

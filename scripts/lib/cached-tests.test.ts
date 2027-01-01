@@ -34,6 +34,7 @@ import {
   TEST_FILES_MARKER,
 } from "./cached-tests.ts";
 import { readsCheckoutGit } from "./run-cached-test-group.ts";
+import { ANY_ORDER_FLAG } from "./test-groups.ts";
 import { tracedTempDir } from "./vite-task-cache.testkit.ts";
 
 function writeLinuxDurations(serverDir: string, weights: Record<string, number>) {
@@ -946,23 +947,43 @@ describe("cachedTestTasks", () => {
         "apps/server/d.test.ts",
       ];
       // No run of this checkout groups these files so: "c" before "a", and "b" apart from both.
-      const groups = [["apps/web/c.test.ts", "apps/web/a.test.ts"], ["apps/server/d.test.ts"]];
+      const groups = [
+        ["apps/web/c.test.ts", "apps/web/a.test.ts"],
+        ["apps/server/d.test.ts"],
+        [ANY_ORDER_FLAG, "apps/server/d.test.ts"],
+        [ANY_ORDER_FLAG, "apps/web/b.test.ts"],
+      ];
       // A nested Vite+ run gets the request as text.
       const asText = groupTasks(JSON.stringify({ files, groupSize: 5, groups }));
       for (const tasks of [await load({ files, groups }), asText]) {
         expect(
-          tasks.map((task) => [task.cwd, task.command.match(/\.\/[^']+\.test\.ts/g)]).sort(),
+          tasks
+            .map((task) => [
+              task.cwd,
+              task.command.match(/--any-order|\.\/[^']+\.test\.ts/g)?.join(" "),
+            ])
+            .sort(),
         ).toEqual([
-          ["apps/server", ["./d.test.ts"]],
-          ["apps/web", ["./c.test.ts", "./a.test.ts"]],
+          ["apps/server", "--any-order ./d.test.ts"],
+          ["apps/server", "./d.test.ts"],
+          ["apps/web", "--any-order ./b.test.ts"],
+          ["apps/web", "./c.test.ts ./a.test.ts"],
         ]);
       }
       expect(countTestGroups({ files, groupSize: 5, groups }, undefined, "linux")).toEqual({
-        server: 1,
-        other: 1,
+        server: 2,
+        other: 2,
       });
 
-      for (const invalid of ["a", [[]], [[1]], [["apps/web/unrequested.test.ts"]]]) {
+      const unrequested = "apps/web/unrequested.test.ts";
+      for (const invalid of [
+        "a",
+        [[]],
+        [[1]],
+        [[unrequested]],
+        [[ANY_ORDER_FLAG]],
+        [[ANY_ORDER_FLAG, unrequested]],
+      ]) {
         await expect(load({ files, groups: invalid })).rejects.toThrow(
           "Invalid recorded test groups",
         );
@@ -990,6 +1011,7 @@ describe("cachedTestTasks", () => {
         }
       }
       const whole = ["apps/web/b.test.ts", "apps/web/a.test.ts"];
+      const inAnyOrder = [ANY_ORDER_FLAG, "apps/web/a.test.ts"];
       const groups = [
         whole,
         ["apps/web/a.test.ts", "apps/web/deleted.test.ts"],
@@ -997,9 +1019,13 @@ describe("cachedTestTasks", () => {
         ["apps/server/live.test.ts"],
         ["../outside.test.ts"],
         [],
+        inAnyOrder,
+        [ANY_ORDER_FLAG, "apps/web/deleted.test.ts"],
+        [ANY_ORDER_FLAG, "apps/server/live.test.ts"],
       ];
       expect(replayableGroups(groups, ["apps/server/live.test.ts"], directory, "linux")).toEqual([
         whole,
+        inAnyOrder,
       ]);
     } finally {
       await NodeFSP.rm(directory, { recursive: true, force: true });
@@ -1467,6 +1493,7 @@ describe("cachedTestTasks", () => {
         "cached-vitest-options.ts",
         "cached-tests.ts",
         "server-test-durations.ts",
+        "test-groups.ts",
         "sharded-tests.ts",
         "command-line.ts",
         "vitest-discovery-env.ts",

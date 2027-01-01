@@ -253,6 +253,7 @@ before starting another.
 A cached pass is only as good as the inputs Vite+ saw its check read, and a green commit cannot show that a pass should have failed.
 So each machine compares its cached passes with uncached runs every day: the scheduled task [cache-audit.md](../../automations/cache-audit.md) runs `vp run cache:audit` on latest main.
 The comparison runs every check uncached, and again as recorded where a cached pass that still matches did not hold.
+The pass of a changed test in random order is one of its own, so the comparison runs that order again too: the plain run says nothing about it.
 It also edits a file a cached test reads, itself and through a child process, and expects the test to rerun each time.
 
 - A check that fails twice against its cached pass is suspended for that clone: every later run first prints an `ALERT:` line, then runs it uncached.

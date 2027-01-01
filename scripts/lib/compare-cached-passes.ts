@@ -27,6 +27,7 @@ import {
   writeCacheAudit,
 } from "./cache-audit.ts";
 import { holdPartitionLock } from "./staged-test-cache.ts";
+import { groupName } from "./test-groups.ts";
 
 export const CANARY_TEST = "scripts/lib/cache-canary.test.ts";
 /** Git ignores it, so the canary's inputs are no change of the checkout. */
@@ -448,7 +449,7 @@ export const compareCachedPasses = Effect.fn("cacheAudit.compare")(function* <E,
     ...about("cached passes without an uncached result", named("undecided")),
     ...about(
       "checks that did not run to their end",
-      unsettledChecks(evidence).map(({ checks }) => checks.join(", ")),
+      unsettledChecks(evidence).map(({ checks }) => groupName(checks)),
     ),
     ...(unreadable > 0 ? [`${unreadable} cached passes name no test group to compare`] : []),
   ];

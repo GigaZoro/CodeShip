@@ -32,12 +32,13 @@ import {
   runCacheCanary,
   type UncachedAttempt,
 } from "./compare-cached-passes.ts";
+import { ANY_ORDER_FLAG } from "./test-groups.ts";
 
 const NOW = Date.UTC(2026, 11, 31, 12);
 const at = (time: number) => DateTime.formatIso(DateTime.makeUnsafe(time));
 const YESTERDAY = at(NOW - 24 * 60 * 60_000);
 
-const group = (...files: Array<string>): CachedClaim => ({ kind: "tests", files });
+const group = (...items: Array<string>): CachedClaim => ({ kind: "tests", group: items });
 const typecheck: CachedClaim = { kind: "task", check: "packages/a#typecheck" };
 const passed = (...checks: Array<string>): UncachedResult => ({
   checks,
@@ -170,6 +171,31 @@ describe("compareCachedPasses", () => {
       });
       assert.deepStrictEqual(reruns, [[group("a", "b")], [group("a", "b")]]);
       assert.deepStrictEqual(Object.keys(audit.suspended), ["a"]);
+    }),
+  );
+
+  it.effect("runs a pass in random order again as it was, and judges it by those runs alone", () =>
+    Effect.gen(function* () {
+      const anyOrder = group(ANY_ORDER_FLAG, "a");
+      const claims = () =>
+        Effect.succeed({ claims: [group("a", "b"), group("c"), anyOrder], unreadable: 0 });
+      const held = yield* compare({ claims, later: [ran(passed(ANY_ORDER_FLAG, "a"))] });
+      assert.isTrue(held.clean);
+      assert.deepStrictEqual(held.reruns, [[anyOrder]]);
+      assert.strictEqual(held.audit.lastRun?.compared, 3);
+
+      const unseen = yield* compare({ claims });
+      assert.isFalse(unseen.clean);
+      assert.deepStrictEqual(unseen.audit.lastRun?.notes, [
+        "cached passes without an uncached result: --any-order a",
+      ]);
+
+      const wrong = ran(failed([ANY_ORDER_FLAG, "a"], "a"));
+      const contradicted = yield* compare({ claims, later: [wrong, wrong] });
+      assert.deepStrictEqual(contradicted.reruns, [[anyOrder], [anyOrder]]);
+      assert.deepStrictEqual(contradicted.audit.suspended, {
+        a: { since: at(NOW), commit: "0123456789abcdef", record: "--any-order a" },
+      });
     }),
   );
 
