@@ -508,6 +508,15 @@ not download.
 - **A worktree without setup.**
   With no `node_modules` and no `.t3/setup-*` marker, run `T3CODE_PROJECT_ROOT=<main checkout> node scripts/setup-worktree.ts` from the worktree.
   Setup needs the main checkout path before it can write its markers.
+- **A worktree that takes gigabytes.**
+  Worktrees share their packages with the pnpm store through hard links, so one adds about 0.3 GB besides its checkout.
+  pnpm copies a store file instead when its read or run permissions are not those the current `umask` gives, as after an install over SSH under `umask 077`.
+  A file that pnpm adds gets those permissions from the folder it creates it in, `files` itself for a large one, so a store whose folders are private keeps adding files that pnpm copies.
+  On Linux, after the install, setup lets everyone read the more private files and folders of the store that install recorded, unless its own `umask` keeps new files private too.
+  It replaces such a file with a checked copy instead of changing it, because an install may link to the old one and its setup proof records each file's mode.
+  The worktree just installed keeps its copies, and later ones link.
+  On ext filesystems, when it found nothing to open there, it also checks up to 200 packages and warns when most of them are copies.
+  `stat -c %h node_modules/.pnpm/<package>/node_modules/<package>/package.json` prints 1 for a copy on ext4.
 - **Interrupted worktree setup.**
   On Windows, if setup can't verify its private dependency copy, it tries an in-place install and removes the copy when setup finishes, even if the install fails.
   It prints the reason first, because the second install doubles the setup time.

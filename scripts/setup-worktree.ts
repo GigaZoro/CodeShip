@@ -4,6 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 import { isProcessAlive } from "../packages/shared/src/processProbe.ts";
 import {
   PROCESS_START_TIME_TIMEOUT_MS,
@@ -20,6 +21,13 @@ import {
   windowsInstallTargetsSafe,
 } from "./lib/install-worktree-dependencies.ts";
 import {
+  EXT_FILESYSTEM,
+  pnpmInstallRecord,
+  pnpmStoreDir,
+  sampleCopiedPackages,
+  shareStoreFiles,
+} from "./lib/pnpm-store-links.ts";
+import {
   checkWindowsWorktreeFiles,
   removeWindowsDependencyStage,
   WindowsWorktreeInspectionError,
@@ -29,6 +37,7 @@ import {
   cancelSetupSteps,
   setupCheck,
   setupStep,
+  setupStepSignal,
   startSetupHeartbeat,
 } from "./lib/worktree-setup-progress.ts";
 import {
@@ -242,12 +251,16 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     activeInstall?.kill(signal);
   });
 }
-const requireActive = () => {
+/** Ends a cancelled setup, also when the signal arrived during the synchronous work just done. */
+const requireActive = async () => {
+  // Node reads signals once per turn of its event loop, and this turn can be past that point.
+  await NodeTimersPromises.setImmediate();
+  await NodeTimersPromises.setImmediate();
   if (cancelSignal) throw new Error(`Cancelled by ${cancelSignal}.`);
 };
 
 const install = async (cwd: string) => {
-  requireActive();
+  await requireActive();
   // Closed stdin and --yes keep pnpm unattended. The shell also handles Windows vp shims.
   const child = NodeChildProcess.spawn("vp i --frozen-lockfile -- --yes", {
     cwd,
@@ -272,7 +285,7 @@ const install = async (cwd: string) => {
       child.once("error", reject);
       child.once("close", resolve);
     });
-    requireActive();
+    await requireActive();
     if (status !== 0) throw new Error(output.trimEnd().split("\n").slice(-30).join("\n"));
   } finally {
     activeInstall = undefined;
@@ -312,29 +325,55 @@ const linkEnvFiles = async (project: string, rootDevice: bigint) => {
   return links;
 };
 
-const warnAboutStore = () => {
+/** Changes when an install writes its record, which names the store it used. */
+const installRecordStamp = () => {
+  const record = NodeFS.lstatSync(pnpmInstallRecord(worktree), {
+    bigint: true,
+    throwIfNoEntry: false,
+  });
+  return record && setupFileStamp(record);
+};
+
+/** Lets later worktrees link the packages of the store this install used, and says why this one's are copies. */
+const checkStore = async (earlierRecord: string | undefined) => {
   const modules = NodePath.join(worktree, "node_modules");
-  const storeDir: unknown = JSON.parse(
-    NodeFS.readFileSync(NodePath.join(modules, ".modules.yaml"), "utf8"),
-  ).storeDir;
-  if (
-    typeof storeDir === "string" &&
-    NodeFS.statSync(storeDir).dev !== NodeFS.statSync(modules).dev
-  ) {
-    process.stderr.write(
-      [
-        "",
-        "WARNING: the pnpm store is on a different filesystem than this worktree.",
-        `  store:    ${storeDir}`,
-        `  worktree: ${worktree}`,
-        "pnpm cannot hardlink or clone across filesystems, so it copied every package into node_modules.",
-        "Fix: put the store on the worktree's filesystem, for example:",
-        `  pnpm config set store-dir ${JSON.stringify(NodePath.join(NodePath.dirname(worktree), ".pnpm-store"))} --global`,
-        "",
-        "",
-      ].join("\n"),
+  // Settings and the install's own environment choose the store, so only the install's record names it.
+  // An install that had nothing to do, or keeps its modules elsewhere, leaves an earlier one's record.
+  if (installRecordStamp() === earlierRecord) return;
+  const storeDir = pnpmStoreDir(worktree);
+  if (storeDir === undefined) return;
+  const paths = [`  store:    ${storeDir}`, `  worktree: ${worktree}`];
+  const warn = (...lines: string[]) => process.stderr.write(["", ...lines, "", ""].join("\n"));
+  if (NodeFS.statSync(storeDir).dev !== NodeFS.statSync(modules).dev) {
+    warn(
+      "WARNING: the pnpm store is on a different filesystem than this worktree.",
+      ...paths,
+      "pnpm cannot hardlink or clone across filesystems, so it copied every package into node_modules.",
+      "Fix: put the store on the worktree's filesystem, for example:",
+      `  pnpm config set store-dir ${JSON.stringify(NodePath.join(NodePath.dirname(worktree), ".pnpm-store"))} --global`,
     );
+    return;
   }
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Setup runs before workspace dependencies are available.
+  if (process.platform === "linux") {
+    setupStep("Checking the pnpm store");
+    const shared = await shareStoreFiles(storeDir, process.umask(), setupStepSignal());
+    if (shared > 0) {
+      process.stdout.write(
+        `Let everyone read ${shared} private files and folders of the pnpm store ${storeDir}. pnpm copied such files into this worktree and links them into later ones.\n`,
+      );
+      return;
+    }
+  }
+  if (NodeFS.statfsSync(modules).type !== EXT_FILESYSTEM) return;
+  const { sampled, copied } = sampleCopiedPackages(modules);
+  if (copied * 2 > sampled)
+    warn(
+      "WARNING: most of the packages checked in this worktree are copies, not links to the pnpm store.",
+      ...paths,
+      `${copied} of ${sampled} checked packages are copies. If the rest are too, this worktree takes gigabytes of its own.`,
+      `Fix: compare the modes in ${NodePath.join(storeDir, "files")} with umask ${process.umask().toString(8).padStart(4, "0")}, since pnpm copies a file with other read or run permissions than that gives, and check \`pnpm config get package-import-method\`.`,
+    );
 };
 
 const publishDone = (marker: string) => {
@@ -481,7 +520,7 @@ const setup = async () => {
           hasSetupOnlyStatus(priorProof, setupStatus(worktree)) &&
           !(await hasSetupEntry(staging));
       if (sameFiles && canReuse) {
-        requireActive();
+        await requireActive();
         if (previousDone === priorProof.marker) return;
         // A run that stopped after writing the proof left no success marker.
         if (!(await hasSetupDone(doneMarker, priorProof.marker, rootDevice))) {
@@ -509,6 +548,7 @@ const setup = async () => {
     if (isWindows && !canRecordProof && priorProof)
       throw new Error("Existing setup proof could not be verified. Keeping it in place.");
     if (context && priorProof) await NodeFSP.unlink(NodePath.join(context.admin, setupProofName));
+    const earlierRecord = installRecordStamp();
     const installed =
       context &&
       canRecordProof &&
@@ -522,7 +562,7 @@ const setup = async () => {
         deferCleanup,
       ));
     if (!installed) {
-      requireActive();
+      await requireActive();
       if (deferredStage !== undefined)
         process.stderr.write(
           "Attempting an in-place install before removing the dependency stage.\n",
@@ -571,8 +611,14 @@ const setup = async () => {
         links,
       });
     }
-    warnAboutStore();
-    requireActive();
+    // A worktree works without this check, only larger, so one that fails is only reported.
+    await checkStore(earlierRecord).catch(async (error: unknown) => {
+      await requireActive();
+      process.stderr.write(
+        `The pnpm store could not be checked: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    });
+    await requireActive();
     if (!(isWindows && (await hasSetupEntry(doneMarker)))) publishDone(marker);
   } catch (error) {
     if (running && !NodeFS.lstatSync(doneMarker, { throwIfNoEntry: false })) {

@@ -96,6 +96,7 @@ import {
   windowsRemovalPlanName,
   windowsRemovalStage,
 } from "./vcs/worktreeRemoval.ts";
+import { EXT_FILESYSTEM } from "../../../scripts/lib/pnpm-store-links.ts";
 import {
   sealSetupMarkers,
   sealSetupTrees,
@@ -3152,6 +3153,7 @@ describe("owned setup output", () => {
     "a build cache added after setup",
     "a hangup during install",
     "a setup with no time left for its proof",
+    "a pnpm store that setup cannot find",
   ] as const;
   const checkSetups = <E>(
     title: string,
@@ -3262,6 +3264,7 @@ describe("owned setup output", () => {
             "scripts/setup-worktree.ts",
             "scripts/lib/install-worktree-dependencies.ts",
             "scripts/lib/check-error.ts",
+            "scripts/lib/pnpm-store-links.ts",
             "scripts/lib/worktree-setup-progress.ts",
             "scripts/lib/worktree-setup-proof.ts",
             "scripts/lib/worktree-identity.ts",
@@ -3337,6 +3340,8 @@ if (process.env.T3_TEST_CONCURRENT_WORKTREE) {
 
 fs.writeFileSync("node_modules/.pnpm/example/node_modules/example/index.js", "module");
 fs.writeFileSync("node_modules/shared-dependency.js", "other installed module");
+fs.mkdirSync("node_modules/.pnpm/copied@1.0.0/node_modules/copied", { recursive: true });
+fs.writeFileSync("node_modules/.pnpm/copied@1.0.0/node_modules/copied/package.json", "{}");
 
 if (!fs.existsSync("node_modules/example")) {
   const target = ".pnpm/example/node_modules/example";
@@ -3354,8 +3359,10 @@ if (process.env.T3_TEST_STAGE_STREAM && inWindowsStage) {
 // pnpm writes the paths of its records and command shims in full on Windows only.
 const cwd = process.cwd();
 const windows = process.platform === "win32";
-fs.writeFileSync("node_modules/.modules.yaml", JSON.stringify({
-  storeDir: process.env.T3_TEST_VP,
+// Without work, or with another modulesDir, pnpm leaves the record of an earlier install as it is.
+if (!process.env.T3_TEST_KEEP_RECORD) fs.writeFileSync("node_modules/.modules.yaml", JSON.stringify({
+  // A storeDir setting can read a variable that only the install gets.
+  storeDir: process.env.T3CODE_WORKTREE_PATH && process.env.T3_TEST_STORE_DIR,
   virtualStoreDir: windows ? path.join(cwd, "node_modules/.pnpm") : ".pnpm",
 }));
 if (windows) {
@@ -3400,6 +3407,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           const outsidePnpmfile = scenario === "a staged pnpmfile outside the checkout";
           const outsideConfig = NodePath.join(fixturePackageManager, "outside.cjs");
           const installLog = NodePath.join(fixturePackageManager, "install.log");
+          const missingStore = scenario === "a pnpm store that setup cannot find";
           if (outsidePnpmfile) yield* fs.writeFileString(outsideConfig, "preserve");
           const hostEnvEntries = Object.entries(process.env);
           const hostPath =
@@ -3414,8 +3422,12 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             T3_TEST_FAIL_STAGE: failStage ? "1" : "",
             T3_TEST_FAIL_FALLBACK: failFallback ? "1" : "",
             T3_TEST_HANG_INSTALL: "",
+            T3_TEST_KEEP_RECORD: "",
             T3_TEST_VP: fixturePackageManager,
             T3_TEST_STORE: isWindowsHost ? fixturePackageManager : "",
+            T3_TEST_STORE_DIR: missingStore
+              ? NodePath.join(fixturePackageManager, "removed-store")
+              : fixturePackageManager,
             T3CODE_PROJECT_ROOT: repo,
             PATH: fixturePackageManager + NodePath.delimiter + hostPath,
           };
@@ -3425,7 +3437,19 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             }
           ).scripts.find((script) => script.runOnWorktreeCreate)?.command!;
           expect(setupCommand).toBe("node scripts/setup-worktree.ts");
-          const runSetup = (repeat = false, cwd = worktree, attempt?: "interrupt" | "late") =>
+          const attempts = {
+            interrupt: "process.env.T3_TEST_SETUP_PID = String(process.pid);",
+            late: "const now = performance.now.bind(performance); performance.now = () => now() + 25 * 60_000;",
+            // Hangs up right after the store got its last file, before setup waits for anything again.
+            hangup: `const fs = process.getBuiltinModule("node:fs");
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  rename(from, to);
+  if (from.includes("worktree-setup-")) process.kill(process.pid, "SIGHUP");
+};
+process.getBuiltinModule("node:module").syncBuiltinESMExports();`,
+          };
+          const runSetup = (repeat = false, cwd = worktree, attempt?: keyof typeof attempts) =>
             Effect.promise(
               () =>
                 new Promise<{ success: boolean; output: string }>((resolve) => {
@@ -3435,10 +3459,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
                       ? [
                           "--input-type=module",
                           "-e",
-                          (attempt === "interrupt"
-                            ? "process.env.T3_TEST_SETUP_PID = String(process.pid);"
-                            : "const now = performance.now.bind(performance); performance.now = () => now() + 25 * 60_000;") +
-                            ' await import("./scripts/setup-worktree.ts");',
+                          `${attempts[attempt]} await import("./scripts/setup-worktree.ts");`,
                         ]
                       : setupCommand.split(" ").slice(1),
                     {
@@ -3587,6 +3608,48 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             expect(output).toContain("Cancelled by SIGHUP.");
             expect(yield* fs.exists(done)).toBe(false);
           }
+          // Installs under umask 077 filled both stores, so pnpm copies their packages into every worktree.
+          // The main checkout names the store that this install does not use, and links a file of the other.
+          const sharesStore =
+            isLinuxHost &&
+            (scenario === "standard setup only" ||
+              scenario === "a hangup during install" ||
+              scenario === "a dirty install input");
+          const otherStore = NodePath.join(fixturePackageManager, "other-store");
+          const linkedFile = NodePath.join(repo, "node_modules/private");
+          // The store names a file by the SHA-512 of its content.
+          const storedHash = Buffer.from(
+            yield* Effect.promise(() =>
+              crypto.subtle.digest("SHA-512", new TextEncoder().encode("package")),
+            ),
+          ).toString("hex");
+          const storeEntries = (store: string) => {
+            const files = NodePath.join(store, "files");
+            const folder = NodePath.join(files, storedHash.slice(0, 2));
+            return [files, folder, NodePath.join(folder, storedHash.slice(2))] as const;
+          };
+          if (sharesStore) {
+            for (const store of [fixturePackageManager, otherStore]) {
+              const [files, folder, file] = storeEntries(store);
+              yield* fs.makeDirectory(folder, { recursive: true });
+              yield* fs.writeFileString(file, "package", { mode: 0o600 });
+              yield* fs.chmod(folder, 0o700);
+              yield* fs.chmod(files, 0o700);
+            }
+            yield* fs.makeDirectory(NodePath.join(repo, "node_modules"), { recursive: true });
+            yield* fs.writeFileString(
+              NodePath.join(repo, "node_modules/.modules.yaml"),
+              JSON.stringify({ storeDir: otherStore }),
+            );
+            yield* fs.link(storeEntries(fixturePackageManager)[2], linkedFile);
+          }
+          const opensStore = sharesStore && (process.umask() & 0o055) === 0;
+          if (opensStore && scenario === "a hangup during install") {
+            const stopped = yield* runSetup(false, worktree, "hangup");
+            expect(stopped.success, stopped.output).toBe(false);
+            expect(stopped.output).toContain("Cancelled by SIGHUP.");
+            expect(yield* fs.exists(done)).toBe(false);
+          }
           const noProofTime = scenario === "a setup with no time left for its proof";
           const setup = yield* runSetup(false, worktree, noProofTime ? "late" : undefined);
           expect(setup.success, setup.output).toBe(!race && !failFallback && !failStage);
@@ -3599,6 +3662,35 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             expect(setup.output).toContain(
               "The private install cannot be used: pnpm's workspace record names a pnpmfile outside the private copy.",
             );
+          if (sharesStore) {
+            const modesOf = (paths: readonly string[]) =>
+              paths.map((path) => NodeFS.statSync(path).mode & 0o777);
+            expect(modesOf(storeEntries(fixturePackageManager))).toEqual(
+              opensStore ? [0o755, 0o755, 0o644] : [0o700, 0o700, 0o600],
+            );
+            expect(modesOf([...storeEntries(otherStore), linkedFile])).toEqual([
+              0o700, 0o700, 0o600, 0o600,
+            ]);
+            if (opensStore && scenario === "standard setup only")
+              expect(setup.output).toContain(
+                `Let everyone read 3 private files and folders of the pnpm store ${fixturePackageManager}.`,
+              );
+            if (scenario === "a dirty install input") {
+              const [files] = storeEntries(fixturePackageManager);
+              yield* fs.chmod(files, 0o700);
+              env.T3_TEST_KEEP_RECORD = "1";
+              const repeated = yield* runSetup();
+              expect(repeated.success, repeated.output).toBe(true);
+              expect(modesOf([files])).toEqual([0o700]);
+            }
+          }
+          if (
+            scenario === "a build cache added after setup" &&
+            isLinuxHost &&
+            NodeFS.statfsSync(worktree).type === EXT_FILESYSTEM
+          )
+            expect(setup.output).toContain("1 of 1 checked packages are copies");
+          if (missingStore) expect(setup.output).toContain("The pnpm store could not be checked: ");
           // Named steps come only from the running heartbeat, which keeps quiet steps inside the idle limit.
           if (scenario === "standard setup only")
             for (const step of [
@@ -4057,6 +4149,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           }
           const released =
             scenario === "standard setup only" ||
+            missingStore ||
             scenario === "a completed setup with a leftover stage" ||
             expiredCache ||
             scenario === "idle dependencies removed after queueing" ||
