@@ -4526,6 +4526,14 @@ const codexRequest = ({ base }: Sample, input: ReadonlyArray<Block>) => {
   };
 };
 
+/** The body of the first request of `sample`, as `--dry-run` prints it. */
+export const sampleRequest = (sample: Sample, effort: string) => {
+  const messages = buildMessages(sample);
+  return sample.base.codex
+    ? codexRequest(sample, codexMessages(messages))
+    : requestBody(sample, effort, messages);
+};
+
 /** The bridge only accepts serialized data. Model code never receives host objects/functions. */
 export const executeCodex = async (
   code: string,
@@ -5092,6 +5100,55 @@ const decodeBaselineRow = Schema.decodeUnknownEffect(
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const string = { type: "string" } as const;
 
+type CaseSetup = McpToolUseCase["setup"];
+
+/** What `setup` changes in the shared request. Cases that agree on it share one base. */
+const baseOptions = (model: Model, setup: CaseSetup) => ({
+  role: isCodex(model) && setup.role === "native-subagent" ? ("top" as const) : setup.role,
+  deviceAccess: setup.world?.deviceAgentAccess !== false,
+  browserAccess: setup.world?.browserAgentAccess !== false,
+  links: setup.linkedEnvironments === true,
+  windows: setup.platform === "win32",
+  date: setup.date,
+  forge: setup.forge !== false,
+  agentFeedback: setup.world?.agentFeedback ?? "off",
+});
+
+/** The shared request for `setup`, rebuilt from the JSON text of a capture. */
+export const caseBase = (
+  template: string,
+  flags: Pick<typeof Flags.Type, "model" | "effort" | "arm" | "user-instructions">,
+  setup: CaseSetup,
+): Effect.Effect<Base, Schema.SchemaError> => {
+  const { role, windows, date, ...access } = baseOptions(flags.model, setup);
+  const platformTemplate = windows ? onWindows(template) : template;
+  const request = date === undefined ? platformTemplate : onDate(platformTemplate, date);
+  const options = {
+    ...access,
+    model: flags.model,
+    keepUserInstructions: flags["user-instructions"] === "keep",
+    subagent: role === "delegated-child",
+    arm: flags.arm,
+  };
+  if (isCodex(flags.model))
+    return decodeCodexCapture(request).pipe(
+      Effect.map((capture) =>
+        buildCodexBase(capture.request.provider_native, { ...options, effort: flags.effort }),
+      ),
+    );
+  const nativeSubagent = role === "native-subagent";
+  return decodeCapture(request).pipe(
+    Effect.flatMap((capture) => {
+      const built = buildBase(capture.request.provider_native, { ...options, nativeSubagent });
+      return nativeSubagent
+        ? Effect.promise(() =>
+            t3SubagentContext(flags.model, access.deviceAccess, access.browserAccess),
+          ).pipe(Effect.map((subagentContext): Base => ({ ...built, subagentContext })))
+        : Effect.succeed(built);
+    }),
+  );
+};
+
 const main = Effect.gen(function* () {
   const { values } = parseCommandLine({
     options: {
@@ -5263,89 +5320,22 @@ const main = Effect.gen(function* () {
   const template = new TextDecoder().decode(
     templatePath.endsWith(".gz") ? NodeZlib.gunzipSync(templateBytes) : templateBytes,
   );
-  const keepUserInstructions = flags["user-instructions"] === "keep";
-  const baseOptions = (setup: McpToolUseCase["setup"]) => ({
-    role: codex && setup.role === "native-subagent" ? ("top" as const) : setup.role,
-    deviceAccess: setup.world?.deviceAgentAccess !== false,
-    browserAccess: setup.world?.browserAgentAccess !== false,
-    links: setup.linkedEnvironments === true,
-    windows: setup.platform === "win32",
-    date: setup.date,
-    forge: setup.forge !== false,
-    agentFeedback: setup.world?.agentFeedback ?? "off",
-  });
-  const buildFor = ({
-    role,
-    deviceAccess,
-    browserAccess,
-    links,
-    windows,
-    date,
-    forge,
-    agentFeedback,
-  }: ReturnType<typeof baseOptions>): Effect.Effect<Base, Schema.SchemaError> => {
-    const platformTemplate = windows ? onWindows(template) : template;
-    const request = date === undefined ? platformTemplate : onDate(platformTemplate, date);
-    return codex
-      ? decodeCodexCapture(request).pipe(
-          Effect.map((capture) =>
-            buildCodexBase(capture.request.provider_native, {
-              model: flags.model,
-              keepUserInstructions,
-              effort: flags.effort,
-              subagent: role === "delegated-child",
-              links,
-              forge,
-              deviceAccess,
-              browserAccess,
-              agentFeedback,
-              arm: flags.arm,
-            }),
-          ),
-        )
-      : decodeCapture(request).pipe(
-          Effect.flatMap((capture) => {
-            const built = buildBase(capture.request.provider_native, {
-              model: flags.model,
-              keepUserInstructions,
-              subagent: role === "delegated-child",
-              nativeSubagent: role === "native-subagent",
-              links,
-              forge,
-              deviceAccess,
-              browserAccess,
-              agentFeedback,
-              arm: flags.arm,
-            });
-            return role === "native-subagent"
-              ? Effect.promise(() =>
-                  t3SubagentContext(flags.model, deviceAccess, browserAccess),
-                ).pipe(Effect.map((subagentContext): Base => ({ ...built, subagentContext })))
-              : Effect.succeed(built);
-          }),
-        );
-  };
-  const defaults = baseOptions({ role: "top" });
-  const base = yield* buildFor(defaults);
-  const baseKey = (options: typeof defaults) => JSON.stringify(options);
+  const defaults = { role: "top" } as const;
+  const base = yield* caseBase(template, flags, defaults);
+  const baseKey = (setup: CaseSetup) => JSON.stringify(baseOptions(flags.model, setup));
   const bases = new Map<string, Base>([[baseKey(defaults), base]]);
   for (const { setup } of selected) {
-    const options = baseOptions(setup);
-    const key = baseKey(options);
-    if (!bases.has(key)) bases.set(key, yield* buildFor(options));
+    const key = baseKey(setup);
+    if (!bases.has(key)) bases.set(key, yield* caseBase(template, flags, setup));
   }
-  const baseFor = ({ setup }: McpToolUseCase): Base => bases.get(baseKey(baseOptions(setup)))!;
+  const baseFor = ({ setup }: McpToolUseCase): Base => bases.get(baseKey(setup))!;
   const effort = flags.effort ?? base.codex?.reasoning.effort ?? "high";
   if (flags["dry-run"]) {
     // One JSON line per case. Without --case this also checks that every case builds.
     for (const testCase of selected) {
       const sample = makeSample(testCase, baseFor(testCase));
       yield* Effect.scoped(withDevices(sample));
-      const messages = buildMessages(sample);
-      const body = sample.base.codex
-        ? codexRequest(sample, codexMessages(messages))
-        : requestBody(sample, effort, messages);
-      process.stdout.write(`${yield* encodeJson(body)}\n`);
+      process.stdout.write(`${yield* encodeJson(sampleRequest(sample, effort))}\n`);
     }
     return;
   }
