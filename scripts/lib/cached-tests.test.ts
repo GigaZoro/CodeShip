@@ -32,6 +32,7 @@ import {
   RETRIED_TEST_MARKER,
   shareTestSlots,
   TEST_FILES_MARKER,
+  testGroupTask,
 } from "./cached-tests.ts";
 import { readsCheckoutGit } from "./run-cached-test-group.ts";
 import { ANY_ORDER_FLAG } from "./test-groups.ts";
@@ -1863,7 +1864,8 @@ describe("cachedTestTasks", () => {
 
   it("fails a test that needs the one before it in random order, with the command that repeats it", () =>
     withTestPackage("vp test run --passWithNoTests", async (fixture) => {
-      const { write, runGroup } = fixture;
+      const { write, runGroup, runtimeEnv, directory } = fixture;
+      enableWindowsDiagnostics(runtimeEnv, directory);
       const file = "./Ordered $1.test.ts";
       // Vitest colours its report when the run around this one does.
       const plain = ({ status, stdout, stderr }: ReturnType<typeof runGroup>) => ({
@@ -1899,27 +1901,88 @@ describe("cachedTestTasks", () => {
       await write(`pkg/${file}`, needsItsOrder(", { shuffle: false }"));
       const marked = inOrder("--any-order");
       expect(marked.status, marked.output).toBe(0);
+      const ordered = testGroupTask(["pkg/Ordered $1.test.ts"]);
+      const shuffled = testGroupTask(["--any-order", "pkg/Ordered $1.test.ts"]);
+      expect(await windowsAttempts(directory)).toMatchObject([
+        { group: ordered, attempt: 1 },
+        { group: shuffled, attempt: 1 },
+        { group: shuffled, attempt: 1 },
+      ]);
     }));
+
+  function enableWindowsDiagnostics(runtimeEnv: NodeJS.ProcessEnv, directory: string) {
+    runtimeEnv.T3_CI_WINDOWS_JOB_START = String(Date.UTC(2026, 11, 11, 17));
+    runtimeEnv.T3_CI_WINDOWS_OUTLIERS = NodePath.join(directory, "outliers.jsonl");
+  }
+
+  async function windowsAttempts(directory: string) {
+    const records = await NodeFSP.readFile(
+      NodePath.join(directory, "attempts.jsonl"),
+      "utf8",
+    ).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return "";
+      throw error;
+    });
+    return records
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as unknown);
+  }
 
   it("runs a cached group with Windows workflow diagnostics in a minimal checkout", () =>
     withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
-      runtimeEnv.T3_CI_WINDOWS_JOB_START = String(Date.UTC(2026, 11, 11, 17));
-      runtimeEnv.T3_CI_WINDOWS_OUTLIERS = NodePath.join(directory, "outliers.jsonl");
+      enableWindowsDiagnostics(runtimeEnv, directory);
+      await write(
+        "pkg/vite.config.ts",
+        'export default { test: { include: ["Selected.test.ts"] } };',
+      );
       await write("pkg/Selected.test.ts", recordExecution);
+      await write("pkg/Excluded.test.ts", 'throw new Error("never run");');
 
-      const result = runGroup("pkg", "--allow-excluded", "./Selected.test.ts", "--");
+      const result = runGroup(
+        "pkg",
+        "--allow-excluded",
+        "./Selected.test.ts",
+        "./Excluded.test.ts",
+        "--",
+      );
       expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(await executionReceipt(directory, "Selected.test.ts")).toBe("ran");
+      expect(await windowsAttempts(directory)).toEqual([
+        {
+          version: 1,
+          group: testGroupTask(["pkg/Selected.test.ts", "pkg/Excluded.test.ts"]),
+          attempt: 1,
+          selected: 2,
+          discovered: 1,
+          excluded: 1,
+          observed: 1,
+          unstarted: 0,
+          outcome: "passed",
+        },
+      ]);
+    }));
+
+  it("keeps a test group's result when the Windows evidence directory is unavailable", () =>
+    withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
+      enableWindowsDiagnostics(runtimeEnv, NodePath.join(directory, "missing"));
+      await write("pkg/Selected.test.ts", recordExecution);
+      const result = runGroup("pkg", "--require-all", "./Selected.test.ts", "--");
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stderr).toContain("Windows diagnostics could not record test coverage");
       expect(await executionReceipt(directory, "Selected.test.ts")).toBe("ran");
     }));
 
   it("does not tell the tests of a retried group that they are the retry", () =>
     withTestPackage("vp test run", async ({ runtimeEnv, write, runGroup }) => {
       runtimeEnv.T3_TEST_WORKER_RETRY = "1";
+      runtimeEnv.T3_TEST_WORKER_RETRY_GROUP = testGroupTask(["pkg/Selected.test.ts"]);
       await write(
         "pkg/Selected.test.ts",
         `import { expect, it } from "vite-plus/test";
         it("starts another runner", () => {
           expect(process.env.T3_TEST_WORKER_RETRY).toBeUndefined();
+          expect(process.env.T3_TEST_WORKER_RETRY_GROUP).toBeUndefined();
         });`,
       );
 
@@ -1992,7 +2055,11 @@ describe("cachedTestTasks", () => {
     ({ mode, inWindowsJob, late }) =>
       withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
         const receipt = NodePath.join(directory, "receipt.txt");
-        if (inWindowsJob) runtimeEnv.T3_CI_WINDOWS_RECEIPT = receipt;
+        if (inWindowsJob) {
+          runtimeEnv.T3_CI_WINDOWS_RECEIPT = receipt;
+          runtimeEnv.T3_TEST_WORKER_RETRY_GROUP = testGroupTask(["pkg/Unrelated.test.ts"]);
+          enableWindowsDiagnostics(runtimeEnv, directory);
+        }
         await write("pkg/vite.config.ts", lateStart(late, 1));
         await writeLateFiles(write);
 
@@ -2000,6 +2067,35 @@ describe("cachedTestTasks", () => {
         expect(result.status, result.stdout + result.stderr).toBe(0);
         // The file that did start is not run twice.
         expect(await startedFiles(directory)).toEqual(lateFiles);
+        const files = lateFiles.map((file) => NodePath.posix.join("pkg", file));
+        if (inWindowsJob) {
+          const attempts = await windowsAttempts(directory);
+          const group = testGroupTask(files);
+          expect(attempts).toEqual([
+            {
+              version: 1,
+              group,
+              attempt: 1,
+              selected: 3,
+              discovered: 3,
+              excluded: 0,
+              observed: 1,
+              unstarted: 2,
+              outcome: "worker-start-failed",
+            },
+            {
+              version: 1,
+              group,
+              attempt: 2,
+              selected: 2,
+              discovered: 2,
+              excluded: 0,
+              observed: 2,
+              unstarted: 0,
+              outcome: "passed",
+            },
+          ]);
+        }
         const markers = (marker: string) =>
           result.stdout.split(/\r?\n/).flatMap((line) => {
             const [before, payload] = line.split(marker);
@@ -2016,7 +2112,9 @@ describe("cachedTestTasks", () => {
                 { "pkg/Prompt.test.ts": "passed" },
               ],
         );
-        expect(reachedEnd(result)).toBe(mode.length > 0);
+        expect(markers(GROUP_TIME_MARKER)).toEqual(
+          mode.length === 0 ? [] : [{ files, ms: expect.any(Number) }],
+        );
         expect(result.stdout.split(/\r?\n/)).not.toContain("undefined");
         const observed = await NodeFSP.readFile(receipt, "utf8").catch(() => "");
         expect(
@@ -2047,7 +2145,8 @@ describe("cachedTestTasks", () => {
   );
 
   it("keeps the random order of a file that runs again", () =>
-    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+    withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
+      enableWindowsDiagnostics(runtimeEnv, directory);
       await write("pkg/vite.config.ts", lateStart("{}", 1));
       await write("pkg/runs.txt", "");
       const file = "./Late1.test.ts";
@@ -2058,10 +2157,36 @@ describe("cachedTestTasks", () => {
       expect(result.stdout).toContain(`${RETRIED_TEST_MARKER}"pkg/Late1.test.ts"`);
       expect(result.stdout + result.stderr).toContain("needs it open");
       expect(await groupRuns(directory)).toBe(2);
+      const group = testGroupTask(["--any-order", "pkg/Late1.test.ts"]);
+      expect(await windowsAttempts(directory)).toMatchObject([
+        { group, attempt: 1, outcome: "worker-start-failed" },
+        { group, attempt: 2, outcome: "failed" },
+      ]);
+      expect(reachedEnd(result)).toBe(true);
+    }));
+
+  it("rejects a retry that exits with zero before confirming completion", () =>
+    withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
+      enableWindowsDiagnostics(runtimeEnv, directory);
+      const receipt = NodePath.join(directory, "receipt.txt");
+      runtimeEnv.T3_CI_WINDOWS_RECEIPT = receipt;
+      await write("receipt.txt", "");
+      await write("pkg/vite.config.ts", lateStart("{}", 1) + "\nif (runs === 1) process.exit(0);");
+      await writeLateFiles(write);
+
+      const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
+      expect(await groupRuns(directory)).toBe(2);
+      expect(await startedFiles(directory)).toEqual(["./Prompt.test.ts"]);
+      expect(reachedEnd(result)).toBe(false);
+      expect(await NodeFSP.readFile(receipt, "utf8")).toBe("");
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("The second run exited without confirming completion.");
+      expect(result.stdout).not.toContain(TEST_FILES_MARKER);
     }));
 
   it("runs an unstarted file no more than twice", () =>
-    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+    withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
+      enableWindowsDiagnostics(runtimeEnv, directory);
       await write("pkg/vite.config.ts", lateStart("{}", 3));
       await writeLateFiles(write);
 
@@ -2070,6 +2195,11 @@ describe("cachedTestTasks", () => {
       expect(result.stdout).toContain(RETRIED_TEST_MARKER);
       expect(reachedEnd(result)).toBe(false);
       expect(await groupRuns(directory)).toBe(2);
+      const group = testGroupTask(lateFiles.map((file) => NodePath.posix.join("pkg", file)));
+      expect(await windowsAttempts(directory)).toMatchObject([
+        { group, attempt: 1, unstarted: 2, outcome: "worker-start-failed" },
+        { group, attempt: 2, unstarted: 2, outcome: "worker-start-failed" },
+      ]);
     }));
 
   it.each([
@@ -2157,7 +2287,8 @@ describe("cachedTestTasks", () => {
     }));
 
   it("runs no file again when the package config leaves out a file that has to run", () =>
-    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+    withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
+      enableWindowsDiagnostics(runtimeEnv, directory);
       await write("pkg/vite.config.ts", lateStart("{}", 1));
       await writeLateFiles(write);
       await write("pkg/Extra.test.ts", recordExecution);
@@ -2167,6 +2298,9 @@ describe("cachedTestTasks", () => {
       expect(result.stderr).toContain("Vitest did not discover: pkg/Extra.test.ts");
       expect(result.stdout).not.toContain(RETRIED_TEST_MARKER);
       expect(await groupRuns(directory)).toBe(1);
+      expect(await windowsAttempts(directory)).toMatchObject([
+        { selected: 4, discovered: 3, excluded: 0, unstarted: 2, outcome: "failed" },
+      ]);
     }));
 
   it("runs no file again when a test of its group failed", () =>
@@ -2708,10 +2842,24 @@ it("receives none of them", () => {
       expect(
         JSON.parse(await NodeFSP.readFile(first.T3_CI_WINDOWS_OUTLIERS, "utf8")),
       ).toMatchObject({ file: "slow.test.ts", name: "slow", failed: false, timeoutMs: 4_000 });
+      const report = NodePath.join(directory, "node_modules");
+      const attempts = await windowsAttempts(report);
+      expect(attempts).toMatchObject([
+        {
+          version: 1,
+          attempt: 1,
+          selected: 1,
+          discovered: 1,
+          excluded: 0,
+          observed: 1,
+          outcome: "passed",
+        },
+      ]);
 
       const second = job("second", Date.UTC(2026, 11, 12, 17));
       expect(await runChanged(["slow.test.ts"], second)).toBe(0);
       expect(await hits()).toBe(1);
+      expect(await windowsAttempts(report)).toEqual(attempts);
     }));
 
   it("never caches failures", () =>

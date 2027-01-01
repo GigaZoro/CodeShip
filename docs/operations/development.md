@@ -221,9 +221,10 @@ CI runs the `apps/server` suite on Windows too, as eight duration-balanced `Test
 shards. To reproduce one locally on Windows, run `vp test run --shard N/8` from `apps/server`. In a
 fork, [windows-check-fork.yml](../../.github/workflows/windows-check-fork.yml) runs `check:changed`
 on Windows for every push to `main`, because the push gate runs it only on the machine that pushes.
-`check:changed` runs only the tests a change selects, so
-[windows-suite-fork.yml](../../.github/workflows/windows-suite-fork.yml) also runs every package's
-tests on Windows after each push to `main`, which catches a test that a landing left red there.
+`check:changed` runs only the tests a change selects. Each push to `main` also requests the full
+[Windows suite](../../.github/workflows/windows-suite-fork.yml) to catch failures outside that selection.
+The current suite finishes while GitHub keeps only the newest waiting run for the same branch.
+That run covers the combined changes, so an intermediate commit can have no suite result of its own.
 The suite uses the same temp folder depth as the landing check so both expose overlong Windows paths.
 Its Upgrade under load job is the only run of the test that updates and crashes a real server mid-turn.
 Its Scripts job also checks that related chats can release and resume a shared checkout.

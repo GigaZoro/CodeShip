@@ -26,11 +26,17 @@ import {
   RETRIED_TEST_MARKER,
   TEST_FILES_MARKER,
   TEST_GROUP_PREFIX,
+  testGroupTask,
   type TestFileResult,
 } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
 import { ANY_ORDER_FLAG, invalidGroup } from "./test-groups.ts";
-import { SLOW_TEST_TIMEOUT_RATIO, testDurationOutlier } from "./windows-stall.ts";
+import {
+  isWindowsTestGroup,
+  SLOW_TEST_TIMEOUT_RATIO,
+  testDurationOutlier,
+  WINDOWS_ATTEMPTS_FILE,
+} from "./windows-stall.ts";
 import { formatTestFailureMarker } from "../../.github/scripts/check-test-failures.cjs";
 
 export const SLOW_TEST_MARKER = "__T3_SLOW_TEST__=";
@@ -688,11 +694,15 @@ async function runCachedTestGroup(args: string[]) {
   const slowTests = new Map<string, SlowPassingTest>();
   const outliersPath = checkChanged ? process.env.T3_CI_WINDOWS_OUTLIERS : undefined;
   const jobStarted = Number(process.env.T3_CI_WINDOWS_JOB_START);
-  // The descriptor on which a retry tells the run that started it that it reached its end. Read once and dropped, so
-  // a runner that a retried test starts is not taken for a retry too.
+  // The completion pipe and original group key belong only to this retry. A test can start another runner.
   const retryEnd = process.env.T3_TEST_WORKER_RETRY;
+  const retryGroup = process.env.T3_TEST_WORKER_RETRY_GROUP;
   const isRetry = Boolean(retryEnd);
   delete process.env.T3_TEST_WORKER_RETRY;
+  delete process.env.T3_TEST_WORKER_RETRY_GROUP;
+  const observedFiles = new Set<string>();
+  let discoveredFiles: number | undefined;
+  let unstartedCount = 0;
   let outlierWriteFailed = false;
   let ambiguousModule: string | undefined;
   let undiscovered: Array<string> = [];
@@ -701,6 +711,39 @@ async function runCachedTestGroup(args: string[]) {
   let cutShort = true;
   const member = (file: string) => requested.has(NodePath.resolve(file));
   const checkoutPath = (file: string) => relativeTestPath(checkout, NodePath.resolve(file));
+  const groupFiles = checkChanged && !isRetry ? [...requested].map(checkoutPath) : [];
+  if (anyOrder) groupFiles.unshift(ANY_ORDER_FLAG);
+  const windowsGroup = outliersPath && (isRetry ? retryGroup : testGroupTask(groupFiles));
+  // A retry starts a fresh process for just the files that could not start. Save its parent's
+  // evidence first, before a successful retry can change the group's final result.
+  function recordWindowsAttempt() {
+    if (!outliersPath || !isWindowsTestGroup(windowsGroup)) return;
+    const attempt = {
+      version: 1,
+      group: windowsGroup,
+      attempt: isRetry ? 2 : 1,
+      selected: requested.size,
+      discovered: discoveredFiles ?? 0,
+      excluded:
+        discoveredFiles === undefined ? 0 : requested.size - discoveredFiles - undiscovered.length,
+      observed: observedFiles.size,
+      unstarted: unstartedCount,
+      outcome:
+        unstartedCount > 0 && !undiscovered.length
+          ? "worker-start-failed"
+          : completed && !undiscovered.length && !process.exitCode
+            ? "passed"
+            : "failed",
+    };
+    try {
+      NodeFS.appendFileSync(
+        NodePath.join(NodePath.dirname(outliersPath), WINDOWS_ATTEMPTS_FILE),
+        JSON.stringify(attempt) + "\n",
+      );
+    } catch {
+      process.stderr.write("Windows diagnostics could not record test coverage.\n");
+    }
+  }
   // The second run names its files as it starts, so the summary has them only if it ran and however it ends.
   if (isRetry) {
     for (const file of files) {
@@ -742,6 +785,15 @@ async function runCachedTestGroup(args: string[]) {
     if (state === "failed") reportFailure(test.module, test.fullName);
     const diagnostic = test.diagnostic();
     const timeoutMs = effectiveTestTimeoutMs(test.options.timeout, test.project.config.testTimeout);
+    if (
+      outliersPath &&
+      (state === "passed" || state === "failed") &&
+      Number.isFinite(diagnostic?.startTime) &&
+      Number.isFinite(diagnostic?.duration) &&
+      Number.isFinite(jobStarted)
+    ) {
+      observedFiles.add(NodePath.resolve(test.module.moduleId));
+    }
     if (outliersPath && !outlierWriteFailed) {
       const outlier = testDurationOutlier(
         {
@@ -824,6 +876,7 @@ async function runCachedTestGroup(args: string[]) {
         return false;
       });
       const extra = [...found].filter((file) => !requested.has(file));
+      discoveredFiles = found.size - extra.length;
       if (extra.length)
         throw new Error("Unexpected test files in cache group: " + extra.join(", "));
     },
@@ -861,20 +914,23 @@ async function runCachedTestGroup(args: string[]) {
         (scheduled.length > 0 || allowExcluded) &&
         scheduled.every((spec) => finished.has(identity(spec)));
       if (
-        startErrors.length > 0 &&
+        (startErrors.length > 0 || (isRetry && outliersPath && errors.length > 0)) &&
         ambiguousModule === undefined &&
         !_modules.some(
           (module) =>
             module.errors().length > 0 || [...module.children.allTests("failed")].length > 0,
         )
       ) {
-        retryFiles = unstartedTestFiles(
+        // On a retry Vitest reports startup errors directly. Record them without scheduling a third run.
+        const unstarted = unstartedTestFiles(
           files,
           scheduled.filter((spec) => !finished.has(identity(spec))),
           collected,
           [...startErrors, ...errors],
           reason,
         );
+        unstartedCount = unstarted.length;
+        if (!isRetry) retryFiles = unstarted;
       }
       if (checkChanged && slowTests.size > 0) {
         process.stdout.write("\n");
@@ -923,7 +979,7 @@ async function runCachedTestGroup(args: string[]) {
           },
         ],
       },
-    );
+    ).finally(recordWindowsAttempt);
     if (retryFiles.length > 0 && undiscovered.length === 0 && !process.exitCode) {
       await context.close();
       process.stderr.write(`Never started in time: retrying ${retryFiles.join(", ")} once\n`);
@@ -933,12 +989,16 @@ async function runCachedTestGroup(args: string[]) {
         {
           stdio: ["inherit", "inherit", "inherit", "pipe"],
           timeout: 15 * 60_000,
-          env: { ...process.env, T3_TEST_WORKER_RETRY: "3" },
+          env: {
+            ...process.env,
+            T3_TEST_WORKER_RETRY: "3",
+            ...(windowsGroup ? { T3_TEST_WORKER_RETRY_GROUP: windowsGroup } : {}),
+          },
         },
       );
       // Its exit code alone also comes from a retry that was stopped, or on Windows from one that was killed.
-      cutShort = !retry.output?.[3]?.length;
-      if (retry.status === 0) {
+      cutShort = retry.output?.[3]?.toString() !== "end";
+      if (retry.status === 0 && !cutShort) {
         const receipt = process.env.T3_CI_WINDOWS_RECEIPT;
         if (receipt) {
           for (const name of retryFiles.map(checkoutPath)) {
@@ -952,6 +1012,8 @@ async function runCachedTestGroup(args: string[]) {
         completed = true;
       } else {
         if (retry.error) process.stderr.write(`The second run failed: ${retry.error.message}\n`);
+        else if (retry.status === 0)
+          process.stderr.write("The second run exited without confirming completion.\n");
         process.exitCode = 1;
       }
     } else if (startErrors.length > 0) {
@@ -983,10 +1045,8 @@ async function runCachedTestGroup(args: string[]) {
         cleanupGroupTmp?.();
         if (isRetry && !cutShort) NodeFS.writeSync(Number(retryEnd), "end");
         if (checkChanged && !isRetry && !cutShort) {
-          const files = [...requested].map((file) => relativeTestPath(checkout, file));
-          if (anyOrder) files.unshift(ANY_ORDER_FLAG);
           process.stdout.write(
-            `\n${GROUP_TIME_MARKER}${JSON.stringify({ files, ms: Math.round(process.uptime() * 1000) })}\n`,
+            `\n${GROUP_TIME_MARKER}${JSON.stringify({ files: groupFiles, ms: Math.round(process.uptime() * 1000) })}\n`,
           );
         }
       }
