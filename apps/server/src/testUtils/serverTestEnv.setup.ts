@@ -15,6 +15,8 @@ for (const name of ["T3CODE_HOME", "T3_BOOT_SERVICE_UNIT", SERVICE_LAUNCHER_CONT
 
 // A test that replaces the config provider passes TEST_MACHINE_SEATS itself.
 process.env.T3CODE_MACHINE_IMPLEMENTATION_SLOTS = TEST_MACHINE_SEATS;
+// Opening a database records the commit of ~/.agents, which differs per developer and hour.
+process.env.AGENT_CONFIG_SHA = "0".repeat(40);
 
 silenceFileWatches();
 beforeEach(({ signal }) => {

@@ -19,8 +19,9 @@ async function revision(root: string, override: string | undefined) {
   try {
     const { stdout } = await exec(
       "git",
-      ["--git-dir", NodePath.join(root, ".git"), "rev-parse", "--verify", "HEAD"],
-      { timeout: 1000, maxBuffer: GIT_OUTPUT_MAX_BYTES },
+      ["--git-dir", ".git", "rev-parse", "--verify", "HEAD"],
+      // With --git-dir Git takes its own folder for the work tree. A joined path would repeat a relative HOME.
+      { cwd: root, timeout: 1000, maxBuffer: GIT_OUTPUT_MAX_BYTES },
     );
     return sha(stdout.trim());
   } catch {

@@ -97,6 +97,9 @@ const { projects: _rootTestProjects, ...baseTestConfig } = baseConfig.test ?? {}
 export default mergeConfig(
   { resolve: baseConfig.resolve, test: baseTestConfig },
   defineConfig({
+    // Without it, a server in a test would ask Git for its build and make every test that opens a
+    // database depend on HEAD.
+    define: { __T3CODE_BUILD_PROVENANCE__: JSON.stringify(buildProvenance) },
     run: {
       tasks: {
         build: {
