@@ -456,6 +456,18 @@ describe("judgeClaim", () => {
       { verdict: "contradicted", checks: ["a"] },
     ],
     [
+      "contradicts the file whose random order failed once by name and once without one",
+      group(ANY_ORDER_FLAG, "a"),
+      [[passed("a")], [failed([ANY_ORDER_FLAG, "a"], "a")], [failed([ANY_ORDER_FLAG, "a"])]],
+      { verdict: "contradicted", checks: ["a"] },
+    ],
+    [
+      "still suspects a group whose nameless failure may be another file's than the one it named",
+      pair,
+      [[passed("a"), failed(["b"], "b")], [failed(["a", "b"])]],
+      { verdict: "suspected" },
+    ],
+    [
       "counts no run that was stopped as a failure",
       typecheck,
       [[failed(["p#typecheck"])], [unsettled("p#typecheck")]],

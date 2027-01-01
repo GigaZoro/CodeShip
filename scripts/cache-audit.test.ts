@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as DateTime from "effect/DateTime";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
+import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-limits.cjs";
 import {
   auditFile,
   type CacheAudit,
@@ -24,7 +25,7 @@ let directory: string;
 
 beforeEach(() => {
   root = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cache-audit-")));
-  NodeChildProcess.execFileSync("git", ["init", "-q", root]);
+  NodeChildProcess.execFileSync("git", ["init", "-q", root], { maxBuffer: GIT_OUTPUT_MAX_BYTES });
   directory = NodePath.join(root, ".git", "t3-check-changed");
 });
 afterEach(() => NodeFS.rmSync(root, { recursive: true, force: true }));

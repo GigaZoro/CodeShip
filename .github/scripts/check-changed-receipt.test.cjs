@@ -16,6 +16,7 @@ const {
   sweepStaleTempDirs,
   workingTree,
 } = require("./check-changed-receipt.cjs");
+const { GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 const { LEASE_REF, TURN_ENV } = require("./landing-turn.cjs");
 const { auditDirectory, newAudit, writeCacheAudit } = require("../../scripts/lib/cache-audit.ts");
 const { tryAcquire } = require("./landing-turn.api.testkit.cjs");
@@ -502,6 +503,7 @@ test("a failed tree goes after 14 days, and the oldest go beyond 200", () =>
     const commit = git("rev-parse", again);
     execFileSync("git", ["update-ref", "--stdin"], {
       cwd: work,
+      maxBuffer: GIT_OUTPUT_MAX_BYTES,
       input: Array.from(
         { length: 199 },
         (_, index) =>

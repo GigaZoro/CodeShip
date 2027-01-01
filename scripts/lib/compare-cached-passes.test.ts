@@ -12,6 +12,7 @@ import {
   auditFile,
   type CacheAudit,
   type CachedClaim,
+  contradictedTitle,
   MISSED_EDITS_TITLE,
   readCacheAudit,
   startCacheAudit,
@@ -196,6 +197,27 @@ describe("compareCachedPasses", () => {
       assert.deepStrictEqual(contradicted.audit.suspended, {
         a: { since: at(NOW), commit: "0123456789abcdef", record: "--any-order a" },
       });
+    }),
+  );
+
+  const byName = failed([ANY_ORDER_FLAG, "a"], "a");
+  const nameless = failed([ANY_ORDER_FLAG, "a"]);
+  it.effect.each([
+    { order: "by name and then without one", later: [ran(byName), ran(nameless)] },
+    { order: "without a name and then by it", later: [ran(nameless), ran(byName)] },
+  ])("holds both failures of a pass in random order against its file: $order", ({ later }) =>
+    Effect.gen(function* () {
+      const { clean, audit, output } = yield* compare({
+        claims: () => Effect.succeed({ claims: [group(ANY_ORDER_FLAG, "a")], unreadable: 0 }),
+        later,
+      });
+      const contradicted = { since: at(NOW), commit: "0123456789abcdef", record: "--any-order a" };
+      assert.isFalse(clean);
+      assert.deepStrictEqual(audit.suspended, { a: contradicted });
+      assert.deepStrictEqual(audit.unfiled, { [contradictedTitle("a")]: contradicted });
+      assert.notStrictEqual(audit.epoch, "one");
+      assert.strictEqual(audit.cleanAt, YESTERDAY);
+      assert.include(output, "ALERT: a failed twice uncached, but its cached pass still matched");
     }),
   );
 
@@ -506,7 +528,8 @@ describe("runCacheCanary", () => {
         if (outcome === "passed") passes.add(key);
         const failed = outcome === "failed" ? failing : [];
         const output = failed.map((channel) => `expected '${inputs.get(channel)}'`).join();
-        return after({ outcome, failed: failed.map(failure), output }, index++);
+        const run = { outcome, interrupted: false, failed: failed.map(failure), output } as const;
+        return after(run, index++);
       }),
     );
   };
@@ -541,7 +564,7 @@ describe("runCacheCanary", () => {
           const outcome = outcomes[index++];
           return outcome === undefined
             ? Effect.fail("no space left")
-            : Effect.succeed({ outcome, failed: [], output: "" });
+            : Effect.succeed({ outcome, interrupted: false, failed: [], output: "" });
         }),
       );
       assert.deepStrictEqual(result, {
@@ -551,7 +574,20 @@ describe("runCacheCanary", () => {
     }),
   );
 
-  const NOT_RUN: CanaryRun = { outcome: undefined, failed: [], output: "" };
+  /** That run had an attempt which was stopped once it had failed. */
+  const stoppedAt = (stopped: number) => (run: CanaryRun, index: number) => ({
+    ...run,
+    interrupted: index === stopped,
+  });
+
+  it.effect("keeps an edit it saw missed by a run whose first attempt was stopped", () =>
+    Effect.gen(function* () {
+      const result = yield* cacheThat(["direct"], stoppedAt(3));
+      assert.deepStrictEqual(result, { missedEdits: ["child"] });
+    }),
+  );
+
+  const NOT_RUN: CanaryRun = { outcome: undefined, interrupted: false, failed: [], output: "" };
   it.effect.each<[string, (run: CanaryRun, index: number) => CanaryRun, string]>([
     [
       "does not run before any edit",
@@ -592,6 +628,21 @@ describe("runCacheCanary", () => {
       "passes in spite of an edit that reran it",
       (run, index) => (index === 3 ? { ...NOT_RUN, outcome: "passed" } : run),
       "after its child input was edited, the canary test passed",
+    ],
+    [
+      "passes before any edit, after an attempt that was stopped once it had failed",
+      stoppedAt(0),
+      "the canary test was stopped after a failure before any edit",
+    ],
+    [
+      "is replayed after an unrelated edit, but only once an attempt had run and was stopped",
+      stoppedAt(1),
+      "an unrelated edit reran the canary test",
+    ],
+    [
+      "fails as it should after an attempt that was stopped once it had failed",
+      stoppedAt(3),
+      "after its child input was edited, the canary test was stopped after a failure",
     ],
   ])("proves nothing with a test that %s", ([, after, reason]) =>
     Effect.gen(function* () {

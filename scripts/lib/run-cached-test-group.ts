@@ -29,7 +29,7 @@ import {
   type TestFileResult,
 } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
-import { ANY_ORDER_FLAG } from "./test-groups.ts";
+import { ANY_ORDER_FLAG, invalidGroup } from "./test-groups.ts";
 import { SLOW_TEST_TIMEOUT_RATIO, testDurationOutlier } from "./windows-stall.ts";
 import { formatTestFailureMarker } from "../../.github/scripts/check-test-failures.cjs";
 
@@ -614,10 +614,8 @@ async function runCachedTestGroup(args: string[]) {
     cli.parse([process.execPath, "vitest", "run", "--help"], { run: false });
     return;
   }
-  const invalid = files.find((file) => file.startsWith("-"));
-  if (invalid) throw new Error("Unknown option " + invalid);
-  if (!files.length) throw new Error("A cached test group requires at least one test file");
-  if (anyOrder && files.length > 1) throw new Error(`${ANY_ORDER_FLAG} takes one test file`);
+  const invalid = invalidGroup(anyOrder ? [ANY_ORDER_FLAG, ...files] : files);
+  if (invalid !== undefined) throw new Error(invalid);
   const requested = new Set(files.map((file) => NodePath.resolve(file)));
   validateNestedVitestOptions(packageArgs, cli);
   const { args: filters, options } = cli.parse(

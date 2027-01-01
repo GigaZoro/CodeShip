@@ -78,10 +78,27 @@ describe("recordedGroups", () => {
           // Each of these ran its file in a way the comparison would not repeat.
           commandKey("", "node", [runner, "./a.test.ts", "--"]),
           commandKey("", "node", [runner, mode, "--another-way", "./a.test.ts", "--"]),
+          commandKey("", "node", [runner, mode, "--another=way.test.ts", "./a.test.ts", "--"]),
+          commandKey("scripts", "node", [
+            runner,
+            mode,
+            "./a.test.ts",
+            "--another=way.test.ts",
+            "--",
+          ]),
+          commandKey("", "node", [
+            runner,
+            mode,
+            ANY_ORDER_FLAG,
+            "./a.test.ts",
+            "./b.test.ts",
+            "--",
+          ]),
+          commandKey("", "node", [runner, mode, "./a.test.ts", ANY_ORDER_FLAG, "--"]),
           commandKey("", "node", [runner, "--require-all", `${EDITED_TEST}./a.test.ts`, "--"]),
         ].map((key) => ({ key, value: "a pass" })),
       );
-      assert.deepStrictEqual(recordedGroups(cache), { groups: [], unreadable: 10 });
+      assert.deepStrictEqual(recordedGroups(cache), { groups: [], unreadable: 14 });
     }).pipe(Effect.scoped),
   );
 

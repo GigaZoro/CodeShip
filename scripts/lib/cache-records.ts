@@ -8,7 +8,7 @@ import * as Schema from "effect/Schema";
 
 import { ALLOW_EXCLUDED_FLAG, isTestFile, TEST_GROUP_RUNNER } from "./cached-tests.ts";
 import { cacheVersions, databaseName, seedVersion } from "./staged-test-cache.ts";
-import { ANY_ORDER_FLAG, groupFiles } from "./test-groups.ts";
+import { ANY_ORDER_FLAG, groupFiles, invalidGroup } from "./test-groups.ts";
 
 /**
  * Where a checkout keeps the type check, knip and license passes that check:changed may replay in this epoch of the
@@ -124,13 +124,12 @@ function keyGroup(key: unknown) {
   const end = args.indexOf("--");
   if (runner === -1 || end === -1) return undefined;
   const [mode, ...named] = args.slice(runner + 1, end);
+  // Before the paths are joined: an option beside a folder's name reads as a file in it.
+  if (mode !== ALLOW_EXCLUDED_FLAG || invalidGroup(named) !== undefined) return undefined;
   const group = named.map((item) =>
     item === ANY_ORDER_FLAG ? item : NodePath.posix.join(cwd, item),
   );
-  const files = groupFiles(group);
-  return mode === ALLOW_EXCLUDED_FLAG && files.length > 0 && files.every(isTestFile)
-    ? group
-    : undefined;
+  return groupFiles(group).every(isTestFile) ? group : undefined;
 }
 
 /** Whether the cache holds records at all. One whose tables this module does not know throws. */

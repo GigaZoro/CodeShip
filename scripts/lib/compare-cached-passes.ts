@@ -144,6 +144,8 @@ export const recoverCacheAudit = Effect.fn("cacheAudit.recover")(function* (
 export interface CanaryRun {
   /** What the task runner's summary says of the canary test; undefined when it names no end of it. */
   readonly outcome: "passed" | "replayed" | "failed" | undefined;
+  /** Whether an attempt was stopped after it named a failure, which the outcome of a later one does not answer for. */
+  readonly interrupted: boolean;
   /** The full names of the tests that failed. */
   readonly failed: ReadonlyArray<string>;
   readonly output: string;
@@ -208,9 +210,17 @@ export const canaryInputs = Effect.fn("cacheAudit.canaryInputs")(function* (root
 /** Short enough that Vitest prints it whole in the failure of the test that read it. */
 const canaryToken = () => NodeCrypto.randomUUID().slice(0, 8);
 
+const endingOf = ({ outcome, interrupted }: CanaryRun) =>
+  interrupted ? "was stopped after a failure" : (outcome ?? "did not run to its end");
+
 /** Whether this run failed in the test that reads the edited input, and because of what the edit wrote there. */
-const readEdit = ({ outcome, failed, output }: CanaryRun, channel: string, token: string) =>
+const readEdit = (
+  { outcome, interrupted, failed, output }: CanaryRun,
+  channel: string,
+  token: string,
+) =>
   outcome === "failed" &&
+  !interrupted &&
   failed.join() === `${CANARY_SUITE} > ${canaryTitle(channel)}` &&
   output.includes(token);
 
@@ -226,13 +236,15 @@ export const runCacheCanary = Effect.fn("cacheAudit.canary")(function* <EditErro
   for (const channel of CANARY_CHANNELS) yield* edit(channel, "pass");
   yield* edit(CANARY_UNRELATED, "before");
   const recorded = yield* run;
-  if (recorded.outcome !== "passed") {
-    const ended = recorded.outcome ?? "did not run to its end";
-    return { missedEdits: [], inconclusive: `the canary test ${ended} before any edit` };
+  if (recorded.outcome !== "passed" || recorded.interrupted) {
+    return {
+      missedEdits: [],
+      inconclusive: `the canary test ${endingOf(recorded)} before any edit`,
+    };
   }
   yield* edit(CANARY_UNRELATED, "after");
   const control = yield* run;
-  if (control.outcome !== "replayed") {
+  if (control.outcome !== "replayed" || control.interrupted) {
     return { missedEdits: [], inconclusive: "an unrelated edit reran the canary test" };
   }
   const missedEdits: Array<string> = [];
@@ -244,9 +256,9 @@ export const runCacheCanary = Effect.fn("cacheAudit.canary")(function* <EditErro
     if (edited.outcome === "replayed") missedEdits.push(channel);
     else if (!readEdit(edited, channel, token)) {
       const ended =
-        edited.outcome === "failed"
+        edited.outcome === "failed" && !edited.interrupted
           ? `failed without the edit in ${edited.failed.join(", ") || "no test"}`
-          : (edited.outcome ?? "did not run to its end");
+          : endingOf(edited);
       unproven.push(`after its ${channel} input was edited, the canary test ${ended}`);
     }
     yield* edit(channel, "pass");

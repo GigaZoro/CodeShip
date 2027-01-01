@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { auditDirectory } = require("../../scripts/lib/cache-audit.ts");
 const { recordPass } = require("./check-changed-receipt.cjs");
+const { GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 
 // Production limits cost a test 10 minutes for each call to main a fixture hangs, 10 more of release or wait
 // retries, and up to 4 hours waiting on an active sync lease. Here a call to main has a minute, sized for a loaded
@@ -10,7 +11,8 @@ const { recordPass } = require("./check-changed-receipt.cjs");
 // refusals return immediately unless a test overrides syncWaitMaxMs. A lease call keeps its production minute.
 const TEST_LIMITS = { mainCallMs: 60_000, failingMs: 0, syncWaitMaxMs: 0 };
 
-const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+const git = (cwd, ...args) =>
+  execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BYTES }).trim();
 
 const receipts = (directory) => {
   const common = git(directory, "rev-parse", "--path-format=absolute", "--git-common-dir");

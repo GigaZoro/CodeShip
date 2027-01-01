@@ -378,6 +378,8 @@ export function judgeClaim(claim: CachedClaim, runs: ReadonlyArray<UncachedRun>)
   const own = new Set(checks);
   const recorded = recordedAs(claim);
   const asRecorded = recorded.join("\0");
+  // A failure that names no check counts against all of them together: for a claim of one check, against that check.
+  const whole = checks.join("\0");
   const failures = new Map<string, number>();
   let passed = false;
   for (const [index, run] of runs.entries()) {
@@ -390,7 +392,7 @@ export function judgeClaim(claim: CachedClaim, runs: ReadonlyArray<UncachedRun>)
     const named = failed.flatMap(({ failing }) => failing.filter((check) => own.has(check)));
     // Without a name, only a run of exactly these checks tells whose failure it was.
     const unnamed = exact.some(({ outcome, failing }) => outcome === "failed" && !failing.length);
-    for (const key of new Set(unnamed ? [...named, asRecorded] : named)) {
+    for (const key of new Set(unnamed ? [...named, whole] : named)) {
       failures.set(key, (failures.get(key) ?? 0) + 1);
     }
     const passing = new Set(
@@ -400,7 +402,7 @@ export function judgeClaim(claim: CachedClaim, runs: ReadonlyArray<UncachedRun>)
   }
   const twice = [...failures].flatMap(([key, count]) => (count > 1 ? [key] : []));
   if (twice.length > 0) {
-    return { verdict: "contradicted", checks: twice.includes(asRecorded) ? checks : twice };
+    return { verdict: "contradicted", checks: twice.includes(whole) ? checks : twice };
   }
   if (failures.size > 0) return { verdict: passed ? "flaky" : "suspected" };
   return { verdict: passed ? "confirmed" : "undecided" };

@@ -101,6 +101,7 @@ import {
 import {
   CANARY_TEST,
   canaryInputs,
+  type CanaryRun,
   compareCachedPasses,
   runCacheCanary,
   type UncachedAttempt,
@@ -740,6 +741,7 @@ const decodeSlowPassingTest = Schema.decodeUnknownOption(
   Schema.fromJsonString(SlowPassingTestSchema),
 );
 const decodeOutputMarker = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const namesFile = Schema.is(Schema.Struct({ file: Schema.String }));
 
 function extractOutputMarkers<A>(
   output: string,
@@ -2562,6 +2564,8 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       decodeOutputMarker,
     );
     const named = failures.entries.flatMap((entry) => parseTestFailures([entry]));
+    // `named` leaves out a failure it cannot list, such as one with a long name, and its file failed all the same.
+    const marked = new Set(failures.entries.filter(namesFile).map(({ file }) => file));
     const failed = tasks.filter(({ result }) => taskEnd(result) === "failed");
     // Fail-fast rejects no group: what fails in its last attempt is final.
     confirmed ||= rejected.size > 0 || (!resume && (failed.length > 0 || named.length > 0));
@@ -2586,13 +2590,13 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       }),
     );
     for (const [task, group] of groups) {
-      const failing = groupFiles(group).filter((file) => named.some((test) => test.file === file));
+      const failing = groupFiles(group).filter((file) => marked.has(file));
       if (ended.has(task)) {
         if (failedExits.has(task)) outcomes.set(task, { outcome: "failed", failing });
       } else if (failing.length > 0) {
         interrupted.set(task, new Set([...(interrupted.get(task) ?? []), ...failing]));
       }
-      if (rejected.has(task) && failing.length === 0) {
+      if (rejected.has(task) && !named.some(({ file }) => failing.includes(file))) {
         yield* Console.log(`FAIL: ${groupName(group)}`);
       }
     }
@@ -2642,6 +2646,24 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     results: resultsSoFar(),
     failures: [...reported.values()],
   };
+});
+
+/** What the canary reads of a run of its one test. */
+export const canaryRunOf = ({
+  results: [group],
+  cache,
+  failures,
+  output,
+}: Effect.Success<ReturnType<typeof runTestGroups>>): CanaryRun => ({
+  outcome:
+    group === undefined || group.outcome === "unsettled"
+      ? undefined
+      : group.outcome === "passed" && cache.hits > 0
+        ? "replayed"
+        : group.outcome,
+  interrupted: group !== undefined && group.interrupted.length > 0,
+  failed: failures.map(({ name }) => name),
+  output,
 });
 
 /** Removes what stands beside `current`: the caches of earlier installs, or epochs, which no run opens again. */
@@ -4242,18 +4264,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           // An edited input fails the test on purpose, so its group ends there and reports nothing.
           runTests(tests, { files: [CANARY_TEST], groupSize: 1, uncached: [] }, 1, () => {}, {
             failFast: true,
-          }).pipe(
-            Effect.map(({ results: [group], cache, failures, output }) => ({
-              outcome:
-                group === undefined || group.outcome === "unsettled"
-                  ? undefined
-                  : group.outcome === "passed" && cache.hits > 0
-                    ? "replayed"
-                    : group.outcome,
-              failed: failures.map(({ name }) => name),
-              output,
-            })),
-          ),
+          }).pipe(Effect.map(canaryRunOf)),
         );
       }),
     );

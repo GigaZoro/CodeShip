@@ -42,6 +42,7 @@ import { testing as landingTurn } from "../.github/scripts/landing-turn.cjs";
 import {
   argumentBatches,
   adjacentTests,
+  canaryRunOf,
   compilerCoverageArgs,
   changedPaths,
   changedWhileCheckingMessage,
@@ -1128,6 +1129,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     stopped?: number;
     ended?: boolean;
     retried?: "failed";
+    name?: string;
   }>([
     { title: "one that was stopped after a failure and then passed" },
     {
@@ -1137,6 +1139,12 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     },
     { title: "one that was stopped after a failure and then failed", retried: "failed" },
     {
+      title: "one whose failures have a name too long to list",
+      retried: "failed",
+      name: "breaks ".repeat(100),
+    },
+    { title: "one whose failures have no name", retried: "failed", name: "" },
+    {
       title: "one that failed as the machine slept and then passed",
       slept: true,
       stopped: 1,
@@ -1145,12 +1153,13 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
   ])("tells what a group came to that ran again: $title", (group) =>
     Effect.gen(function* () {
       const { platform = "linux", slept = false, stopped = 137, ended = false } = group;
+      const { name = "breaks" } = group;
       const files = ["packages/shared/a.test.ts", "packages/shared/b.test.ts"];
       const [passes, again] = files.map((file) => testGroupTask([file])) as [string, string];
       const file = files[1]!;
-      const failure = formatTestFailureMarker({ file, name: "breaks" });
+      const failure = formatTestFailureMarker({ file, name });
       const completed = { ok: false, output: failure + groupTime(file, 1_000) };
-      const { results } = yield* runAttempts(files, platform, [
+      const { results, printed } = yield* runAttempts(files, platform, [
         {
           ok: false,
           slept,
@@ -1172,6 +1181,35 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         // What stopped it left out whatever else it would have found, whichever way it then ends.
         interrupted: ended ? [] : [file],
       });
+      const listed = name === "breaks" ? `${file} > ${name}` : file;
+      assert.deepStrictEqual(
+        printed.filter((line) => line.startsWith("FAIL: ")),
+        group.retried === "failed" ? [`FAIL: ${listed}`] : [],
+      );
+    }),
+  );
+
+  it.effect("tells the canary of an attempt that was stopped, whatever its retry came to", () =>
+    Effect.gen(function* () {
+      const task = testGroupTask([CANARY_TEST]);
+      const failure = { file: CANARY_TEST, name: "reads its input" };
+      const output = formatTestFailureMarker(failure) + "expected 'fail 0123'\n";
+      const ran = yield* runAttempts(
+        [CANARY_TEST],
+        "linux",
+        [
+          { ok: false, slept: true, tasks: [failed(task, 137)], output },
+          { ok: false, tasks: [failed(task, 1)], output: output + groupTime(CANARY_TEST, 1_000) },
+        ],
+        true,
+      );
+      const { output: shown, ...run } = canaryRunOf(ran);
+      assert.deepStrictEqual(run, {
+        outcome: "failed",
+        interrupted: true,
+        failed: [failure.name],
+      });
+      assert.include(shown, "expected 'fail 0123'");
     }),
   );
 
@@ -9145,7 +9183,7 @@ it.each([
   { part: "a test group", note: "checks that did not run to their end: blind.test.ts" },
   {
     part: "the canary",
-    note: "after its direct input was edited, the canary test did not run to its end",
+    note: "after its direct input was edited, the canary test was stopped after a failure",
   },
 ])("neither trusts nor blames a pass when $part is stopped after its first failure", (run) => {
   using project = auditFixture();
