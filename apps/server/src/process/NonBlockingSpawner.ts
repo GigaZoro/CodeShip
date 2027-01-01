@@ -5,6 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { beforeStart } from "@t3tools/shared/protectedStart";
+import { systemErrorTag } from "@t3tools/shared/systemErrorTag";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -65,7 +66,7 @@ const childPath = ({ env, extendEnv }: ChildProcess.CommandOptions) => {
 const spawnFailure = (command: ChildProcess.StandardCommand, code: "ENOENT" | "EACCES") => {
   const syscall = `spawn ${command.command}`;
   return PlatformError.systemError({
-    _tag: code === "ENOENT" ? "NotFound" : "PermissionDenied",
+    _tag: systemErrorTag(code),
     module: "ChildProcess",
     method: "spawn",
     pathOrDescriptor: CommandLine.display([command.command, ...command.args], { format: "posix" }),
@@ -83,14 +84,7 @@ const spawnFailure = (command: ChildProcess.StandardCommand, code: "ENOENT" | "E
 // The error of the `FileSystem.access(cwd)` Effect's Node spawner runs before it spawns.
 const cwdFailure = (cwd: string, cause: NodeJS.ErrnoException) =>
   PlatformError.systemError({
-    _tag:
-      cause.code === "ENOENT"
-        ? "NotFound"
-        : cause.code === "EACCES" || cause.code === "EPERM"
-          ? "PermissionDenied"
-          : cause.code === "ENOTDIR" || cause.code === "ELOOP"
-            ? "BadResource"
-            : "Unknown",
+    _tag: systemErrorTag(cause.code),
     module: "FileSystem",
     method: "access",
     pathOrDescriptor: cwd,
