@@ -30,7 +30,6 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import {
   isFifoHolderHeld,
   layerHeldProcessGroups,
-  releaseFifoHolder,
   signalProcessGroup,
 } from "@t3tools/shared/processGroup";
 import { overrideEnvironment } from "@t3tools/shared/shell";
@@ -97,6 +96,7 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { readProcessStartedAt } from "../serverRuntimeState.ts";
+import { commandHolder, releaseCommandHolders } from "../testUtils/commandHolders.ts";
 import * as CommandRunner from "./CommandRunner.ts";
 import { timeIdentity } from "./processIdentity.ts";
 
@@ -629,7 +629,7 @@ const holdsGroups = hostHoldsProcessGroups();
 const hideHolder = (directory: string) =>
   Effect.gen(function* () {
     if (!holdsGroups) return;
-    const holder = NodePath.join(directory, "group-holder");
+    const holder = commandHolder(directory);
     const hidden = `${holder}.hidden`;
     NodeFS.renameSync(holder, hidden);
     yield* Effect.addFinalizer(() => Effect.sync(() => NodeFS.renameSync(hidden, holder)));
@@ -725,10 +725,9 @@ const chatIn = (name: string, folders: ReadonlyArray<string>, worktreePath?: str
                 });
               }).pipe(Effect.ignore);
             }
-            const holder = NodePath.join(row.directory, "group-holder");
             return Effect.gen(function* () {
               if (row.unit !== null && (yield* agentScope.stopCommand(row.unit))) return;
-              if (!isFifoHolderHeld(holder)) return;
+              if (!isFifoHolderHeld(commandHolder(row.directory))) return;
               const pid =
                 row.pid ??
                 Number(
@@ -748,18 +747,11 @@ const chatIn = (name: string, folders: ReadonlyArray<string>, worktreePath?: str
                   catch: (cause) => new ProcessCleanupError({ cause }),
                 });
               }
-            }).pipe(
-              Effect.ignore,
-              Effect.andThen(
-                Effect.try({
-                  try: () => releaseFifoHolder(holder),
-                  catch: (cause) => new ProcessCleanupError({ cause }),
-                }).pipe(Effect.ignore),
-              ),
-            );
+            }).pipe(Effect.ignore);
           }),
         ),
         Effect.ignore,
+        Effect.ensuring(releaseCommandHolders(parent.threadId)),
         Effect.andThen(
           isLinuxHost
             ? Effect.promise(() =>

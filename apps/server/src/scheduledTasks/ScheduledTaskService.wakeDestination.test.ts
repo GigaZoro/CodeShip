@@ -60,6 +60,7 @@ import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { releaseCommandHolders } from "../testUtils/commandHolders.ts";
 import { makeFixtureDirectory } from "../testUtils/fixtureDirectory.ts";
 import { layerLiftedProcessDeadlines } from "../testUtils/liftedProcessDeadlines.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
@@ -357,6 +358,7 @@ const makeMachine = Effect.fnUntraced(function* (mode: Mode) {
       Effect.scoped,
       Effect.provide(Layer.fresh(Layer.mergeAll(layerRunner, layerScheduler, layerAdmission))),
       Effect.provideService(CommandRunner.WatchInterval, Duration.millis(50)),
+      Effect.ensuring(releaseCommandHolders(chat.threadId)),
     );
 
   const wakeOnce = (tasks: ScheduledTaskService.ScheduledTaskService["Service"]) =>
