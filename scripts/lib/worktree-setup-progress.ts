@@ -85,20 +85,31 @@ export const setupOptionalDeadline = (elapsedMs = performance.now()) => {
 export const setupOptionalLimit = (elapsedMs = performance.now()) =>
   setupOptionalDeadline(elapsedMs).signal;
 
-/** Milliseconds left inside CodeShip's total setup time limit, or 0 once reached. */
-export const setupTotalRemainingMs = (elapsedMs = performance.now()) => {
+const setupTotalBudgetMs = (elapsedMs = performance.now()) => {
   const left = SETUP_TOTAL_LIMIT_MS - elapsedMs;
   return left > 0 ? Math.ceil(left) : 0;
 };
 
 /**
- * Bounds remaining setup work inside CodeShip's total setup time limit, counted from process start.
+ * Bounds all setup work inside CodeShip's total setup time limit, counted from process start.
+ * Captures one absolute deadline shared across installs, retries, diagnostics, and fallbacks.
  */
-export const setupTotalLimit = (elapsedMs = performance.now()) => {
-  const left = setupTotalRemainingMs(elapsedMs);
-  return left > 0
-    ? AbortSignal.timeout(left)
-    : AbortSignal.abort(new DOMException("The setup has no time left.", "TimeoutError"));
+export const setupTotalDeadline = (elapsedMs = performance.now()) => {
+  const left = setupTotalBudgetMs(elapsedMs);
+  const deadlineMs = elapsedMs + left;
+  const signal =
+    left > 0
+      ? AbortSignal.timeout(left)
+      : AbortSignal.abort(new DOMException("The setup has no time left.", "TimeoutError"));
+  return {
+    signal,
+    deadlineMs,
+    remainingMs: (nowMs = performance.now()) => {
+      if (signal.aborted) return 0;
+      const remaining = deadlineMs - nowMs;
+      return remaining > 0 ? Math.ceil(remaining) : 0;
+    },
+  };
 };
 
 /** Bounds one quiet step of the setup and ends it when the setup is cancelled. */

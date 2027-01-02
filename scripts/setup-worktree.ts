@@ -47,8 +47,7 @@ import {
   setupCheck,
   setupOptionalLimit,
   setupStep,
-  setupTotalLimit,
-  setupTotalRemainingMs,
+  setupTotalDeadline,
   startSetupHeartbeat,
 } from "./lib/worktree-setup-progress.ts";
 import {
@@ -163,6 +162,31 @@ const verifyLegacyStage = async (admin: string) => {
     throw new Error("Unrecognized or unfinished private clone");
 };
 
+// @effect-diagnostics-next-line extendsNativeError:off -- Setup runs before workspace dependencies are installed.
+class StageHoldError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = "StageHoldError";
+  }
+}
+
+const hasUnprotectedStage = () => {
+  if (!isWindows) return false;
+  let stage: NodeFS.BigIntStats | undefined;
+  try {
+    stage = NodeFS.lstatSync(staging, { bigint: true, throwIfNoEntry: false });
+  } catch {
+    return true;
+  }
+  if (!stage || !stage.isDirectory() || stage.ino === 0n) return false;
+  try {
+    const match = readMarker(stageReceipt, 128)?.match(receiptPattern);
+    return match?.[2] !== stageKey(stage);
+  } catch {
+    return true;
+  }
+};
+
 const cleanDependencyStage = async (
   source: { owned: StageIdentity } | { terminal: string | undefined; admin: string },
 ) => {
@@ -180,7 +204,16 @@ const cleanDependencyStage = async (
       const finished =
         source.terminal && NodeFS.lstatSync(source.terminal, { bigint: true }).mtimeNs;
       if (!finished || stage.birthtimeNs > finished || receipt?.startsWith("keep ")) {
-        if (receipt === undefined) recordStage(stage, "keep");
+        if (receipt === undefined) {
+          try {
+            recordStage(stage, "keep");
+          } catch (holdError) {
+            throw new StageHoldError(
+              `Could not record hold for interrupted dependency stage at ${staging}: ${holdError instanceof Error ? holdError.message : String(holdError)}`,
+              holdError,
+            );
+          }
+        }
         throw new Error("An interrupted installer may still be writing");
       }
       if (receipt === undefined) {
@@ -201,6 +234,7 @@ const cleanDependencyStage = async (
     process.stderr.write(`Removed dependency stage at ${staging}.\n`);
     if (readMarker(stageReceipt, 128) === receipt) NodeFS.unlinkSync(stageReceipt);
   } catch (error) {
+    if (error instanceof StageHoldError) throw error;
     stageWarning(error);
   }
 };
@@ -285,11 +319,11 @@ const isConfirmedLaunchFailure = (error: unknown): boolean =>
 
 const installOnce = async (
   cwd: string,
-  deadline?: AbortSignal,
+  totalDeadline: ReturnType<typeof setupTotalDeadline>,
 ): Promise<{ readonly error: Error; readonly output: string } | undefined> => {
   await requireActive();
-  if (deadline?.aborted) {
-    throw new Error("The setup reached its time limit before retrying the dependency install.");
+  if (totalDeadline.signal.aborted || totalDeadline.remainingMs() <= 0) {
+    throw new Error("The setup reached its time limit before starting the dependency install.");
   }
   let tree: ReturnType<typeof spawnTree>;
   try {
@@ -297,6 +331,7 @@ const installOnce = async (
     tree = spawnTree("vp i --frozen-lockfile -- --yes", [], {
       cwd,
       shell: true,
+      endOnExit: true,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
       env: {
@@ -307,8 +342,8 @@ const installOnce = async (
     });
   } catch (spawnError) {
     await requireActive();
-    if (deadline?.aborted) {
-      throw new Error("The setup reached its time limit while retrying the dependency install.", {
+    if (totalDeadline.signal.aborted) {
+      throw new Error("The setup reached its time limit during the dependency install.", {
         cause: spawnError,
       });
     }
@@ -341,8 +376,8 @@ const installOnce = async (
   };
   const onDeadline = () => requestStop();
   stopActiveInstall = requestStop;
-  deadline?.addEventListener("abort", onDeadline, { once: true });
-  if (cancelSignal || deadline?.aborted) requestStop();
+  totalDeadline.signal.addEventListener("abort", onDeadline, { once: true });
+  if (cancelSignal || totalDeadline.signal.aborted) requestStop();
   let result: Awaited<typeof tree.done>;
   try {
     result = await tree.done;
@@ -358,9 +393,9 @@ const installOnce = async (
           error,
         );
       }
-      if (deadline?.aborted) {
+      if (totalDeadline.signal.aborted) {
         throw new InstallerTerminationError(
-          `The setup reached its time limit while retrying the dependency install, and could not confirm the installer stopped: ${detail}`,
+          `The setup reached its time limit during the dependency install, and could not confirm the installer stopped: ${detail}`,
           error,
         );
       }
@@ -370,8 +405,8 @@ const installOnce = async (
       );
     }
     if (cancelSignal) throw new Error(`Cancelled by ${cancelSignal}.`, { cause: error });
-    if (deadline?.aborted) {
-      throw new Error("The setup reached its time limit while retrying the dependency install.", {
+    if (totalDeadline.signal.aborted) {
+      throw new Error("The setup reached its time limit during the dependency install.", {
         cause: error,
       });
     }
@@ -380,7 +415,7 @@ const installOnce = async (
       output,
     };
   } finally {
-    deadline?.removeEventListener("abort", onDeadline);
+    totalDeadline.signal.removeEventListener("abort", onDeadline);
     stopActiveInstall = undefined;
   }
   if (stopError !== undefined && tree.child.pid !== undefined) {
@@ -391,8 +426,8 @@ const installOnce = async (
     );
   }
   await requireActive();
-  if (deadline?.aborted) {
-    throw new Error("The setup reached its time limit while retrying the dependency install.");
+  if (totalDeadline.signal.aborted) {
+    throw new Error("The setup reached its time limit during the dependency install.");
   }
   if (result.code !== 0) {
     const detail =
@@ -408,44 +443,48 @@ const installOnce = async (
   return undefined;
 };
 
-const install = async (cwd: string) => {
-  const first = await installOnce(cwd);
+const install = async (cwd: string, totalDeadline: ReturnType<typeof setupTotalDeadline>) => {
+  const first = await installOnce(cwd, totalDeadline);
   if (!first) return;
   if (!isWindows) throw first.error;
   await requireActive();
-  const elapsed = performance.now();
-  const remaining = setupTotalLimit(elapsed);
   const requireRemainingTime = () => {
-    if (!remaining.aborted) return;
+    if (!totalDeadline.signal.aborted && totalDeadline.remainingMs() > 0) return;
     process.stderr.write(
       "Dependency install failed with no time left inside the setup time limit for a rerun.\n",
     );
     throw first.error;
   };
   requireRemainingTime();
-  const diagnosticTimeoutMs = windowsHolderLookupBudgetMs(setupTotalRemainingMs(elapsed));
+  const diagnosticTimeoutMs = windowsHolderLookupBudgetMs(totalDeadline.remainingMs());
   const paths = installErrorPaths(first.error, first.output);
   if (paths.length > 0 && diagnosticTimeoutMs > 0) {
     await logWindowsFileHolders(paths, {
-      signal: AbortSignal.any([setupCancelSignal, remaining]),
+      signal: AbortSignal.any([setupCancelSignal, totalDeadline.signal]),
       timeoutMs: diagnosticTimeoutMs,
     });
   }
   await requireActive();
   requireRemainingTime();
   setupStep("Retrying the dependency install");
-  const second = await installOnce(cwd, remaining);
+  const second = await installOnce(cwd, totalDeadline);
   if (second) throw second.error;
 };
 
-const installInPlace = async (verified: ReadonlySet<string>) => {
+const installInPlace = async (
+  verified: ReadonlySet<string>,
+  totalDeadline: ReturnType<typeof setupTotalDeadline>,
+) => {
+  if (totalDeadline.signal.aborted || totalDeadline.remainingMs() <= 0) {
+    throw new Error("The setup reached its time limit before falling back to an in-place install.");
+  }
   if (isWindows && !(await windowsInstallTargetsSafe(worktree, verified)))
     throw new Error("Existing dependency files could not be verified. Keeping them in place.");
   await NodeFSP.writeFile(inPlaceMarker, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
   let keepInPlaceMarker = false;
   try {
     setupStep("Installing dependencies in place");
-    await install(worktree);
+    await install(worktree, totalDeadline);
   } catch (error) {
     if (error instanceof InstallerTerminationError) keepInPlaceMarker = true;
     throw error;
@@ -735,6 +774,7 @@ const setup = async () => {
       throw new Error("Existing setup proof could not be verified. Keeping it in place.");
     if (context && priorProof) await NodeFSP.unlink(NodePath.join(context.admin, setupProofName));
     const checkInstalledStore = prepareStoreCheck();
+    const totalDeadline = setupTotalDeadline();
     const installed =
       context &&
       canRecordProof &&
@@ -744,11 +784,17 @@ const setup = async () => {
         context.head,
         staging,
         claimName,
-        install,
+        (cwd) => install(cwd, totalDeadline),
         stageOwnership,
+        totalDeadline,
       ));
     if (!installed) {
       await requireActive();
+      if (totalDeadline.signal.aborted || totalDeadline.remainingMs() <= 0) {
+        throw new Error(
+          "The setup reached its time limit before falling back to an in-place install.",
+        );
+      }
       if (deferredStage !== undefined)
         process.stderr.write(
           "Attempting an in-place install before removing the dependency stage.\n",
@@ -757,7 +803,7 @@ const setup = async () => {
         process.stderr.write(
           `Preserving dependency stage at ${staging}. Attempting an in-place install.\n`,
         );
-      await installInPlace(verifiedModules);
+      await installInPlace(verifiedModules, totalDeadline);
     }
     // Once the dependencies are published, only the proof makes them releasable, so nothing that can
     // fail or be cancelled runs between them and the proof.
@@ -807,22 +853,16 @@ const setup = async () => {
       );
     });
     await requireActive();
+    if (hasUnprotectedStage()) {
+      throw new StageHoldError(
+        `Refusing to publish setup success while dependency stage at ${staging} has no hold receipt.`,
+      );
+    }
     if (!(isWindows && (await hasSetupEntry(doneMarker)))) publishDone(marker);
   } catch (error) {
-    let stageProtected = false;
-    try {
-      stageProtected = Boolean(readMarker(stageReceipt, 128)?.startsWith("keep "));
-    } catch {
-      stageProtected = false;
-    }
-    const suppressFailedMarker =
-      error instanceof InstallerTerminationError &&
-      isWindows &&
-      NodeFS.lstatSync(staging, { throwIfNoEntry: false }) !== undefined &&
-      !stageProtected;
     if (
       running &&
-      !suppressFailedMarker &&
+      !hasUnprotectedStage() &&
       !NodeFS.lstatSync(doneMarker, { throwIfNoEntry: false })
     ) {
       const detail = error instanceof Error ? error.message : String(error);

@@ -335,3 +335,73 @@ test(
     });
   },
 );
+
+test("spawnTree with endOnExit terminates an independent-stdio descendant when a failed command exits", async (t) => {
+  let socketClosed = false;
+  let connectedResolve;
+  const connected = new Promise((resolve) => {
+    connectedResolve = resolve;
+  });
+  let descendantPid = null;
+  const server = createServer((socket) => {
+    let buf = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => {
+      buf += chunk;
+      const idx = buf.indexOf("\n");
+      if (idx !== -1) {
+        descendantPid = Number(buf.slice(0, idx).trim());
+        connectedResolve();
+      }
+    });
+    socket.once("close", () => {
+      socketClosed = true;
+    });
+    t.after(() => socket.destroy());
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const { port } = server.address();
+  const descendant = [
+    'const net = require("node:net");',
+    `const s = net.connect(${port}, "127.0.0.1", () => {`,
+    '  s.write(process.pid + "\\n");',
+    '  if (process.connected) process.send("ready");',
+    "});",
+    's.on("error", () => {});',
+    's.on("close", () => process.exit(0));',
+    "setInterval(() => {}, 60 * 1000);",
+  ].join("\n");
+  const parent = [
+    'const { spawn } = require("node:child_process");',
+    `const child = spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}], {`,
+    '  detached: process.platform === "win32", stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,',
+    "});",
+    'child.once("message", () => { child.disconnect(); child.unref(); process.exit(1); });',
+  ].join("\n");
+  const { done } = spawnTree(process.execPath, ["-e", parent], {
+    stdio: ["ignore", "pipe", "pipe"],
+    endOnExit: true,
+    windowsHide: true,
+  });
+  t.after(() => {
+    if (descendantPid) {
+      try {
+        process.kill(descendantPid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+  });
+  const [ended] = await Promise.all([done, connected]);
+  assert.equal(ended.code, 1);
+  assert.equal(ended.stopped, false);
+  // Confirm the descendant closed its socket promptly (already dead when done settled).
+  const closed = new Promise((resolve) => {
+    if (socketClosed) return resolve();
+    server.close(() => resolve());
+  });
+  await goneInTime(closed, () => `descendant ${descendantPid} still connected`);
+  assert.equal(socketClosed, true);
+});

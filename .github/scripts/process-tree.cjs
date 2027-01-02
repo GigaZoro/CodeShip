@@ -198,25 +198,34 @@ function stopWindowsTree(windows, root) {
   });
 }
 
-function spawnWindowsTree(command, args, options) {
+function spawnWindowsTree(command, args, { endOnExit = false, ...options } = {}) {
   const windows = require("../../packages/shared/src/windowsProcessTreeScript.ts");
   const rootOf = windows.windowsTreeRootFromNow();
   const child = spawn(command, args, options);
   let root = child.pid === undefined ? null : rootOf(child.pid);
+  const { promise: done, resolve, reject } = Promise.withResolvers();
+  let stopRequested = false;
+  let ending = null;
+  const end = () => {
+    if (root === null) return Promise.resolve();
+    if (ending === null) {
+      ending = stopWindowsTree(windows, root);
+      ending.catch((error) => reject(tagTreeError(error, "stop")));
+    }
+    return ending;
+  };
+  const stop = () => {
+    stopRequested = true;
+    void end();
+  };
   child.once("exit", () => {
     if (root) root = windows.endedWindowsTreeRoot(root);
+    if (endOnExit) void end();
   });
-  const { promise: done, resolve, reject } = Promise.withResolvers();
-  let stopping = null;
-  const stop = () => {
-    if (root === null || stopping) return;
-    stopping = stopWindowsTree(windows, root);
-    stopping.catch((error) => reject(tagTreeError(error, "stop")));
-  };
   child.on("error", (error) => reject(tagTreeError(error, root === null ? "launch" : "stop")));
   child.on("close", (code, signal) => {
-    const stopped = stopping !== null;
-    (stopping ?? Promise.resolve()).then(
+    const stopped = stopRequested;
+    (ending ?? (endOnExit ? end() : Promise.resolve())).then(
       () => resolve({ code, signal, stopped }),
       (error) => reject(tagTreeError(error, "stop")),
     );
@@ -246,12 +255,13 @@ async function outputClosed(child, closed) {
 /**
  * Spawns `command` as `spawn` would. `stop()` ends it with every process it started; `done` settles once the command
  * and those processes are gone, to `{ code, signal, stopped }`, where `stopped` says a stop ended the command. A stop
- * that fails rejects `done` at once. On POSIX the tree also ends when the command exits.
+ * that fails rejects `done` at once. On POSIX the tree also ends when the command exits; on Windows pass `endOnExit`
+ * to confirm descendants exited before `done` settles.
  */
-function spawnTree(command, args, { stdio, shell = false, ...options } = {}) {
+function spawnTree(command, args, { stdio, shell = false, endOnExit = false, ...options } = {}) {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
   if (process.platform === "win32")
-    return spawnWindowsTree(command, args, { stdio, shell, ...options });
+    return spawnWindowsTree(command, args, { stdio, shell, endOnExit, ...options });
   const fds =
     typeof stdio === "string" ? [stdio, stdio, stdio] : (stdio ?? ["pipe", "pipe", "pipe"]);
   const child = spawn(

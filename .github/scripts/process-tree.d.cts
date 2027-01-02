@@ -3,7 +3,7 @@ import type * as NodeChildProcess from "node:child_process";
 export function spawnTree(
   command: string,
   args: readonly string[],
-  options?: NodeChildProcess.SpawnOptions,
+  options?: NodeChildProcess.SpawnOptions & { readonly endOnExit?: boolean },
 ): {
   readonly child: NodeChildProcess.ChildProcess;
   readonly stop: () => void;

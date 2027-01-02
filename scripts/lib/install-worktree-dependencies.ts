@@ -33,8 +33,7 @@ const git = (cwd: string, ...args: string[]) =>
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 // Writing the private copy's tree can take minutes; a synchronous call would hold the heartbeat
 // and the cancel handler until it returned.
-const gitStep = async (cwd: string, ...args: string[]) => {
-  const signal = setupStepSignal();
+const gitStep = async (cwd: string, signal: AbortSignal, ...args: string[]) => {
   await execFile("git", args, { cwd, maxBuffer: GIT_OUTPUT_LIMIT, signal }).catch(
     (error: unknown) => {
       throw signal.aborted ? signal.reason : error;
@@ -514,7 +513,18 @@ export const installWorktreeDependencies = async (
     readonly claim: (stage: { ino: bigint; birthtimeNs: bigint }) => void;
     readonly release: (stage: { ino: bigint; birthtimeNs: bigint }) => void;
   },
+  totalDeadline?: {
+    readonly signal: AbortSignal;
+    readonly remainingMs: (nowMs?: number) => number;
+  },
 ) => {
+  const ensureTotalBudget = (step: string) => {
+    if (totalDeadline && (totalDeadline.signal.aborted || totalDeadline.remainingMs() <= 0)) {
+      throw new Error(`The setup reached its time limit before ${step}.`);
+    }
+  };
+  const stepSignal = () =>
+    totalDeadline ? AbortSignal.any([setupStepSignal(), totalDeadline.signal]) : setupStepSignal();
   if (
     !cleanSetupInputs(setupStatus(worktree)) ||
     !(await onlyAttemptMarkers(staging, owner, false))
@@ -535,6 +545,7 @@ export const installWorktreeDependencies = async (
     process.stderr.write(`The private install cannot be used: ${reason}.\n`);
     return null;
   };
+  ensureTotalBudget("copying the checkout for a private install");
   // A dead setup leaves at most one private copy, inside its worktree. It may still have an installer.
   await NodeFSP.mkdir(staging, { mode: 0o700 });
   const stage = windowsSetupHost ? await NodeFSP.lstat(staging, { bigint: true }) : undefined;
@@ -550,10 +561,21 @@ export const installWorktreeDependencies = async (
   try {
     const cwd = NodePath.join(staging, "repo");
     setupStep("Copying the checkout for a private install");
-    await gitStep(staging, "clone", "--quiet", "--shared", "--no-checkout", "--", worktree, cwd);
+    await gitStep(
+      staging,
+      stepSignal(),
+      "clone",
+      "--quiet",
+      "--shared",
+      "--no-checkout",
+      "--",
+      worktree,
+      cwd,
+    );
     // Vendored references are for readers in the real checkout, never inputs to the private install.
     await gitStep(
       cwd,
+      stepSignal(),
       "-c",
       "core.hooksPath=",
       "sparse-checkout",
@@ -562,13 +584,23 @@ export const installWorktreeDependencies = async (
       "/*",
       "!/.repos/",
     );
-    await gitStep(cwd, "-c", "core.hooksPath=", "checkout", "--quiet", "--detach", head);
+    await gitStep(
+      cwd,
+      stepSignal(),
+      "-c",
+      "core.hooksPath=",
+      "checkout",
+      "--quiet",
+      "--detach",
+      head,
+    );
     setupStep("Installing dependencies in a private copy");
     await install(cwd);
     if (stage) {
+      ensureTotalBudget("checking the dependency stage files");
       try {
         setupStep("Checking the dependency stage files");
-        await checkWindowsWorktreeFiles(staging, { privateStage: true, signal: setupStepSignal() });
+        await checkWindowsWorktreeFiles(staging, { privateStage: true, signal: stepSignal() });
       } catch (error) {
         if (!(error instanceof WindowsWorktreeInspectionError)) throw error;
         process.stderr.write(`${error.message} for the dependency stage.\n`);
@@ -590,6 +622,7 @@ export const installWorktreeDependencies = async (
       .find((record) => record !== "" && !expected.has(record));
     if (unexpected !== undefined)
       return reject(`the install changed ${unexpected.slice(3)} outside node_modules`);
+    ensureTotalBudget("relocating the dependency stage");
     const fixedState = await relocatePnpmState(cwd, worktree);
     if (fixedState !== undefined) return reject(fixedState);
     if (windowsSetupHost) {
@@ -617,7 +650,7 @@ export const installWorktreeDependencies = async (
     // resolved and moved. It is published without a proof, which only keeps the checkout from release.
     // Elsewhere the seal is the only check of the links, so it keeps its full step.
     const optional = windowsSetupHost ? setupOptionalDeadline() : undefined;
-    const limit = optional ? optional.signal : setupStepSignal();
+    const limit = optional ? optional.signal : stepSignal();
     let outOfTime = false;
     const seal = await sealWithWindowsBusyRetry(
       payload,
@@ -635,6 +668,7 @@ export const installWorktreeDependencies = async (
     });
     setupCancelSignal.throwIfAborted();
     if (!seal && !outOfTime) return null;
+    ensureTotalBudget("publishing the installed dependencies");
 
     if (
       git(worktree, "rev-parse", "--verify", "HEAD") !== head ||

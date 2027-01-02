@@ -4343,12 +4343,14 @@ describe("Windows worktree setup reruns", () => {
           readonly message: string;
         }>
       | undefined;
-    readonly clockOffsetMinutes?: number | undefined;
+    readonly advanceClockWhenInstallLoggedMs?: number | undefined;
     readonly fixedRemainingMs?: number | undefined;
     readonly initialClockMs?: number | undefined;
     readonly optionalTimeoutMs?: number | undefined;
+    readonly totalTimeoutOverrideMs?: number | undefined;
     readonly lateSealAdvanceMs?: number | undefined;
     readonly advanceOnInPlaceInspectMs?: number | undefined;
+    readonly rejectPrivateStageAdvanceMs?: number | undefined;
     readonly stallHolder?: boolean | undefined;
     readonly firstSpawnError?: "sync" | "async" | undefined;
     readonly descendantHoldPipe?: string | undefined;
@@ -4358,6 +4360,7 @@ describe("Windows worktree setup reruns", () => {
     readonly failStageReceiptWrite?: boolean | undefined;
     readonly failPs?: boolean | undefined;
     readonly exitWithDetachedDescendantPipe?: string | undefined;
+    readonly failedAttempt1IndependentDescendantPipe?: string | undefined;
   }
 
   const createSetupRerunFixture = (options: SetupRerunFixtureOptions = {}) =>
@@ -4398,6 +4401,7 @@ describe("Windows worktree setup reruns", () => {
       const cleanupLog = NodePath.join(binDir, "cleanup.log");
       const attemptFile = NodePath.join(binDir, "attempts.txt");
       const readySocket = NodePath.join(binDir, "ready.sock");
+      const descendantPortFile = NodePath.join(binDir, "descendant-port.txt");
       yield* fs.writeFileString(
         NodePath.join(binDir, "install.mjs"),
         String.raw`import * as childProcess from "node:child_process";
@@ -4450,6 +4454,54 @@ if (attempt === 1 && process.env.T3_TEST_DETACHED_DESCENDANT_PIPE) {
   child.disconnect();
   child.unref();
   process.exit(0);
+}
+
+if (attempt === 1 && process.env.T3_TEST_FAILED_INDEPENDENT_DESCENDANT_PIPE) {
+  const independentCode = [
+    'const fs = require("node:fs");',
+    'const net = require("node:net");',
+    'const server = net.createServer((socket) => { socket.end("still-alive"); });',
+    'server.listen(0, "127.0.0.1", () => {',
+    '  fs.writeFileSync(process.env.T3_TEST_DESCENDANT_PORT_FILE, String(server.address().port));',
+    '  const pipe = net.connect(process.env.T3_TEST_FAILED_INDEPENDENT_DESCENDANT_PIPE, () => {',
+    '    pipe.write(String(process.pid));',
+    '    if (process.connected) process.send("ready");',
+    '  });',
+    '  pipe.on("error", () => {});',
+    '  pipe.on("close", () => process.exit(0));',
+    '});',
+    'setInterval(() => {}, 60_000);',
+  ].join("\n");
+  const child = childProcess.spawn(process.execPath, ["-e", independentCode], {
+    cwd,
+    detached: process.platform === "win32",
+    windowsHide: true,
+    env: process.env,
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+  });
+  await new Promise((resolve) => {
+    child.once("message", () => resolve());
+    child.once("exit", () => resolve());
+  });
+  child.disconnect();
+  child.unref();
+  process.stderr.write("first failed install with independent descendant\n");
+  process.exit(1);
+}
+
+if (attempt === 2 && process.env.T3_TEST_FAILED_INDEPENDENT_DESCENDANT_PIPE) {
+  const port = Number(fs.readFileSync(process.env.T3_TEST_DESCENDANT_PORT_FILE, "utf8").trim());
+  const stillAlive = await new Promise((resolve) => {
+    const socket = net.connect(port, "127.0.0.1", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.on("error", () => resolve(false));
+  });
+  if (stillAlive) {
+    process.stderr.write("descendant still alive on retry\n");
+    process.exit(1);
+  }
 }
 
 if (attempt === 2 && process.env.T3_TEST_DESCENDANT_HOLD_PIPE) {
@@ -4539,10 +4591,16 @@ fs.writeFileSync(
       const sealErrors = options.sealStageErrors ?? [];
       const sealWorktreeErrors = options.sealWorktreeErrors ?? [];
       const preludeParts: string[] = [];
-      if (options.clockOffsetMinutes !== undefined) {
-        preludeParts.push(
-          `const _now = performance.now.bind(performance); performance.now = () => _now() + ${options.clockOffsetMinutes} * 60_000;`,
-        );
+      if (options.advanceClockWhenInstallLoggedMs !== undefined) {
+        preludeParts.push(`
+const _clockFs = process.getBuiltinModule("node:fs");
+const _baseNow = performance.now.bind(performance);
+performance.now = () =>
+  _baseNow() +
+  (process.env.T3_TEST_INSTALL_LOG && _clockFs.existsSync(process.env.T3_TEST_INSTALL_LOG)
+    ? ${options.advanceClockWhenInstallLoggedMs}
+    : 0);
+`);
       }
       if (options.fixedRemainingMs !== undefined) {
         preludeParts.push(`performance.now = () => 30 * 60_000 - ${options.fixedRemainingMs};`);
@@ -4559,6 +4617,14 @@ globalThis.__t3AdvanceClock = (deltaMs) => { _simClockMs += deltaMs; };
 const _realOptionalTimeout = AbortSignal.timeout.bind(AbortSignal);
 AbortSignal.timeout = (ms) =>
   ms === 10 * 60_000 ? _realOptionalTimeout(${options.optionalTimeoutMs}) : _realOptionalTimeout(ms);
+`);
+      }
+      if (options.totalTimeoutOverrideMs !== undefined && options.initialClockMs !== undefined) {
+        const expectedRemaining = 30 * 60_000 - options.initialClockMs;
+        preludeParts.push(`
+const _realTotalTimeout = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = (ms) =>
+  ms === ${expectedRemaining} ? _realTotalTimeout(${options.totalTimeoutOverrideMs}) : _realTotalTimeout(ms);
 `);
       }
       if (options.triggerDeadlineOnDescendant && options.fixedRemainingMs !== undefined) {
@@ -4637,6 +4703,12 @@ _mod.registerHooks({
           "export const checkWindowsWorktreeFiles = async (_root, opts) => {",
           "  if (process.env.T3_TEST_ADVANCE_INPLACE_INSPECT_MS && opts?.modules && typeof globalThis.__t3AdvanceClock === 'function') {",
           "    globalThis.__t3AdvanceClock(Number(process.env.T3_TEST_ADVANCE_INPLACE_INSPECT_MS));",
+          "  }",
+          "  if (process.env.T3_TEST_REJECT_PRIVATE_STAGE_ADVANCE_MS && opts?.privateStage) {",
+          "    if (typeof globalThis.__t3AdvanceClock === 'function') {",
+          "      globalThis.__t3AdvanceClock(Number(process.env.T3_TEST_REJECT_PRIVATE_STAGE_ADVANCE_MS));",
+          "    }",
+          "    throw new WindowsWorktreeInspectionError('private-stream');",
           "  }",
           "};",
           "export const removeWindowsDependencyStage = async (stage) => {",
@@ -4897,11 +4969,18 @@ _wtMod.syncBuiltinESMExports();
         T3_TEST_FAIL_STAGE_RECEIPT_WRITE: options.failStageReceiptWrite ? "1" : "",
         T3_TEST_FAIL_PS: options.failPs ? "1" : "",
         T3_TEST_DETACHED_DESCENDANT_PIPE: options.exitWithDetachedDescendantPipe ?? "",
+        T3_TEST_FAILED_INDEPENDENT_DESCENDANT_PIPE:
+          options.failedAttempt1IndependentDescendantPipe ?? "",
+        T3_TEST_DESCENDANT_PORT_FILE: descendantPortFile,
         T3_TEST_LATE_SEAL_ADVANCE_MS:
           options.lateSealAdvanceMs !== undefined ? String(options.lateSealAdvanceMs) : "",
         T3_TEST_ADVANCE_INPLACE_INSPECT_MS:
           options.advanceOnInPlaceInspectMs !== undefined
             ? String(options.advanceOnInPlaceInspectMs)
+            : "",
+        T3_TEST_REJECT_PRIVATE_STAGE_ADVANCE_MS:
+          options.rejectPrivateStageAdvanceMs !== undefined
+            ? String(options.rejectPrivateStageAdvanceMs)
             : "",
         T3CODE_PROJECT_ROOT: repo,
         PATH: binDir + NodePath.delimiter + hostPath,
@@ -5201,7 +5280,7 @@ _wtMod.syncBuiltinESMExports();
         const f = yield* createSetupRerunFixture({
           failAttempts: 1,
           firstError: "first budget-exhausted error",
-          clockOffsetMinutes: 31,
+          advanceClockWhenInstallLoggedMs: 31 * 60_000,
         });
         const result = yield* f.runSetup();
         expect(result.success, result.output).toBe(false);
@@ -5211,6 +5290,25 @@ _wtMod.syncBuiltinESMExports();
         expect(result.output).toContain("no time left");
       }),
     ),
+  );
+
+  it.live(
+    "waits for a failed installer's independent-stdio descendant to exit before retrying",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const descendantPipe = yield* processPipe;
+          const f = yield* createSetupRerunFixture({
+            failedAttempt1IndependentDescendantPipe: descendantPipe.path,
+          });
+          const result = yield* f.runSetup();
+          expect(result.success, result.output).toBe(true);
+          yield* descendantPipe.ended;
+          expect(yield* f.fs.readFileString(f.installLog)).toBe("stage\nstage\n");
+          expect(yield* f.fs.exists(f.done)).toBe(true);
+          expect(yield* f.fs.exists(f.failed)).toBe(false);
+        }),
+      ),
   );
 
   describe.skipIf(isWindowsHost)(
@@ -5580,6 +5678,83 @@ _wtMod.syncBuiltinESMExports();
               expect(yield* f.fs.exists(f.stageDir)).toBe(true);
               expect((yield* f.fs.readFileString(f.stageReceipt)).startsWith("keep ")).toBe(true);
               expect(yield* f.fs.exists(f.done)).toBe(true);
+            }),
+          ),
+      );
+
+      it.live(
+        "preserves an unprotected interrupted stage across three setup runs when recording keep fails",
+        () =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              const descendantPipe = yield* processPipe;
+              const f = yield* createSetupRerunFixture({
+                failAttempts: 1,
+                firstError: "first transient failure",
+                fixedRemainingMs: 1_234,
+                descendantHoldPipe: descendantPipe.path,
+                triggerDeadlineOnDescendant: true,
+                failTreeStop: "attempt-2",
+                removeStageReceiptBeforeFail: true,
+              });
+              const first = yield* f.runSetup();
+              yield* descendantPipe.ended;
+              expect(first.success, first.output).toBe(false);
+              expect(yield* f.fs.exists(f.stageDir)).toBe(true);
+              expect(yield* f.fs.exists(f.stageReceipt)).toBe(false);
+              expect(yield* f.fs.exists(f.failed)).toBe(false);
+              expect(yield* f.fs.exists(f.done)).toBe(false);
+
+              const second = yield* f.runSetup({
+                T3_TEST_FAIL_ATTEMPTS: "1",
+                T3_TEST_FAIL_TREE_STOP: "",
+                T3_TEST_DESCENDANT_HOLD_PIPE: "",
+                T3_TEST_DESCENDANT_READY_PIPE: "",
+                T3_TEST_REMOVE_STAGE_RECEIPT_BEFORE_FAIL: "",
+                T3_TEST_FAIL_STAGE_RECEIPT_WRITE: "1",
+              });
+              expect(second.success, second.output).toBe(false);
+              expect(yield* f.fs.exists(f.stageDir)).toBe(true);
+              expect(yield* f.fs.exists(f.stageReceipt)).toBe(false);
+              expect(yield* f.fs.exists(f.done)).toBe(false);
+              expect(yield* f.fs.exists(f.failed)).toBe(false);
+              expect(yield* f.fs.exists(f.cleanupLog)).toBe(false);
+              expect(yield* f.fs.readFileString(f.installLog)).toBe("stage\nstage\n");
+
+              const third = yield* f.runSetup({
+                T3_TEST_FAIL_ATTEMPTS: "0",
+                T3_TEST_FAIL_TREE_STOP: "",
+                T3_TEST_DESCENDANT_HOLD_PIPE: "",
+                T3_TEST_DESCENDANT_READY_PIPE: "",
+                T3_TEST_REMOVE_STAGE_RECEIPT_BEFORE_FAIL: "",
+                T3_TEST_FAIL_STAGE_RECEIPT_WRITE: "",
+              });
+              expect(third.success, third.output).toBe(true);
+              expect(yield* f.fs.exists(f.cleanupLog)).toBe(false);
+              expect(yield* f.fs.exists(f.stageDir)).toBe(true);
+              expect((yield* f.fs.readFileString(f.stageReceipt)).startsWith("keep ")).toBe(true);
+              expect(yield* f.fs.exists(f.done)).toBe(true);
+            }),
+          ),
+      );
+
+      it.live(
+        "does not launch an in-place fallback install after the shared total deadline expires",
+        () =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              const f = yield* createSetupRerunFixture({
+                failAttempts: 1,
+                firstError: "first transient failure",
+                initialClockMs: 1_798_000,
+                totalTimeoutOverrideMs: 60_000,
+                rejectPrivateStageAdvanceMs: 3_000,
+              });
+              const result = yield* f.runSetup();
+              expect(result.success, result.output).toBe(false);
+              expect(yield* f.fs.readFileString(f.installLog)).toBe("stage\nstage\n");
+              expect(yield* f.fs.exists(f.done)).toBe(false);
+              expect(yield* f.fs.readFileString(f.failed)).toContain("reached its time limit");
             }),
           ),
       );

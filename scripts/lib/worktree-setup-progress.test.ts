@@ -9,8 +9,7 @@ import {
   setupOptionalDeadline,
   setupOptionalLimit,
   setupStep,
-  setupTotalLimit,
-  setupTotalRemainingMs,
+  setupTotalDeadline,
   startSetupHeartbeat,
 } from "./worktree-setup-progress.ts";
 
@@ -117,17 +116,20 @@ it("stops optional work while the setup still has time to finish", async () => {
 });
 
 it("bounds remaining setup work within the total setup time limit", async () => {
-  const early = setupTotalLimit(0);
-  const late = setupTotalLimit(SETUP_TOTAL_LIMIT_MS - 20);
-  const over = setupTotalLimit(SETUP_TOTAL_LIMIT_MS);
+  const early = setupTotalDeadline(0);
+  const late = setupTotalDeadline(SETUP_TOTAL_LIMIT_MS - 20);
+  const over = setupTotalDeadline(SETUP_TOTAL_LIMIT_MS);
 
-  await expect(untilAborted(late)).rejects.toMatchObject({ name: "TimeoutError" });
+  await expect(untilAborted(late.signal)).rejects.toMatchObject({ name: "TimeoutError" });
 
-  expect(early.aborted).toBe(false);
-  expect(over.aborted).toBe(true);
-  expect(over.reason).toMatchObject({ name: "TimeoutError" });
-  expect(setupTotalRemainingMs(SETUP_TOTAL_LIMIT_MS - 20)).toBe(20);
-  expect(setupTotalRemainingMs(SETUP_TOTAL_LIMIT_MS)).toBe(0);
+  expect(early.signal.aborted).toBe(false);
+  expect(over.signal.aborted).toBe(true);
+  expect(over.signal.reason).toMatchObject({ name: "TimeoutError" });
+  expect(over.remainingMs(SETUP_TOTAL_LIMIT_MS)).toBe(0);
+  const total = setupTotalDeadline(SETUP_TOTAL_LIMIT_MS - 2_000);
+  expect(total.deadlineMs).toBe(SETUP_TOTAL_LIMIT_MS);
+  expect(total.remainingMs(SETUP_TOTAL_LIMIT_MS - 1_000)).toBe(1_000);
+  expect(total.remainingMs(SETUP_TOTAL_LIMIT_MS + 1_000)).toBe(0);
   const optional = setupOptionalDeadline(60_000);
   expect(optional.deadlineMs).toBe(60_000 + SETUP_STEP_LIMIT_MS);
   expect(optional.remainingMs(60_000 + SETUP_STEP_LIMIT_MS - 1_000)).toBe(1_000);
