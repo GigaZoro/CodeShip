@@ -1,6 +1,6 @@
 import { isSecretsFeatureEnabled } from "../../env";
 import { t } from "~/i18n";
-import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
+import { offersSecretProviders } from "@t3tools/client-runtime/state/server";
 import { AuthEnvironmentMaintainScope } from "@t3tools/contracts";
 
 import { usePrimaryCloudLinkState } from "~/cloud/cloudLinkState";
@@ -19,12 +19,12 @@ import {
   getThreadAutoSettlementSearchAvailability,
 } from "./settingsSearch";
 
-/** Any environment whose server enables secret providers; gates the Secrets page, nav and search. */
+/** Whether any environment offers secret providers; gates the Secrets page, nav and search. */
 export function useHasSecretProvidersEnvironment() {
   const { environments } = useEnvironments();
   return (
     isSecretsFeatureEnabled &&
-    environments.some((environment) => hasFeatureFlag(environment.serverConfig, "secretProviders"))
+    environments.some((environment) => offersSecretProviders(environment.serverConfig))
   );
 }
 

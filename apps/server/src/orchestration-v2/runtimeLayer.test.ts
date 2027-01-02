@@ -478,8 +478,10 @@ const acpRegistryProviderInstance = {
   },
 } satisfies ProviderInstance;
 
-const layerTestProviderInstanceRegistry = Layer.merge(
+/** The provider instances, and the secret resolver the server serves beside them. */
+const layerTestProviderInstanceRegistry = Layer.mergeAll(
   ModelManifest.layerTest,
+  Layer.mock(SecretResolver.SecretResolver)({}),
   Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
     getInstance: (instanceId) =>
       Effect.succeed(
@@ -23126,7 +23128,6 @@ const layerProductionBrowserAccessTest = RuntimeLayer.layerProduction.pipe(
       Layer.mock(AnalyticsService.AnalyticsService)({}),
       Layer.mock(DeviceService.DeviceService)({}),
       Layer.mock(DocumentText.DocumentText)({}),
-      Layer.mock(SecretResolver.SecretResolver)({}),
       Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({ streamBranchChanges: Stream.never }),
     ),
   ),

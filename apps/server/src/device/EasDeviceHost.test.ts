@@ -253,7 +253,6 @@ const makeSecretResolver = (values: Record<string, string> = {}) =>
     label: (provider) => Effect.succeed(provider),
     read: (references) =>
       Effect.succeed(references.map((reference) => values[reference.reference])),
-    invalidate: () => Effect.void,
     readFailureHint: () => Effect.undefined,
     refreshUnattended: () => Effect.succeedNone,
   });
@@ -389,7 +388,6 @@ describe("Expo Simulators host", () => {
             label: (provider) => Effect.succeed(provider),
             read: (references) =>
               Effect.succeed(references.map(() => (readable.value ? "expo-token" : undefined))),
-            invalidate: () => Effect.void,
             readFailureHint: () => Effect.undefined,
             refreshUnattended: () => Effect.succeedNone,
           }),

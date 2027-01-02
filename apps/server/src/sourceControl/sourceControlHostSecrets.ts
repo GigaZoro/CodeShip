@@ -1,5 +1,4 @@
 import type { SecretReference } from "@t3tools/contracts/secretReference";
-import { type ServerSettings, ThreadPageSettings } from "@t3tools/contracts/settings";
 import {
   isSecretReference,
   secretReferencesInSettings,
@@ -96,53 +95,3 @@ export const resolveSourceControlHostSecrets = Effect.fn("SourceControlHost.reso
     return resolved === fields ? hosts : { ...hosts, [kind]: resolved };
   },
 );
-
-const collectUsageLimitSecretReferences = (
-  sources: ServerSettings["usageLimitSources"],
-): ReadonlyArray<SecretReference> =>
-  Object.values(sources).flatMap(({ managementKey }) =>
-    isSecretReference(managementKey) ? [managementKey] : [],
-  );
-
-const collectDeviceHostSecretReferences = (
-  settings: Pick<ServerSettings, "easDeviceHosts" | "simlockDeviceHosts">,
-): ReadonlyArray<SecretReference> =>
-  [
-    ...settings.easDeviceHosts.map(({ accessToken }) => accessToken),
-    ...settings.simlockDeviceHosts.map(({ agentToken }) => agentToken),
-  ].filter(isSecretReference);
-
-/** Settings that cannot be read clear every cached secret, so a refresh never keeps a stale one. */
-export const invalidateSettingsSecrets = Effect.fn("SettingsSecrets.invalidate")(function* <E>(
-  resolver: SecretResolver.SecretResolver["Service"],
-  settings: Effect.Effect<
-    Pick<
-      ServerSettings,
-      | "sourceControlHosts"
-      | "usageLimitSources"
-      | "textGenerators"
-      | "easDeviceHosts"
-      | "simlockDeviceHosts"
-      | "cloudSpeechCredentials"
-      | "threadPage"
-    >,
-    E
-  >,
-) {
-  const references = yield* settings.pipe(
-    Effect.map((current) => [
-      ...collectSourceControlHostSecretReferences(current.sourceControlHosts),
-      ...collectUsageLimitSecretReferences(current.usageLimitSources),
-      ...Object.values(current.textGenerators).flatMap(({ apiKey }) =>
-        isSecretReference(apiKey) ? [apiKey] : [],
-      ),
-      ...collectDeviceHostSecretReferences(current),
-      ...Object.values(current.cloudSpeechCredentials).filter(isSecretReference),
-      ...secretReferencesInSettings(ThreadPageSettings, current.threadPage).map(
-        ({ reference }) => reference,
-      ),
-    ]),
-    Effect.orElseSucceed(() => undefined),
-  );
-  yield* resolver.invalidate(references);
-});

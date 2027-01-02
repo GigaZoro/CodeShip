@@ -247,7 +247,7 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import * as ManagedProviders from "./policy/managedProviders.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as SharedSettings from "./sharedSettings/SharedSettings.ts";
-import { invalidateSettingsSecrets } from "./sourceControl/sourceControlHostSecrets.ts";
+import { heldSecretReferences } from "./secrets/settingsSecretReferences.ts";
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
@@ -2796,7 +2796,16 @@ export const layerWsRpc = (
               });
             }
             if (input.reloadSecrets === true && input.instanceId === undefined) {
-              yield* invalidateSettingsSecrets(secretResolver, serverSettings.getSettings);
+              // One batch for everything the refreshes below and later uses take from the resolver.
+              yield* serverSettings.getSettings.pipe(
+                Effect.flatMap((settings) =>
+                  heldSecretReferences(settings, serverSettings.managedPolicy),
+                ),
+                Effect.flatMap((references) =>
+                  secretResolver.read(references, { mode: "refresh_missing" }),
+                ),
+                Effect.ignore({ log: true }),
+              );
             }
             // Await refresh; RPC scope closure would interrupt a fork before the hub answered.
             if (input.instanceId === undefined) {

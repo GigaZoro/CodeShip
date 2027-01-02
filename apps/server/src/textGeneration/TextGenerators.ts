@@ -17,7 +17,6 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
-import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
@@ -189,6 +188,4 @@ export const make = Effect.gen(function* () {
   return TextGenerators.of({ runner, listModels });
 });
 
-export const layer = Layer.effect(TextGenerators, make).pipe(
-  Layer.provide([SecretResolverLayer.layer, FetchHttpClient.layer]),
-);
+export const layer = Layer.effect(TextGenerators, make).pipe(Layer.provide(FetchHttpClient.layer));

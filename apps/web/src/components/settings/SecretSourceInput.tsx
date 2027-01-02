@@ -4,7 +4,6 @@ import {
   configuredSecretSources,
   type SecretRequestSource,
 } from "@t3tools/client-runtime/secret-request";
-import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -34,10 +33,7 @@ export function useSecretSources(environmentId: EnvironmentId): ReadonlyArray<Se
   const configAtom = serverEnvironment.configValueAtom(environmentId);
   const supported = useAtomValue(
     configAtom,
-    (config) =>
-      isSecretsFeatureEnabled &&
-      hasFeatureFlag(config, "secretProviders") &&
-      config?.secretReferences === true,
+    (config) => isSecretsFeatureEnabled && config?.secretReferences === true,
   );
   const supportedAuth = useAtomValue(configAtom, serviceAccountAuth);
   if (!supported) return NO_SECRET_SOURCES;

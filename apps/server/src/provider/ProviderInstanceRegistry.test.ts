@@ -599,7 +599,6 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
                 ),
               ),
             ),
-          invalidate: () => Effect.void,
           readFailureHint: () => Effect.undefined,
           refreshUnattended: () => Effect.succeedNone,
         });
@@ -1456,7 +1455,7 @@ describe("ProviderInstanceRegistry secret environment", () => {
   ) {
     const vault = new Map(Object.entries(initial));
     const reads: Array<ReadonlyArray<string>> = [];
-    const invalidated: Array<ReadonlyArray<string>> = [];
+    const readModes: Array<SecretResolver.SecretReadMode | undefined> = [];
     const created: Array<ResolvedProviderInstanceEnvironment> = [];
     const configs: Array<unknown> = [];
     // A test can hold a build open, as a slow provider start does.
@@ -1480,23 +1479,26 @@ describe("ProviderInstanceRegistry secret environment", () => {
     const holdCreates = (hold: Effect.Effect<void>) => {
       createHold = hold;
     };
+    // Or a read, as a vault waiting for a person does.
+    let readHold: Effect.Effect<void> = Effect.void;
+    const holdReads = (hold: Effect.Effect<void>) => {
+      readHold = hold;
+    };
     const gate = Deferred.makeUnsafe<void>();
     const resolver = Layer.succeed(SecretResolver.SecretResolver, {
       label: (provider) => Effect.succeed(options?.providerLabel ?? provider),
       readFailureHint: ({ provider }) => Effect.succeed(options?.hints?.[provider]),
-      read: (references) =>
+      read: (references, readOptions) =>
         Deferred.await(gate).pipe(
+          Effect.andThen(Effect.suspend(() => readHold)),
           Effect.andThen(
             Effect.sync(() => {
+              readModes.push(readOptions?.mode);
               reads.push(references.map((reference) => reference.reference));
               return references.map((reference) => vault.get(reference.reference));
             }),
           ),
         ),
-      invalidate: (references = []) =>
-        Effect.sync(() => {
-          invalidated.push(references.map((reference) => reference.reference));
-        }),
       refreshUnattended: (references) =>
         Effect.sync(() => {
           const matches = references.map(({ reference }) => vault.get(reference));
@@ -1531,7 +1533,7 @@ describe("ProviderInstanceRegistry secret environment", () => {
     return {
       vault,
       reads,
-      invalidated,
+      readModes,
       created,
       configs,
       configMap,
@@ -1539,6 +1541,7 @@ describe("ProviderInstanceRegistry secret environment", () => {
       makeGated,
       gate,
       holdCreates,
+      holdReads,
     };
   }
 
@@ -1623,7 +1626,6 @@ describe("ProviderInstanceRegistry secret environment", () => {
       yield* mutator.reloadSecrets();
 
       expect(fixture.reads).toEqual([]);
-      expect(fixture.invalidated).toEqual([]);
       expect(fixture.created).toHaveLength(1);
     });
   });
@@ -1635,7 +1637,6 @@ describe("ProviderInstanceRegistry secret environment", () => {
 
       fixture.vault.set(secret.reference, "sk-live");
       yield* mutator.reloadSecrets();
-      expect(fixture.invalidated).toEqual([[secret.reference]]);
       expect(yield* registry.getInstance(instanceId)).toBeDefined();
       expect(yield* registry.listUnavailable).toEqual([]);
 
@@ -1783,6 +1784,59 @@ describe("ProviderInstanceRegistry secret environment", () => {
       yield* mutator.refreshUnattendedSecrets(() => Effect.succeed(true));
       expect(yield* registry.getInstance(instanceId)).toBe(reloaded);
       expect(fixture.created).toHaveLength(2);
+    }).pipe(Effect.scoped);
+  });
+
+  it.effect(
+    "a refresh of all instances asks for nothing again, one of a single instance does",
+    () => {
+      const fixture = setup({ [secret.reference]: "sk-live" });
+      return Effect.gen(function* () {
+        const { mutator } = yield* fixture.make;
+        const modesOf = (reload: Effect.Effect<void>) =>
+          Effect.sync(() => fixture.readModes.splice(0)).pipe(
+            Effect.andThen(reload),
+            Effect.map(() => fixture.readModes[0]),
+          );
+
+        expect(yield* modesOf(mutator.reloadSecrets())).toBe("cached");
+        expect(yield* modesOf(mutator.reloadSecrets(instanceId))).toBe("refresh_all_keep_good");
+      });
+    },
+  );
+
+  it.effect("keeps a changed instance live until its new secret is read", () => {
+    const fixture = setup({ [secret.reference]: "sk-live", "op://Private/New/key": "sk-new" });
+    return Effect.gen(function* () {
+      const { registry, mutator } = yield* fixture.make;
+      const readStarted = yield* Deferred.make<void>();
+      const unlocked = yield* Deferred.make<void>();
+      fixture.holdReads(
+        Deferred.succeed(readStarted, undefined).pipe(Effect.andThen(Deferred.await(unlocked))),
+      );
+      const before = yield* registry.getInstance(instanceId);
+
+      const reconcile = yield* Effect.forkChild(
+        mutator.reconcile({
+          [instanceId]: {
+            driver: driverKind,
+            config: {},
+            environment: [
+              {
+                name: "OPENAI_API_KEY",
+                value: { ...secret, reference: "op://Private/New/key" },
+                sensitive: true,
+              },
+            ],
+          },
+        }),
+      );
+      yield* Deferred.await(readStarted);
+      expect(yield* registry.getInstance(instanceId)).toBe(before);
+
+      yield* Deferred.succeed(unlocked, undefined);
+      yield* Fiber.join(reconcile);
+      expect(fixture.created.at(-1)?.[0]?.value).toBe("sk-new");
     }).pipe(Effect.scoped);
   });
 
@@ -1979,7 +2033,6 @@ describe("ProviderInstanceRegistry secret environment", () => {
       const { registry, mutator } = yield* fixture.makeGated;
       yield* mutator.reloadSecrets();
       expect(fixture.reads).toEqual([]);
-      expect(fixture.invalidated).toEqual([]);
       expect((yield* registry.getInstance(instanceId))?.optionalSecretIssues).toBeUndefined();
     }).pipe(Effect.scoped);
   });
@@ -2092,7 +2145,6 @@ describe("ProviderInstanceRegistry secret environment", () => {
             read: (references) => Effect.succeed(references.map(() => undefined)),
             readFailureHint: () => Effect.undefined,
             refreshUnattended: () => Effect.succeedNone,
-            invalidate: () => Effect.void,
           }),
         );
         // Settle both instances once so blockedId already holds its final unavailable snapshot.

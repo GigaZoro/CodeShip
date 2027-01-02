@@ -3,7 +3,6 @@ import * as SourceControlHost from "@t3tools/source-control-core/server/SourceCo
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -54,4 +53,4 @@ export const layer = Layer.effect(
       },
     });
   }),
-).pipe(Layer.provide(SecretResolverLayer.layer));
+);

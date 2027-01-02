@@ -18,8 +18,7 @@ it.effect.each(["openai", "xai"] as const)("sends only to %s using its own saved
       reference: "op://Work/Voice/key",
     };
     let resolved: string | undefined;
-    let cached: string | undefined;
-    const read = vi.fn(() => Effect.sync(() => [(cached ??= resolved)]));
+    const read = vi.fn(() => Effect.sync(() => [resolved]));
     const upstream = vi.fn<typeof fetch>(async () => Response.json({ text: "hello" }));
     const service = yield* CloudSpeech.CloudSpeech.pipe(
       Effect.provide(
@@ -32,10 +31,6 @@ it.effect.each(["openai", "xai"] as const)("sends only to %s using its own saved
               label: () => Effect.succeed("Work"),
               readFailureHint: () => Effect.succeed("Check the service account token."),
               refreshUnattended: () => Effect.succeedNone,
-              invalidate: () =>
-                Effect.sync(() => {
-                  cached = undefined;
-                }),
             }),
           ),
         ),
@@ -93,7 +88,7 @@ it.effect.each(["openai", "xai"] as const)("sends only to %s using its own saved
     expect(read).not.toHaveBeenCalled();
     resolved = "resolved-fixture";
     expect(yield* transcribe()).toBe("hello");
-    expect(read).toHaveBeenCalledWith([reference]);
+    expect(read).toHaveBeenCalledWith([reference], { mode: "live_verify_uncached" });
     expect(new Headers(upstream.mock.calls[2]?.[1]?.headers).get("authorization")).toBe(
       "Bearer resolved-fixture",
     );

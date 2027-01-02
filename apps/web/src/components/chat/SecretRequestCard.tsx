@@ -26,7 +26,6 @@ import {
   type SecretProviderId,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
-import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
 
 import {
   CheckIcon,
@@ -86,7 +85,7 @@ function useSecretRequestSources(environmentId: EnvironmentId) {
 
   // The server accepts a reference answer only with this scope; without it the card is typed.
   const canUseReferences = useEnvironmentScope(environmentId, AuthProvidersManageScope);
-  return canUseReferences && hasFeatureFlag(config, "secretProviders")
+  return canUseReferences
     ? secretRequestSources(config, config?.settings.secretProviders ?? {}, t)
     : NO_SOURCES;
 }

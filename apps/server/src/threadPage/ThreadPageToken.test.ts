@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -105,22 +106,30 @@ describe("ThreadPageToken", () => {
     }),
   );
 
-  it.effect("reads an unreadable token again only after the same wait", () =>
+  it.effect("leaves it to the resolver when to ask for an unreadable token again", () =>
     Effect.gen(function* () {
       const { vault, resolver } = fakeVault(undefined);
       yield* withTokens(tokenLayer(TOKEN_REFERENCE, resolver), (tokens) =>
         Effect.gen(function* () {
-          const error = yield* tokens.current.pipe(Effect.flip);
-          assert.equal(error._tag, "ThreadPageTokenUnreadableError");
-          // The cached failure and the one read again.
-          assert.equal(vault.reads, 2);
-          yield* tokens.current.pipe(Effect.flip);
-          assert.equal(vault.reads, 2);
+          const first = yield* Effect.exit(tokens.current);
+          yield* TestClock.adjust("1 hour");
+          const second = yield* Effect.exit(tokens.current);
+          assert.deepEqual([first, second].map(Exit.isFailure), [true, true]);
+          assert.equal(vault.reads, 1);
+        }),
+      );
+    }),
+  );
 
-          vault.token = "tp_back";
-          yield* TestClock.adjust("2 minutes");
-          assert.equal(yield* tokens.current, "tp_back");
-          assert.equal(vault.reads, 3);
+  it.effect("does not ask a person for the token again after a rejection", () =>
+    Effect.gen(function* () {
+      const { vault, resolver } = fakeVault("tp_old", { asksPerson: true });
+      yield* withTokens(tokenLayer(TOKEN_REFERENCE, resolver), (tokens) =>
+        Effect.gen(function* () {
+          yield* tokens.current;
+          vault.token = "tp_new";
+          assert.isTrue(Option.isNone(yield* tokens.afterRejection("tp_old")));
+          assert.equal(vault.reads, 1);
         }),
       );
     }),

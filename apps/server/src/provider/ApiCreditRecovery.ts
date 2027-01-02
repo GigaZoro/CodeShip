@@ -96,7 +96,7 @@ export const layer = Layer.effect(
       config: ClaudeSettings,
     ) {
       const key = isSecretReference(config.apiKey)
-        ? (yield* secrets.read([config.apiKey], { fresh: true }))[0]
+        ? (yield* secrets.read([config.apiKey], { mode: "refresh_all_keep_good" }))[0]
         : settingsSecretLiteral(config.apiKey);
       if (!key?.trim())
         return yield* new ApiCreditRecoveryError({

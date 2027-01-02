@@ -38,8 +38,9 @@ export class ThreadPageToken extends Context.Service<
     /** The token to send; `""` when none is saved. */
     readonly current: Effect.Effect<string, ThreadPageTokenUnreadableError | ServerSettingsError>;
     /**
-     * After ThreadPage refused `rejected`, reads a secret provider's token again, at most once a
-     * minute and less often while it keeps returning the refused one. Some newer token, or none.
+     * After ThreadPage refused `rejected`, reads the token again from a secret provider that asks
+     * nobody, at most once a minute and less often while it keeps returning the refused one. Some
+     * newer token, or none.
      */
     readonly afterRejection: (rejected: string) => Effect.Effect<Option.Option<string>>;
   }
@@ -58,7 +59,7 @@ const make = Effect.gen(function* () {
   const readSecret = (reference: SecretReference) =>
     resolver.read([reference]).pipe(Effect.map(([value]) => value || undefined));
 
-  const reread = (reference: SecretReference, rejected: string | undefined) =>
+  const reread = (reference: SecretReference, rejected: string) =>
     rereadLock.withPermits(1)(
       Effect.gen(function* () {
         // A caller that waited here may find the read it needed already done.
@@ -66,9 +67,11 @@ const make = Effect.gen(function* () {
         if (cached !== undefined && cached !== rejected) return Option.some(cached);
         const now = yield* Clock.monotonicTimeNanos;
         if (nextRereadAt !== null && now < nextRereadAt) return Option.none();
-        yield* resolver.invalidate([reference]);
-        const value = yield* readSecret(reference);
-        const renewed = value !== undefined && value !== rejected;
+        const [value] = Option.getOrElse(
+          yield* resolver.refreshUnattended([reference]),
+          (): ReadonlyArray<string> => [],
+        );
+        const renewed = value !== undefined && value !== "" && value !== rejected;
         rereadWait = renewed
           ? FIRST_REREAD_WAIT
           : rereadWait * 2n > LONGEST_REREAD_WAIT
@@ -86,12 +89,7 @@ const make = Effect.gen(function* () {
   const current = Effect.gen(function* () {
     const saved = yield* savedToken;
     if (!isSecretReference(saved)) return saved;
-    const value = yield* readSecret(saved);
-    if (value !== undefined) return value;
-    // A failed read stays cached, so only a read again can bring the token back.
-    const renewed = yield* reread(saved, undefined);
-    if (Option.isSome(renewed)) return renewed.value;
-    return yield* new ThreadPageTokenUnreadableError();
+    return (yield* readSecret(saved)) ?? (yield* new ThreadPageTokenUnreadableError());
   }).pipe(Effect.withSpan("ThreadPageToken.current"));
 
   const afterRejection: ThreadPageToken["Service"]["afterRejection"] = Effect.fn(

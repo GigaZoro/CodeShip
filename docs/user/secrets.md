@@ -18,7 +18,8 @@ Install the [1Password CLI](https://developer.1password.com/docs/cli/) on that s
 Credential fields in Settings (provider env vars, source control tokens, usage keys, device host tokens) include a source picker: choose **Value** for a literal value or select your 1Password provider and paste a reference like `op://vault/item/field`.
 
 - Click the check button to verify a reference immediately.
-- If a read fails, the message says what to do, for example to unlock 1Password on the server or to check the reference. Click **Refresh** in **Settings → Providers** after correcting the problem.
+- If a read fails, the message says what to do, for example to unlock 1Password on the server or to check the reference. Click **Refresh** in **Settings → Providers** after correcting the problem: it reads again what could not be read, and everything from a source that never asks you. T3.CodeShip keeps using the last value it read until a new one arrives.
+- After you change a login that the 1Password app reads, click the check button beside its reference. **Refresh** does not ask the app again for a value that it already gave.
 - A Claude plan account can use its plan login without the optional **API credits key**. An Antigravity account signed in with Google can run without its API key. An account that needs a key, such as a pay-per-use Claude account, waits until the key is readable.
 - Removing a secret provider clears fields referencing it in T3.CodeShip without touching 1Password.
 

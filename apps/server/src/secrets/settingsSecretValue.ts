@@ -37,9 +37,10 @@ export const resolveSettingsSecrets = Effect.fn("SettingsSecrets.resolve")(funct
 export const requireSettingsSecret = Effect.fn("SettingsSecrets.require")(function* (
   resolver: SecretResolver.SecretResolver["Service"],
   value: SettingsSecretValue,
+  mode: SecretResolver.SecretReadMode = "cached",
 ) {
   if (!isSecretReference(value)) return value;
-  const [secret] = yield* resolver.read([value]);
+  const [secret] = yield* resolver.read([value], { mode });
   if (secret === undefined || secret.trim() === "") {
     return yield* new SettingsSecretUnresolvedError(
       yield* SecretResolver.failureDetails(resolver, value),

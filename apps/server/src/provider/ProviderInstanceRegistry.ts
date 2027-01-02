@@ -391,17 +391,18 @@ const decodeEnabledEntry = Effect.fn("ProviderInstanceRegistry.decodeEnabledEntr
   return { driver, typedConfig: decoded.value };
 });
 
-const activeSecretReferencesOf = Effect.fn("ProviderInstanceRegistry.activeSecretReferencesOf")(
-  function* <R>(
-    driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>,
-    entry: ProviderInstanceConfig,
-  ) {
-    const decoded = yield* decodeEnabledEntry(driversById, entry);
-    return decoded === undefined
-      ? []
-      : activeSecretReferencesForDecoded(decoded.driver, entry, decoded.typedConfig);
-  },
-);
+/** What an enabled entry needs read before its driver can run. */
+export const activeSecretReferencesOf = Effect.fn(
+  "ProviderInstanceRegistry.activeSecretReferencesOf",
+)(function* <R>(
+  driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>,
+  entry: ProviderInstanceConfig,
+) {
+  const decoded = yield* decodeEnabledEntry(driversById, entry);
+  return decoded === undefined
+    ? []
+    : activeSecretReferencesForDecoded(decoded.driver, entry, decoded.typedConfig);
+});
 
 const hasReadingOptionalSecretIssue = (issues: OptionalSecretIssuesMap | undefined): boolean =>
   issues !== undefined && Object.values(issues).some((issue) => issue.status === "reading");
@@ -719,7 +720,6 @@ const makeReconcile = <R>(input: {
         }
       }
 
-      // Close changed/removed scopes before replacements to preserve one live scope per id.
       const removedIds: Array<ProviderInstanceId> = [];
       const replacedIds = new Set<ProviderInstanceId>();
       for (const [instanceId, live] of previousEntries) {
@@ -736,19 +736,6 @@ const makeReconcile = <R>(input: {
           replacedIds.add(instanceId);
         }
       }
-      const retiredIds = [...removedIds, ...replacedIds];
-      if (retiredIds.length > 0) {
-        const remaining = new Map(previousEntries);
-        for (const id of retiredIds) remaining.delete(id);
-        yield* Ref.set(state.entries, remaining);
-      }
-      for (const id of retiredIds) {
-        const live = previousEntries.get(id);
-        if (live) {
-          yield* Scope.close(live.scope, Exit.void).pipe(Effect.ignore);
-        }
-      }
-
       const parkedSnapshot = (instanceId: ProviderInstanceId, entry: ProviderInstanceConfig) => {
         const parked = previousSecretsUnreadable.get(instanceId);
         return !rebuild.has(instanceId) && parked !== undefined && entryEqual(parked, entry)
@@ -756,7 +743,8 @@ const makeReconcile = <R>(input: {
           : undefined;
       };
 
-      // Read every secret the builds below need in one go, so a vault unlocks once.
+      // Read every secret the builds below need in one go, so a vault unlocks once, and before
+      // anything closes, so the instances in use keep working while it waits for a person.
       const references = yield* Effect.forEach(nextRaw, ([rawInstanceId, entry]) =>
         Effect.gen(function* () {
           const instanceId = ProviderInstanceId.make(rawInstanceId);
@@ -770,6 +758,20 @@ const makeReconcile = <R>(input: {
       ).pipe(Effect.map((perEntry) => perEntry.flat()));
       if (references.length > 0 && !deferSecrets && !unattended) {
         yield* (yield* SecretResolver.SecretResolver).read(references);
+      }
+
+      // Close changed/removed scopes before replacements to preserve one live scope per id.
+      const retiredIds = [...removedIds, ...replacedIds];
+      if (retiredIds.length > 0) {
+        const remaining = new Map(previousEntries);
+        for (const id of retiredIds) remaining.delete(id);
+        yield* Ref.set(state.entries, remaining);
+      }
+      for (const id of retiredIds) {
+        const live = previousEntries.get(id);
+        if (live) {
+          yield* Scope.close(live.scope, Exit.void).pipe(Effect.ignore);
+        }
       }
 
       const builtEntries = new Map<ProviderInstanceId, LiveEntry>();
@@ -942,8 +944,8 @@ export const makeProviderInstanceRegistry = Effect.fn(
       );
 
   // Rebuilds an instance only when it was unavailable or its secrets changed, so a refresh does
-  // not restart providers whose credentials are the same. Without `checked` the cached values are
-  // dropped first; with it, only that reference takes the checked value and the rest carry over.
+  // not restart providers whose credentials are the same. `source` is how to read the secrets, or
+  // a checked value that only its own reference takes while the rest carry over.
   const reloadWhere = Effect.fn("ProviderInstanceRegistry.reloadWhere")(
     function* (
       select: (
@@ -951,8 +953,9 @@ export const makeProviderInstanceRegistry = Effect.fn(
         entry: ProviderInstanceConfig,
         references: ReadonlyArray<SecretReference>,
       ) => boolean,
-      checked?: CheckedSecret,
+      source: SecretResolver.SecretReadMode | CheckedSecret,
     ) {
+      const checked = typeof source === "string" ? undefined : source;
       const configMap = yield* Ref.get(configMapRef);
       const decodedTargets = yield* Effect.forEach(
         Object.entries(configMap),
@@ -981,11 +984,11 @@ export const makeProviderInstanceRegistry = Effect.fn(
         (target): target is NonNullable<typeof target> => target !== undefined,
       );
       if (targets.length === 0) return [];
-      if (checked === undefined) {
-        const resolver = yield* SecretResolver.SecretResolver;
-        const references = targets.flatMap((target) => target.references);
-        yield* resolver.invalidate(references);
-        yield* resolver.read(references);
+      if (typeof source === "string") {
+        yield* (yield* SecretResolver.SecretResolver).read(
+          targets.flatMap((target) => target.references),
+          { mode: source },
+        );
       }
       const live = yield* Ref.get(entries);
       const rebuild = new Set<ProviderInstanceId>();
@@ -1051,7 +1054,7 @@ export const makeProviderInstanceRegistry = Effect.fn(
     (instanceId) =>
       reloadWhere(
         (rawInstanceId) => instanceId === undefined || rawInstanceId === instanceId,
-        undefined,
+        instanceId === undefined ? "cached" : "refresh_all_keep_good",
       ).pipe(Effect.asVoid);
   const rebuild: ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutatorShape["rebuild"] = (
     instanceIds,

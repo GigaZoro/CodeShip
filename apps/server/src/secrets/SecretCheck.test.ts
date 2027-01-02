@@ -168,6 +168,8 @@ const setup = Effect.fn("SecretCheckTest.setup")(function* (
       secretProviders: Effect.succeed({
         [secretProvider]: { kind: FAKE_KIND, label: "Personal", config: {} },
       }),
+      startupReferences: Effect.succeed([]),
+      history: { load: () => Effect.undefined, save: () => Effect.void },
     }),
   );
   const { registry, mutator } = yield* ProviderInstanceRegistry.makeProviderInstanceRegistry({

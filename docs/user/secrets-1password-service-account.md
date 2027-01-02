@@ -96,7 +96,10 @@ Read-Host '1Password service account token' -AsSecureString | ConvertFrom-Secure
    what to do, and the server log names the source and the reason.
 
 CodeShip checks for changes hourly on eligible idle providers. Refresh after
-rotating a credential to pick it up sooner. To switch back, edit the source,
+rotating a credential to pick it up sooner. After a failed read CodeShip waits
+longer before each new try, up to an hour, and it stops its own reads for the
+day after 500 of them, because 1Password allows an account 1,000 a day. A
+restart does not reset either one. A check or **Refresh** always reads. To switch back, edit the source,
 select **Desktop integration**, and enter your 1Password account. To withdraw
 access, revoke the service account in 1Password and restart the server to
 clear cached values.

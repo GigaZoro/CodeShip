@@ -211,7 +211,7 @@ it.effect("checks Claude credit in expiry order and recovers only on metered suc
               Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Ref.get(providers) }),
               Layer.mock(SecretResolver.SecretResolver)({
                 read: (_, options) => {
-                  assert.isTrue(options?.fresh);
+                  assert.equal(options?.mode, "refresh_all_keep_good");
                   return Ref.get(credential).pipe(Effect.map((key) => [key]));
                 },
               }),

@@ -12,8 +12,8 @@ import {
   type ServerSettingsPatch,
 } from "@t3tools/contracts/settings";
 import * as NodeUtil from "node:util";
+import type * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -25,7 +25,6 @@ import * as Stream from "effect/Stream";
 
 import * as ManagedProviders from "../policy/managedProviders.ts";
 import * as Settings from "../serverSettings.ts";
-import * as SecretResolver from "../secrets/SecretResolver.ts";
 import { BUILT_IN_DRIVERS, type BuiltInDriversEnv } from "./builtInDrivers.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
@@ -50,8 +49,7 @@ type ProviderInstanceRegistryHydrationEnv =
   | ServerConfig.ServerConfig
   | Path.Path
   | FileSystem.FileSystem
-  // Secret provider reads.
-  | SecureRandom.SecureRandom
+  | SecretResolver.SecretResolver
   // The Claude runner counts its CLIs as running agents for port discovery.
   | PortScanner.PortDiscovery
   // Adapter ids read which subagent threads predate short ids.
@@ -169,8 +167,9 @@ export const layerSettingsSync = (
         Effect.gen(function* () {
           const current = yield* serverSettings.getSettings;
           yield* mutator.reconcile(deriveProviderInstanceConfigMap(current));
-          // Reconcile leaves instances parked on an unreadable secret alone,
-          // and a corrected secret provider is what can make them readable.
+          // Reconcile leaves instances parked on an unreadable secret alone, and a corrected
+          // secret provider is what can make them readable. The resolver forgot only what came
+          // from that provider, so no other one is asked again.
           const next = vaultConfigs(current);
           if (!NodeUtil.isDeepStrictEqual(secretProviders, next)) {
             secretProviders = next;
@@ -238,7 +237,6 @@ export const layer: Layer.Layer<
       Layer.provide(AcpRegistrySupport.layerFromHost),
       Layer.provide(providerHostLayer),
       Layer.provide(Layer.succeed(HostProcess.Environment, hostEnvironment)),
-      Layer.provide(SecretResolver.layer),
     );
 
     return layerSettingsSync(settingsChanges, initialSettings).pipe(

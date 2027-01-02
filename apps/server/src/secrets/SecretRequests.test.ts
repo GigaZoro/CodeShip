@@ -73,6 +73,8 @@ const fakeVault = () => {
     layer: SecretResolver.layer({
       drivers: [driver],
       secretProviders: Effect.succeed({ [vault]: { kind: FAKE_KIND, label: "Vault", config: {} } }),
+      startupReferences: Effect.succeed([]),
+      history: { load: () => Effect.undefined, save: () => Effect.void },
     }).pipe(Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   };
 };

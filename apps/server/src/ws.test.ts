@@ -39,6 +39,7 @@ import {
   WsServerRefreshProvidersRpc,
   WsSubscribeServerConfigRpc,
 } from "@t3tools/contracts/rpc";
+import { SecretProviderId } from "@t3tools/contracts/secretReference";
 import type {
   ServerConfig,
   ServerConfigStreamEvent,
@@ -3553,4 +3554,66 @@ it.effect("a session that can only read sees a workflow run but cannot steer it"
     );
     assert.deepEqual(calls, []);
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+it.effect("a refresh of everything reads all held secrets in one batch first", () =>
+  Effect.gen(function* () {
+    const calls: Array<string> = [];
+    const scopes = [AuthOrchestrationReadScope, AuthProvidersManageScope];
+    const key = (reference: string) => ({ provider: SecretProviderId.make("vault"), reference });
+    const services = Layer.mergeAll(
+      layerUnusedConfigRpcServices,
+      Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+      Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+      ServerSettings.layerTest({
+        usageLimitSources: {
+          hub: { kind: "cliproxy", url: "https://hub.test", managementKey: key("usage") },
+        },
+        threadPage: { apiToken: key("threadpage") },
+      } as never),
+      Layer.mock(SecretResolver.SecretResolver)({
+        read: (references, options) =>
+          Effect.sync(() => {
+            const names = references.map(({ reference }) => reference).join("+");
+            calls.push(`read ${names} ${options?.mode}`);
+            return references.map(() => "value");
+          }),
+      }),
+      Layer.mock(UsageLimitSources.UsageLimitSources)({
+        refresh: Effect.sync(() => void calls.push("refresh usage")),
+      }),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({
+        reloadSecretsAndRefresh: () => Effect.sync(() => (calls.push("refresh providers"), [])),
+      }),
+    );
+    const client = yield* RpcTest.makeClient(RpcGroup.make(WsServerRefreshProvidersRpc)).pipe(
+      Effect.provide(
+        layerWsRpc(
+          {
+            sessionId: AuthSessionId.make("refresh-test"),
+            subject: "refresh-test",
+            method: "browser-session-cookie",
+            scopes,
+          },
+          {},
+          yield* ServerBrowser.ServerBrowser,
+          () => Effect.void,
+          { secretReferences: true },
+        ).pipe(Layer.provide(services), Layer.merge(RpcAuthorization.layer(scopes))),
+      ),
+    );
+
+    yield* client[WS_METHODS.serverRefreshProviders]({ reloadSecrets: true });
+
+    assert.deepEqual(calls, [
+      "read usage+threadpage refresh_missing",
+      "refresh usage",
+      "refresh providers",
+    ]);
+  }).pipe(Effect.provide(layerWorkflowRpcTest)),
 );

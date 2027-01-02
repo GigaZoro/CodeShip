@@ -12,6 +12,8 @@ import {
   type ProviderSetupInput,
   ServerObservability,
   EnvironmentThemeId,
+  SecretProviderId,
+  SecretProviderKind,
   UsageLimitSourceId,
   type ServerConfig,
   type ServerConfigStreamEvent,
@@ -56,6 +58,7 @@ import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
+  offersSecretProviders,
   applyServerWelcomeEvent,
   createServerEnvironmentAtoms,
   decideRestartHold,
@@ -2692,4 +2695,27 @@ describe("manual update drain", () => {
         expect(AsyncResult.isSuccess(yield* Effect.promise(() => pending))).toBe(true);
       }).pipe(Effect.scoped),
   );
+});
+
+describe("offersSecretProviders", () => {
+  const vault = SecretProviderId.make("vault");
+  const settings = (secretProviders: ServerConfig["settings"]["secretProviders"]) => ({
+    settings: { ...DEFAULT_SERVER_SETTINGS, secretProviders },
+  });
+  const saved = settings({
+    [vault]: { kind: SecretProviderKind.make("onepassword"), label: "Vault", config: {} },
+  });
+
+  it.each([
+    ["a saved source", saved, true],
+    [
+      "a server that turns them on",
+      { ...settings({}), featureFlags: { secretProviders: true } },
+      true,
+    ],
+    ["neither", settings({}), false],
+    ["no config yet", null, false],
+  ] as const)("%s", (_, config, offered) => {
+    expect(offersSecretProviders(config)).toBe(offered);
+  });
 });

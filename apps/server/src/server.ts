@@ -561,6 +561,13 @@ const layerPersistence = WorktreeOwnershipStore.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerConfig),
 );
 
+// Layers memoize by reference, so everything that reads a secret shares this one resolver, and a
+// vault is asked once for what several of them need.
+const layerSecretResolver = SecretResolver.layer.pipe(
+  Layer.provide(layerServerSettings),
+  Layer.provide(layerPersistence),
+);
+
 const layerSessionHost = SessionHostService.layer.pipe(
   Layer.provide(layerPersistence),
   Layer.provide(ServerSecretStore.layer),
@@ -574,7 +581,7 @@ const layerAccountRouting = AccountRouting.layer.pipe(
 const layerVcsDriverRegistry = VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer));
 
 const layerSourceControlProviderRegistry = SourceControlProviderRegistry.layer.pipe(
-  Layer.provideMerge(SourceControlBuiltInDrivers.layer),
+  Layer.provideMerge(SourceControlBuiltInDrivers.layer.pipe(Layer.provide(layerSecretResolver))),
   Layer.provideMerge(GitVcsDriver.layer),
   Layer.provideMerge(layerVcsDriverRegistry),
 );
@@ -629,6 +636,7 @@ const layerGitManager = GitManager.layer.pipe(
     TextGeneration.layer.pipe(
       Layer.provide(AutoQuotaRouting.layer.pipe(Layer.provide(RuntimeLayer.layerProjectService))),
       Layer.provide(layerSourceControlProviderRegistry),
+      Layer.provide(layerSecretResolver),
     ),
   ),
 );
@@ -711,6 +719,7 @@ const layerPreview = Layer.empty.pipe(
 
 const layerDevice = DeviceService.layer.pipe(
   Layer.provide(SharedSettings.layer),
+  Layer.provide(layerSecretResolver),
   Layer.provide(layerServerSettings),
   Layer.provide(ProcessRunner.layer),
   Layer.provide(NetService.layer),
@@ -999,7 +1008,6 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
       ManualStepReviews.layer.pipe(Layer.provide(ManualStepReviewRepository.layer)),
     ),
     Layer.provideMerge(SecretCheck.layer),
-    Layer.provideMerge(SecretResolver.layer),
     // Above the settings it writes when a theme is applied.
     Layer.provideMerge(EnvironmentTheme.layer),
     Layer.provideMerge(layerServerSettings),
@@ -1023,7 +1031,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
         ),
         // One token service, so both share the limit on reading a rotated token again.
         Layer.mergeAll(ThreadPageManualSteps.layer, ThreadPageCheckAccess.layer).pipe(
-          Layer.provide(ThreadPageToken.layer.pipe(Layer.provide(SecretResolver.layer))),
+          Layer.provide(ThreadPageToken.layer),
         ),
         DetectedManualSteps.layer.pipe(Layer.provide(layerAccountRouting)),
       ),
@@ -1033,16 +1041,12 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     Layer.provideMerge(ProviderMcp.layer),
     // One runner for the server, so every client and the launch job share its update locks.
     Layer.provideMerge(ProviderMaintenanceRunner.layer),
-    Layer.provideMerge(
-      ApiCreditRecovery.layer.pipe(
-        Layer.provide(layerServerSettings),
-        Layer.provide(SecretResolver.layer),
-      ),
-    ),
+    Layer.provideMerge(ApiCreditRecovery.layer.pipe(Layer.provide(layerServerSettings))),
     Layer.provideMerge(ProviderRegistry.layer),
     Layer.provideMerge(
       ProviderInstanceRegistryHydration.layer.pipe(Layer.provide(SqlitePersistence.layerConfig)),
     ),
+    Layer.provideMerge(layerSecretResolver),
     // One gate for the server, below hydration so the Claude adapter sees it: layers memoize by
     // reference, so the runtime layer shares it.
     Layer.provideMerge(ProviderInstallationGate.layer),
@@ -1280,7 +1284,7 @@ const layerMakeRoutes = Layer.mergeAll(
         Layer.provide(SpeechModelStore.layer),
       ),
     ),
-    Layer.provide(CloudSpeech.layer.pipe(Layer.provide(SecretResolver.layer))),
+    Layer.provide(CloudSpeech.layer),
     Layer.provide(layerServerSettings),
     Layer.provide(PreviewAutomationBroker.layer),
     // One receipts instance: it times the drain the handoff ends, and the MCP tool reads it.

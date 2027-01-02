@@ -60,7 +60,6 @@ it.effect("keeps malformed source URLs encodable for config subscribers", () =>
       Layer.succeed(SecretResolver.SecretResolver, {
         label: (provider) => Effect.succeed(provider),
         read: (references) => Effect.succeed(references.map(() => undefined)),
-        invalidate: () => Effect.void,
         readFailureHint: () => Effect.undefined,
         refreshUnattended: () => Effect.succeedNone,
       }),
@@ -168,7 +167,6 @@ it.effect("publishes validated HTTP quotas as display-only accounts", () => {
         read: (references) => Effect.succeed(references.map(() => undefined)),
         readFailureHint: () => Effect.undefined,
         refreshUnattended: () => Effect.succeedNone,
-        invalidate: () => Effect.void,
       }),
       ServerSettings.layerTest({
         usageLimitSources: {
@@ -239,7 +237,6 @@ it.effect("reads a management key from its secret provider", () => {
               reference.reference === "cliproxy#key" ? "resolved-key" : undefined,
             ),
           ),
-        invalidate: () => Effect.void,
         readFailureHint: () => Effect.undefined,
         refreshUnattended: () => Effect.succeedNone,
       }),
@@ -308,7 +305,6 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
         read: (references) => Effect.succeed(references.map(() => undefined)),
         readFailureHint: () => Effect.undefined,
         refreshUnattended: () => Effect.succeedNone,
-        invalidate: () => Effect.void,
       }),
       Layer.succeed(
         HttpClient.HttpClient,

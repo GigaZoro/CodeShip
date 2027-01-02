@@ -27,20 +27,16 @@ const sources = configuredSecretSources({
 
 vi.mock(import("../../state/server"), async () => {
   const { Atom } = await import("effect/reactivity");
-  const featureFlags = { secretProviders: true };
-  const older = Atom.make({ featureFlags, secretReferences: true });
+  const older = Atom.make({ secretReferences: true });
   const local = Atom.make({
-    featureFlags,
     secretReferences: true,
     onePasswordLocalServiceAccount: true,
   });
   const unsupported = Atom.make({
-    featureFlags,
     secretReferences: true,
     onePasswordServiceAccount: false,
   });
   const supported = Atom.make({
-    featureFlags,
     secretReferences: true,
     onePasswordServiceAccount: true,
   });

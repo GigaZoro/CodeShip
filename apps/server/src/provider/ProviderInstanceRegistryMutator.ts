@@ -1,4 +1,4 @@
-/** Reconcile closes removed/replaced scopes before creating replacements: at most one live instance per id. */
+/** Reconcile reads the secrets it needs, then closes removed/replaced scopes before creating replacements: at most one live instance per id. */
 import type {
   ProviderInstanceConfigMap,
   ProviderInstanceId,
@@ -14,7 +14,10 @@ import type * as Scope from "effect/Scope";
  */
 export interface ProviderInstanceRegistryMutatorShape {
   readonly reconcile: (configMap: ProviderInstanceConfigMap) => Effect.Effect<void>;
-  /** Re-reads the secrets of every instance, or one, and rebuilds those whose secrets changed. */
+  /**
+   * Rebuilds the instances whose secrets changed or can be read again. One instance has its
+   * secrets read again; for all of them, the caller decides first which secrets to ask for again.
+   */
   readonly reloadSecrets: (instanceId?: ProviderInstanceId) => Effect.Effect<void>;
   /** Rebuilds these live instances from their current configuration and the host environment. */
   readonly rebuild: (instanceIds: ReadonlyArray<ProviderInstanceId>) => Effect.Effect<void>;

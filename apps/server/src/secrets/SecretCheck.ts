@@ -23,7 +23,9 @@ const make = Effect.gen(function* () {
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
 
   const check = Effect.fn("SecretCheck.check")(function* (reference: SecretReference) {
-    const [value] = yield* resolver.read([reference], { fresh: true });
+    const [value] = yield* resolver.read([reference], {
+      mode: "refresh_all_keep_good",
+    });
     if (value === undefined || value.trim() === "") {
       const { provider, readFailureHint } = yield* SecretResolver.failureDetails(
         resolver,

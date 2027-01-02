@@ -1,6 +1,6 @@
 import type { SecretReference } from "@t3tools/contracts/secretReference";
 import type { ServerSettingsError } from "@t3tools/contracts/settings";
-import { isSecretReference, SettingsSecretValue } from "@t3tools/contracts/settingsSecretValue";
+import { SettingsSecretValue } from "@t3tools/contracts/settingsSecretValue";
 import {
   CloudSpeechApiKey,
   CloudSpeechError,
@@ -202,10 +202,9 @@ export const layer = Layer.effect(
         const language = effectiveSpeechLanguage(cloudSpeechLanguages, options.speechLanguage);
         if (provider === "openrouter" && !(yield* models).some((entry) => entry.id === model))
           return yield* new CloudSpeechError({ provider, reason: "model-unavailable" });
-        // A vault that locked since the last recording must not authorize a new upload.
-        if (isSecretReference(source)) yield* resolver.invalidate([source]);
         const unreadable = () => new CloudSpeechError({ provider, reason: "unreadable-key" });
-        const key = yield* requireSettingsSecret(resolver, source).pipe(
+        // A vault that locked since the last recording must not authorize a new upload.
+        const key = yield* requireSettingsSecret(resolver, source, "live_verify_uncached").pipe(
           Effect.mapError(unreadable),
         );
         if (!isApiKey(key)) return yield* unreadable();

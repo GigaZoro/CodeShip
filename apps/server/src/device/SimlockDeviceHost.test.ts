@@ -166,7 +166,6 @@ const makeSecretResolver = (values: Record<string, string> = {}) =>
   Layer.succeed(SecretResolver.SecretResolver, {
     read: (references) =>
       Effect.succeed(references.map((reference) => values[reference.reference])),
-    invalidate: () => Effect.void,
     readFailureHint: () => Effect.undefined,
     refreshUnattended: () => Effect.succeedNone,
     label: (provider) => Effect.succeed(provider),

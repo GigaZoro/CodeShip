@@ -20,7 +20,6 @@ vi.mock("../../state/environments", async (importOriginal) => ({
         label: "Laptop",
         connection: { phase: "available" },
         serverConfig: {
-          featureFlags: { secretProviders: true },
           secretReferences: true,
           settings: {
             secretProviders: {
