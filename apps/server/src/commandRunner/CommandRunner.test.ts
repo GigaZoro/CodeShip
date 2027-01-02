@@ -674,13 +674,21 @@ const assertNoLinuxCommandProcesses = (workspace: string, units: ReadonlySet<str
   assert.deepStrictEqual(survivors, [], `Command processes left running in ${workspace}`);
 };
 
-/** A chat whose run is live, in its own folder, whose commands are stopped when the test ends. */
-const liveChat = (name: string) =>
+const tempFolder = (name: string) =>
+  NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), `t3-${name}-`)));
+
+/**
+ * A chat whose run is live, at its project's root unless it has a worktree, and whose commands run
+ * in `folders`. When the test ends, its commands are stopped and the folders removed.
+ */
+const chatIn = (name: string, folders: ReadonlyArray<string>, worktreePath?: string) =>
   Effect.gen(function* () {
-    const workspace = NodeFS.realpathSync(
-      NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), `t3-${name}-`)),
-    );
-    const parent = yield* seedLiveParent({ name, driver, modelSelection, worktreePath: workspace });
+    const parent = yield* seedLiveParent({
+      name,
+      driver,
+      modelSelection,
+      ...(worktreePath === undefined ? {} : { worktreePath }),
+    });
     const sql = yield* SqlClient.SqlClient;
     const processRunner = yield* ProcessRunner.ProcessRunner;
     const agentScope = yield* AgentScope;
@@ -756,16 +764,27 @@ const liveChat = (name: string) =>
           isLinuxHost
             ? Effect.promise(() =>
                 // A delivered signal can precede the kernel removing the process's cwd.
-                vi.waitFor(() => assertNoLinuxCommandProcesses(workspace, commandUnits)),
+                vi.waitFor(() => {
+                  for (const folder of folders) assertNoLinuxCommandProcesses(folder, commandUnits);
+                }),
               )
             : Effect.void,
         ),
         Effect.ensuring(
-          Effect.sync(() => NodeFS.rmSync(workspace, { recursive: true, force: true })),
+          Effect.sync(() => {
+            for (const folder of folders) NodeFS.rmSync(folder, { recursive: true, force: true });
+          }),
         ),
       ),
     );
-    return { ...parent, workspace };
+    return parent;
+  });
+
+/** A chat as `chatIn` makes it, in a worktree of its own. */
+const liveChat = (name: string) =>
+  Effect.gen(function* () {
+    const workspace = tempFolder(name);
+    return { ...(yield* chatIn(name, [workspace], workspace)), workspace };
   });
 
 const deletionOf = (threadId: ThreadId) =>
@@ -2843,18 +2862,12 @@ it.layer(layerTest, perTest)("a command run apart from its agent", (it) => {
         NodeFS.mkdirSync(scratchWorkspace, { recursive: true });
         NodeFS.mkdirSync(repoWorkspace, { recursive: true });
 
-        const scratchChat = yield* seedLiveParent({
-          name: "command-runner-scratch-trace",
-          driver,
-          modelSelection,
-          worktreePath: scratchWorkspace,
-        });
-        const repoChat = yield* seedLiveParent({
-          name: "command-runner-repo-trace",
-          driver,
-          modelSelection,
-          worktreePath: repoWorkspace,
-        });
+        const scratchChat = yield* chatIn(
+          "command-runner-scratch-trace",
+          [scratchWorkspace],
+          scratchWorkspace,
+        );
+        const repoChat = yield* chatIn("command-runner-repo-trace", [repoWorkspace], repoWorkspace);
         const printTraceCommand = isWindowsHost
           ? '[Console]::WriteLine(($env:GIT_TRACE2_EVENT, $env:GIT_TRACE2_MAX_FILES, $env:GIT_TRACE2_ENV_VARS -join "|"))'
           : 'printf "%s|%s|%s\\n" "${GIT_TRACE2_EVENT-}" "${GIT_TRACE2_MAX_FILES-}" "${GIT_TRACE2_ENV_VARS-}"';
@@ -3170,17 +3183,8 @@ it.layer(layerTest, perTest)("a command run apart from its agent", (it) => {
 
   it.effect("admits a chat at its project's root into the repository it lands before landing", () =>
     Effect.gen(function* () {
-      const chat = yield* seedLiveParent({
-        name: "command-root-lands-other",
-        driver,
-        modelSelection,
-      });
-      const otherCheckout = NodeFS.realpathSync(
-        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
-      );
-      yield* Effect.addFinalizer(() =>
-        Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
-      );
+      const otherCheckout = tempFolder("other-checkout");
+      const chat = yield* chatIn("command-root-lands-other", [otherCheckout]);
       const reservations: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
       const fullOtherRepository = Layer.mergeAll(
         RepoConcurrencyAdmission.layerTest((input) =>
@@ -3240,17 +3244,8 @@ it.layer(layerTest, perTest)("a command run apart from its agent", (it) => {
     "tells a chat at its project's root moving into another repository that memory is short",
     () =>
       Effect.gen(function* () {
-        const chat = yield* seedLiveParent({
-          name: "command-root-short-memory",
-          driver,
-          modelSelection,
-        });
-        const otherCheckout = NodeFS.realpathSync(
-          NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
-        );
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
-        );
+        const otherCheckout = tempFolder("other-checkout");
+        const chat = yield* chatIn("command-root-short-memory", [otherCheckout]);
         const reservations: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
         const fullOtherRepository = Layer.mergeAll(
           RepoConcurrencyAdmission.layerTest((input) =>
@@ -3307,24 +3302,11 @@ it.layer(layerTest, perTest)("a command run apart from its agent", (it) => {
     "remembers where a chat at its project's root was refused until it works there ($name)",
     ({ name, refusal }) =>
       Effect.gen(function* () {
-        const chat = yield* seedLiveParent({
-          name: `command-root-refused-${name}`,
-          driver,
-          modelSelection,
-        });
         const checkouts = ["first", "second", "earlier"].map((checkout) =>
-          NodeFS.realpathSync(
-            NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), `t3-refused-${checkout}-`)),
-          ),
+          tempFolder(`refused-${checkout}`),
         );
         const [first, second, earlier] = checkouts as [string, string, string];
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            for (const checkout of checkouts) {
-              NodeFS.rmSync(checkout, { recursive: true, force: true });
-            }
-          }),
-        );
+        const chat = yield* chatIn(`command-root-refused-${name}`, checkouts);
         let full = true;
         const otherRepositories = Layer.mergeAll(
           RepoConcurrencyAdmission.layerTest(() =>
@@ -3392,17 +3374,8 @@ it.layer(layerTest, perTest)("a command run apart from its agent", (it) => {
 
   it.effect("gives a retry its recorded command back once that repository is full", () =>
     Effect.gen(function* () {
-      const chat = yield* seedLiveParent({
-        name: "command-root-retries-other",
-        driver,
-        modelSelection,
-      });
-      const otherCheckout = NodeFS.realpathSync(
-        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
-      );
-      yield* Effect.addFinalizer(() =>
-        Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
-      );
+      const otherCheckout = tempFolder("other-checkout");
+      const chat = yield* chatIn("command-root-retries-other", [otherCheckout]);
       let full = false;
       const otherRepository = Layer.mergeAll(
         RepoConcurrencyAdmission.layerTest(() =>
@@ -3453,17 +3426,8 @@ it.layer(layerTest, perTest)("a command run apart from its agent", (it) => {
 
   it.effect("gives simultaneous requests for a repository's last slot one task", () =>
     Effect.gen(function* () {
-      const chat = yield* seedLiveParent({
-        name: "command-root-races-other",
-        driver,
-        modelSelection,
-      });
-      const otherCheckout = NodeFS.realpathSync(
-        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
-      );
-      yield* Effect.addFinalizer(() =>
-        Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
-      );
+      const otherCheckout = tempFolder("other-checkout");
+      const chat = yield* chatIn("command-root-races-other", [otherCheckout]);
       const threads = yield* ThreadManagement.ThreadManagementService;
       const secondRead = yield* Deferred.make<void>();
       let reads = 0;
@@ -3536,17 +3500,8 @@ it.layer(layerTest, perTest)("a command run apart from its agent", (it) => {
 
   it.effect("checks a chat's next command only after its first one there is recorded", () =>
     Effect.gen(function* () {
-      const chat = yield* seedLiveParent({
-        name: "command-root-twice-in-other",
-        driver,
-        modelSelection,
-      });
-      const otherCheckout = NodeFS.realpathSync(
-        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
-      );
-      yield* Effect.addFinalizer(() =>
-        Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
-      );
+      const otherCheckout = tempFolder("other-checkout");
+      const chat = yield* chatIn("command-root-twice-in-other", [otherCheckout]);
       let checks = 0;
       const otherRepository = Layer.mergeAll(
         RepoConcurrencyAdmission.layerTest(() =>
@@ -3587,7 +3542,14 @@ it.layer(layerTest, perTest)("a command run apart from its agent", (it) => {
       yield* withServer((runner) =>
         Effect.all([start("twice-in-other-1")(runner), start("twice-in-other-2")(runner)], {
           concurrency: "unbounded",
-        }).pipe(Effect.tap(() => nextWake(chat.threadId))),
+        }).pipe(
+          // The cleanup reaches neither command before it has started.
+          Effect.tap(([first, second]) =>
+            Effect.forEach([first, second], ({ logPath }) =>
+              awaitFile(NodePath.join(NodePath.dirname(logPath), "exit-status")),
+            ),
+          ),
+        ),
       ).pipe(Effect.provide(otherRepository));
 
       assert.equal(checks, 1);
