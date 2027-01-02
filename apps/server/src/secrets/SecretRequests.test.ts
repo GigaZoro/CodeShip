@@ -48,18 +48,24 @@ const fakeVault = () => {
   const state = { unlocked: true, values: new Map([["fake://github/token", "ghp_from_vault"]]) };
   const driver = defineSecretProviderDriver({
     kind: FAKE_KIND,
-    readFailureHint: () => "Unlock the desktop vault.",
     definition: defineSecretProvider({
       kind: FAKE_KIND,
       label: "Fake",
       configSchema: Schema.Struct({}),
-      isReference: (reference) => reference.startsWith("fake://"),
+      referenceRule: () => ({
+        isReference: (reference) => reference.startsWith("fake://"),
+        invalidReferenceMessage: "Use fake://item.",
+      }),
       referencePlaceholder: "fake://item",
-      invalidReferenceMessage: "Use fake://item.",
     }),
     read: (_config, references) =>
       Effect.sync(() =>
-        references.map((reference) => (state.unlocked ? state.values.get(reference) : undefined)),
+        references.map((reference) => {
+          const value = state.unlocked ? state.values.get(reference) : undefined;
+          return value === undefined
+            ? { _tag: "Failed", reason: "locked", hint: "Unlock the desktop vault." }
+            : { _tag: "Resolved", value };
+        }),
       ),
   });
   return {

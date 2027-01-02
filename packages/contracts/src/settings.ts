@@ -2382,6 +2382,7 @@ export const ServerSettingsOperation = Schema.Literals([
   "remove-stale-secret",
   "write-secret",
   "write-secret-provider",
+  "write-secret-reference",
   "write-file",
   "prepare-directory",
   "write-managed-setting",
@@ -2405,8 +2406,13 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
     /** For `write-managed-setting`: the locked dot path and who manages it. */
     managedSetting: Schema.optional(Schema.String),
     managedBy: Schema.optional(Schema.String),
-    /** For `use-disallowed-provider`: the provider's name as users know it. */
+    /**
+     * The name users know it by: of the provider for `use-disallowed-provider`, of the secret
+     * provider for `write-secret-reference`.
+     */
     providerLabel: Schema.optional(Schema.String),
+    /** For `write-secret-reference`: what to enter instead. */
+    hint: Schema.optional(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
@@ -2425,6 +2431,13 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
         this.managedBy,
         this.providerLabel ?? this.providerInstanceId ?? "this",
       );
+    }
+    if (this.operation === "write-secret-reference") {
+      const place =
+        this.environmentVariable === undefined
+          ? "one of its saved references"
+          : `the reference in the environment variable ${this.environmentVariable}`;
+      return `"${this.providerLabel ?? "This secret source"}" cannot read ${place}. ${this.hint ?? "Enter a valid secret reference."}`;
     }
     const provider =
       this.providerInstanceId === undefined ? "" : ` for provider ${this.providerInstanceId}`;

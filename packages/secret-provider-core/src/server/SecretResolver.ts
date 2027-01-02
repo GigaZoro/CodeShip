@@ -10,15 +10,19 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
-import type { SecretProviderDriver, SecretProviderDriverServices } from "./driver.ts";
+import type {
+  SecretProviderDriver,
+  SecretProviderDriverServices,
+  SecretReadFailure,
+} from "./driver.ts";
 
 export class SecretResolver extends Context.Service<
   SecretResolver,
   {
     /**
      * Values in input order; `undefined` marks a reference that could not be read. `fresh` asks the
-     * provider again and returns what it answered, but an unreadable or empty answer does not
-     * replace a value that is already held.
+     * provider again and returns what it answered, but a failed read does not replace a value that
+     * is already held.
      */
     readonly read: (
       references: ReadonlyArray<SecretReference>,
@@ -28,6 +32,7 @@ export class SecretResolver extends Context.Service<
     readonly invalidate: (references?: ReadonlyArray<SecretReference>) => Effect.Effect<void>;
     /** The name the user gave a secret provider, or its id when it has none or is gone. */
     readonly label: (provider: SecretReference["provider"]) => Effect.Effect<string>;
+    /** What to do about the last read of `reference`, if that read failed. */
     readonly readFailureHint: (reference: SecretReference) => Effect.Effect<string | undefined>;
     /** First checks every reference. An interactive source or a failed read leaves the cache intact. */
     readonly refreshUnattended: (
@@ -43,6 +48,8 @@ interface CachedSecret {
   // A provider whose config changed, such as another account, reads again.
   readonly config: string;
   readonly value: string | undefined;
+  /** Why the last read failed; `value` is then the one an earlier read got, if any did. */
+  readonly failure: SecretReadFailure | undefined;
 }
 
 const decodeConfigWith = Schema.decodeUnknownOption<Schema.Codec<unknown, unknown>>;
@@ -77,7 +84,6 @@ export const make = Effect.fn("SecretResolver.make")(function* (options: {
     const entry = provider === undefined ? undefined : driversByKind.get(provider.kind);
     if (provider === undefined || entry === undefined) return undefined;
     const { driver, decodeConfig } = entry;
-    if (!driver.definition.isReference(reference.reference)) return undefined;
     const config = decodeConfig(provider.config);
     return Option.isNone(config)
       ? undefined
@@ -87,16 +93,35 @@ export const make = Effect.fn("SecretResolver.make")(function* (options: {
   const isCached = (reference: SecretReference, plan: ReadablePlan) =>
     cache.get(cacheKey(reference))?.config === plan.configKey;
 
+  const held = (reference: SecretReference, plan: ReadablePlan | undefined) =>
+    plan !== undefined && isCached(reference, plan) ? cache.get(cacheKey(reference)) : undefined;
+
+  const ask = Effect.fn("SecretResolver.ask")(function* (
+    provider: SecretReference["provider"],
+    { driver, config }: ReadablePlan,
+    references: ReadonlyArray<string>,
+  ) {
+    const outcomes = yield* driver.read(config, references);
+    const counts = new Map<string, number>();
+    for (const outcome of outcomes) {
+      if (outcome._tag === "Resolved") continue;
+      const failure = `${outcome.reason}: ${outcome.hint}`;
+      counts.set(failure, (counts.get(failure) ?? 0) + 1);
+    }
+    if (counts.size > 0) {
+      yield* Effect.logWarning("Could not read secrets", {
+        provider,
+        kind: driver.kind,
+        failures: Object.fromEntries(counts),
+      });
+    }
+    return outcomes;
+  });
+
   const answer = (
     references: ReadonlyArray<SecretReference>,
     plans: ReadonlyArray<ReadablePlan | undefined>,
-  ) =>
-    references.map((reference, index) => {
-      const plan = plans[index];
-      return plan !== undefined && isCached(reference, plan)
-        ? cache.get(cacheKey(reference))?.value
-        : undefined;
-    });
+  ) => references.map((reference, index) => held(reference, plans[index])?.value);
 
   // Cache hits answer without the lock, so a read waiting on an unlock never stalls a cached one.
   const read: SecretResolver["Service"]["read"] = Effect.fn("SecretResolver.read")(function* (
@@ -115,7 +140,7 @@ export const make = Effect.fn("SecretResolver.make")(function* (options: {
     return yield* semaphore.withPermits(1)(
       Effect.gen(function* () {
         const wanted = new Map<
-          string,
+          SecretReference["provider"],
           {
             readonly plan: ReadablePlan;
             readonly byReference: Map<string, Array<SecretReference>>;
@@ -132,16 +157,18 @@ export const make = Effect.fn("SecretResolver.make")(function* (options: {
           wanted.set(reference.provider, group);
         });
         const answered = new Map<string, string | undefined>();
-        for (const { plan, byReference } of wanted.values()) {
-          const values = yield* plan.driver.read(plan.config, [...byReference.keys()]);
+        for (const [provider, { plan, byReference }] of wanted) {
+          const outcomes = yield* ask(provider, plan, [...byReference.keys()]);
           [...byReference.values()].forEach((sameReference, index) => {
-            const value = values[index];
-            const readable = value !== undefined && value.trim() !== "";
+            const outcome = outcomes[index];
+            const value = outcome?._tag === "Resolved" ? outcome.value : undefined;
             for (const reference of sameReference) {
               answered.set(cacheKey(reference), value);
-              if (!fresh || readable || !isCached(reference, plan)) {
-                cache.set(cacheKey(reference), { config: plan.configKey, value });
-              }
+              cache.set(cacheKey(reference), {
+                config: plan.configKey,
+                value: value ?? held(reference, plan)?.value,
+                failure: outcome?._tag === "Failed" ? outcome : undefined,
+              });
             }
           });
         }
@@ -177,7 +204,7 @@ export const make = Effect.fn("SecretResolver.make")(function* (options: {
       Effect.gen(function* () {
         const providers = yield* options.secretProviders;
         const groups = new Map<
-          string,
+          SecretReference["provider"],
           { plan: ReadablePlan; references: Array<SecretReference> }
         >();
         for (const reference of references) {
@@ -189,14 +216,20 @@ export const make = Effect.fn("SecretResolver.make")(function* (options: {
         }
 
         const refreshed = new Map<string, CachedSecret & { value: string }>();
-        for (const { plan, references: selected } of groups.values()) {
+        for (const [provider, { plan, references: selected }] of groups) {
           const unique = [...new Set(selected.map(({ reference }) => reference))];
-          const values = yield* plan.driver.read(plan.config, unique);
-          const byReference = new Map(unique.map((reference, index) => [reference, values[index]]));
+          const outcomes = yield* ask(provider, plan, unique);
+          const byReference = new Map(
+            unique.map((reference, index) => [reference, outcomes[index]]),
+          );
           for (const reference of selected) {
-            const value = byReference.get(reference.reference);
-            if (value === undefined) return Option.none();
-            refreshed.set(cacheKey(reference), { config: plan.configKey, value });
+            const outcome = byReference.get(reference.reference);
+            if (outcome?._tag !== "Resolved") return Option.none();
+            refreshed.set(cacheKey(reference), {
+              config: plan.configKey,
+              value: outcome.value,
+              failure: undefined,
+            });
           }
         }
         for (const [key, secret] of refreshed) cache.set(key, secret);
@@ -209,10 +242,7 @@ export const make = Effect.fn("SecretResolver.make")(function* (options: {
 
   const readFailureHint = (reference: SecretReference) =>
     options.secretProviders.pipe(
-      Effect.map((providers) => {
-        const plan = planFor(providers, reference);
-        return plan?.driver.readFailureHint?.(plan.config);
-      }),
+      Effect.map((providers) => held(reference, planFor(providers, reference))?.failure?.hint),
     );
 
   return SecretResolver.of({ read, invalidate, label, readFailureHint, refreshUnattended });

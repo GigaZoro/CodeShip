@@ -3,6 +3,7 @@ import type {
   ProviderInstanceConfig,
   ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
+import type { SecretReference } from "@t3tools/contracts/secretReference";
 import {
   AntigravitySettings,
   ClaudeSettings,
@@ -171,6 +172,34 @@ export function mapSettingsSecretValues(
     }
     return next;
   });
+}
+
+export interface StoredSecretReference {
+  readonly reference: SecretReference;
+  readonly providerInstanceId?: string;
+  readonly environmentVariable?: string;
+}
+
+/** Every secret reference in `settings`, by the secret name of its slot. */
+export function settingsSecretReferences(
+  settings: ServerSettings,
+): ReadonlyMap<string, StoredSecretReference> {
+  const references = new Map<string, StoredSecretReference>();
+  mapSettingsSecretValues(settings, (value, secretName) => {
+    if (isSecretReference(value)) references.set(secretName, { reference: value });
+    return value;
+  });
+  for (const [providerInstanceId, { environment }] of Object.entries(settings.providerInstances)) {
+    for (const { name, value } of environment ?? []) {
+      if (!isSecretReference(value)) continue;
+      references.set(providerEnvironmentSecretName(providerInstanceId, name), {
+        reference: value,
+        providerInstanceId,
+        environmentVariable: name,
+      });
+    }
+  }
+  return references;
 }
 
 function mapSecretFieldGroups(
