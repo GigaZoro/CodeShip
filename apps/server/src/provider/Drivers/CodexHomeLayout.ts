@@ -18,8 +18,8 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
+import { fileSystemFailure } from "@t3tools/shared/systemErrorTag";
 import { acquireFileLock } from "../FileLock.ts";
-import { fileSystemFailure } from "../fileSystemFailure.ts";
 
 export interface CodexHomeLayout {
   readonly mode: "direct" | "authOverlay";
@@ -453,9 +453,6 @@ const windowsFileFingerprint = Effect.fn("CodexHomeLayout.windowsFileFingerprint
   };
 });
 
-const isMissingPath = (error: { readonly cause?: unknown }) =>
-  error.cause instanceof Error && "code" in error.cause && error.cause.code === "ENOENT";
-
 // link never replaces a path, so a file a writer recreated between our checks is kept.
 const linkUnlessPresent = (fileSystem: FileSystem.FileSystem, existing: string, newPath: string) =>
   fileSystem.link(existing, newPath).pipe(
@@ -470,7 +467,7 @@ const windowsLeftoverPath = (entryPath: string, kind: "aside" | "link") =>
 const isWindowsSymlink = (entryPath: string) =>
   windowsFileVersion(entryPath).pipe(
     Effect.map((info) => info.symlink),
-    Effect.catchIf(isMissingPath, () => Effect.succeed(false)),
+    Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false)),
   );
 
 const windowsContentHash = Effect.fn("CodexHomeLayout.windowsContentHash")(function* (
@@ -664,7 +661,7 @@ const shareFileOnWindows = Effect.fn("CodexHomeLayout.shareFileOnWindows")(funct
   const shared = yield* windowsFileVersion(target);
   // exists follows links, so a dangling symlink here would never be replaced.
   const current = yield* windowsFileVersion(link).pipe(
-    Effect.catchIf(isMissingPath, () => Effect.void),
+    Effect.catchReason("PlatformError", "NotFound", () => Effect.void),
   );
   const matchesContent = (info: { readonly fingerprint: string | undefined }) =>
     record?.target === target &&

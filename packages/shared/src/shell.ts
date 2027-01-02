@@ -18,6 +18,7 @@ import type { ShellEnvironmentPatch } from "@t3tools/contracts/resourceTelemetry
 import * as HostProcess from "./HostProcess.ts";
 import * as Context from "effect/Context";
 import { routineSpan } from "./observability.ts";
+import { systemErrorTag } from "./systemErrorTag.ts";
 import { windowsSystem32Path } from "./windowsSystem.ts";
 const SHELL_ENV_NAME_PATTERN = /^[A-Z0-9_]+$/;
 const WINDOWS_PATH_DELIMITER = ";";
@@ -1190,11 +1191,7 @@ export const requireSpawnDirectory = Effect.fn("shell.requireSpawnDirectory")(fu
     try: () => NodeFS.promises.stat(NodePath.resolve(cwd)),
     catch: (cause) =>
       PlatformError.systemError({
-        _tag: hasErrnoCode(cause, "ENOENT")
-          ? "NotFound"
-          : hasErrnoCode(cause, "EACCES") || hasErrnoCode(cause, "EPERM")
-            ? "PermissionDenied"
-            : "BadResource",
+        _tag: systemErrorTag((cause as NodeJS.ErrnoException).code),
         module: "FileSystem",
         method: "stat",
         pathOrDescriptor: cwd,

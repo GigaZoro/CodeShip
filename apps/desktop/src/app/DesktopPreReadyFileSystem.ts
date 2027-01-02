@@ -1,23 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Effect's Node FileSystem is async, and pre-ready startup must not yield before the Clerk bridge registers its privileged scheme.
 import * as NodeFS from "node:fs";
-import { systemErrorTag } from "@t3tools/shared/systemErrorTag";
+import { fileSystemFailure } from "@t3tools/shared/systemErrorTag";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as PlatformError from "effect/PlatformError";
 
 const syncFs = <A>(method: string, path: string, run: () => A) =>
-  Effect.try({
-    try: run,
-    catch: (cause) =>
-      PlatformError.systemError({
-        _tag: systemErrorTag((cause as NodeJS.ErrnoException | undefined)?.code),
-        module: "FileSystem",
-        method,
-        pathOrDescriptor: path,
-        cause,
-      }),
-  });
+  Effect.try({ try: run, catch: fileSystemFailure(method, path) });
 
 /** @public */
 export const make = FileSystem.makeNoop({

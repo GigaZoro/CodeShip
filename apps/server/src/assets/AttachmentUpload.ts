@@ -7,13 +7,13 @@ import {
   AttachmentUploadSigningKeyError,
 } from "@t3tools/contracts/assets";
 import { isSvgAttachment } from "@t3tools/shared/image";
+import { fileSystemFailure } from "@t3tools/shared/systemErrorTag";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
@@ -208,17 +208,7 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
         if (error.reason._tag === "AlreadyExists") return Effect.succeed(false);
         return Effect.tryPromise({
           try: () => NodeFSP.copyFile(partPath, finalPath, NodeFSP.constants.COPYFILE_EXCL),
-          catch: (cause) =>
-            PlatformError.systemError({
-              _tag:
-                cause instanceof Error && "code" in cause && cause.code === "EEXIST"
-                  ? "AlreadyExists"
-                  : "Unknown",
-              module: "FileSystem",
-              method: "copyFile",
-              pathOrDescriptor: finalPath,
-              cause,
-            }),
+          catch: fileSystemFailure("copyFile", finalPath),
         }).pipe(
           Effect.as(true),
           Effect.catchIf(

@@ -7,10 +7,10 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { vi } from "vite-plus/test";
 
-import { systemErrorTag } from "./systemErrorTag.ts";
+import { fileSystemFailure } from "./systemErrorTag.ts";
 
-it.layer(NodeServices.layer)("systemErrorTag", (it) => {
-  it.effect("gives each code Node knows the tag that FileSystem gives an error with it", () =>
+it.layer(NodeServices.layer)("fileSystemFailure", (it) => {
+  it.effect("types an error with each code Node knows exactly as FileSystem types it", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const readdir = yield* Effect.acquireRelease(
@@ -18,20 +18,16 @@ it.layer(NodeServices.layer)("systemErrorTag", (it) => {
         (spy) => Effect.sync(() => spy.mockRestore()),
       );
       const codes = Object.keys(NodeOS.constants.errno);
-
-      const expected = yield* Effect.forEach(codes, (code) => {
-        readdir.mockRejectedValueOnce(Object.assign(new Error(code), { code }));
-        return Effect.map(Effect.flip(fs.readDirectory("folder")), ({ reason }) => [
-          code,
-          reason._tag,
-        ]);
-      });
-
       assert.include(codes, "EPERM");
-      assert.deepStrictEqual(
-        codes.map((code) => [code, systemErrorTag(code)]),
-        expected,
-      );
+
+      // The last one is no code of Node's, but every object has a property with that name.
+      for (const code of [...codes, "toString"]) {
+        const cause = Object.assign(new Error(code), { code, syscall: "scandir" });
+        readdir.mockRejectedValueOnce(cause);
+        const expected = yield* Effect.flip(fs.readDirectory("folder"));
+        const actual = fileSystemFailure("readDirectory", "folder")(cause);
+        assert.deepStrictEqual({ ...actual.reason }, { ...expected.reason });
+      }
     }),
   );
 });
