@@ -578,7 +578,11 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32" || !holds)(
       Effect.gen(function* () {
         const launch = {
           command: "/bin/sh",
-          args: ["-c", 'trap "/bin/sleep 1; exit 3" TERM; /bin/sleep 600 & echo ready; wait'],
+          // Its child ignores SIGTERM: one that died first would end the `wait`, and the shell with 0.
+          args: [
+            "-c",
+            'trap "" TERM; /bin/sleep 600 & trap "/bin/sleep 1; exit 3" TERM; echo ready; wait',
+          ],
           env: { ...process.env, PATH: "/t3-group-missing" },
         };
         const held = holdProcessGroup(launch, { fd: 3, endGroupAfterSeconds: 5 })!;
