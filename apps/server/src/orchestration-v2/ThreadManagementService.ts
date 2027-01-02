@@ -13,7 +13,6 @@ import {
   modelSelectionsEqual,
   pickedModelOptions,
   pinnedModelSelection,
-  withModelSelectionOptions,
 } from "@t3tools/shared/model";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
@@ -101,6 +100,7 @@ import * as Stream from "effect/Stream";
 
 import { boundedCandidates, type DispatchRecorder, evidenceKey } from "./StopDecisionEvidence.ts";
 import * as AccountRouting from "./AccountRouting.ts";
+import { withoutRaise } from "./autoEffortRaise.ts";
 import { provenAutoRoute } from "./autoRouteProof.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
 import {
@@ -1700,7 +1700,9 @@ const make = Effect.gen(function* () {
     }
     if (
       (command.type !== "message.dispatch" && command.type !== "delegated_task.request") ||
-      command.crossProviderFailoverFrom !== undefined
+      command.crossProviderFailoverFrom !== undefined ||
+      // A steer the turn did not read comes back with the route it was sent on.
+      (command.type === "message.dispatch" && command.autoRoute !== undefined)
     ) {
       return Effect.succeed(command);
     }
@@ -1797,14 +1799,7 @@ const make = Effect.gen(function* () {
           const owner = pinnedModelSelection(thread.modelSelection);
           const proven = yield* provenAutoRoute(orchestrator, thread);
           // Auto moves the chat on the effort it chose. The chat is raised again where it lands.
-          const saved = proven?.raisedFrom ?? owner;
-          const withoutRaise = (target: ModelSelection) =>
-            modelSelectionsEqual(
-              { ...target, instanceId: owner.instanceId, model: owner.model },
-              owner,
-            )
-              ? withModelSelectionOptions(target, saved.options)
-              : target;
+          const saved = withoutRaise(owner, proven);
           const autoRequest: ModelSelection = { ...selection, quotaAwareAuto: true };
           const stay = {
             ...command,
@@ -1817,7 +1812,7 @@ const make = Effect.gen(function* () {
             command.type === "message.dispatch" &&
             command.automaticContinuationOfRunId !== undefined &&
             !modelSelectionsEqual(selection, owner)
-              ? withoutRaise(pinnedModelSelection(selection))
+              ? withoutRaise(pinnedModelSelection(selection), proven)
               : undefined;
           const acceptsRecovery =
             command.type === "message.dispatch" && !recoveryTarget

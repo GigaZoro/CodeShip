@@ -1362,7 +1362,7 @@ export const OrchestrationV2Run = Schema.Struct({
   ),
   /** This queued selection needs a matching Auto decision before it can start. */
   queueNeedsAutoRoute: Schema.optional(Schema.Literal(true)),
-  /** Someone picked this queued message's model in an Auto chat, which can be the one Auto runs. */
+  /** Someone picked this queued message's model, which can be the one Auto runs by the time it starts. */
   queuePickedModel: Schema.optional(Schema.Literal(true)),
   /** A changed account invalidates the decision, but the task's routing requirements still apply. */
   queueRoutingConstraints: ForwardCompatibleOptional(AutoRouteConstraints),

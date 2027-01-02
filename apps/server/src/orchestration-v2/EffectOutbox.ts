@@ -2,6 +2,7 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
+  ForwardCompatibleOptional,
   MessageId,
   NodeId,
   NonNegativeInt,
@@ -14,6 +15,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import {
   ProviderApprovalDecision,
   ProviderUserInputAnswers,
@@ -76,6 +78,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerTurnId: ProviderTurnId,
     messageId: MessageId,
     modelSelection: Schema.optional(ModelSelection),
+    /** The Auto decision behind `modelSelection`, for a message that gets a turn of its own. */
+    autoRoute: ForwardCompatibleOptional(AutoRouteDecision),
     steerFollowUpAfterRunOrdinal: Schema.optional(NonNegativeInt),
     /** See the run's field: a result the turn does not read waits in line for a seat of its own. */
     deliversResult: Schema.optional(Schema.Literal(true)),
