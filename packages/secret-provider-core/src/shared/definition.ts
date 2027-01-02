@@ -1,20 +1,33 @@
 import type { SecretProviderKind } from "@t3tools/contracts/settings";
-import type * as Schema from "effect/Schema";
+import * as Schema from "effect/Schema";
+
+/** The references one configuration can read, and what to tell someone who entered another. */
+export interface SecretReferenceRule {
+  readonly isReference: (reference: string) => boolean;
+  readonly invalidReferenceMessage: string;
+}
 
 /** What clients and the server both need to know about one kind of secret provider. */
 export interface SecretProviderDefinition<Config = unknown> {
   readonly kind: SecretProviderKind;
   readonly label: string;
   readonly configSchema: Schema.Codec<Config, unknown>;
-  /** Whether `reference` is syntax this kind can read. */
-  readonly isReference: (reference: string) => boolean;
+  /** Undefined when `config` is not a configuration of this kind. */
+  readonly referenceRule: (config: unknown) => SecretReferenceRule | undefined;
   readonly referencePlaceholder: string;
-  readonly invalidReferenceMessage: string;
 }
 
 export const defineSecretProvider = <Config>(
-  definition: SecretProviderDefinition<Config>,
-): SecretProviderDefinition<Config> => definition;
+  definition: Omit<SecretProviderDefinition<Config>, "referenceRule"> & {
+    readonly referenceRule: (config: Config) => SecretReferenceRule;
+  },
+): SecretProviderDefinition<Config> => {
+  const isConfig = Schema.is(definition.configSchema);
+  return {
+    ...definition,
+    referenceRule: (config) => (isConfig(config) ? definition.referenceRule(config) : undefined),
+  };
+};
 
 export interface SecretProviderDefinitionRegistry {
   readonly definitions: ReadonlyArray<SecretProviderDefinition>;

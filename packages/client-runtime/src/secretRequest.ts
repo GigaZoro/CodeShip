@@ -173,18 +173,21 @@ const NO_SOURCES: ReadonlyArray<SecretRequestSource> = [];
 
 // Secret provider packages author this text in English; the same English, translatable here.
 function invalidSecretReferenceText(message: string, resolve: typeof t = t): string {
-  return message === "Use a 1Password reference like op://vault/item/field."
-    ? resolve(msg("Use a 1Password reference like {example}."), {
+  switch (message) {
+    case "Use a 1Password reference like op://vault/item/field.":
+      return resolve(msg("Use a 1Password reference like {example}."), {
         example: "op://vault/item/field",
-      })
-    : message;
+      });
+    case "Use a 1Password reference without spaces or query parameters. Use IDs for names with spaces.":
+      return resolve(
+        msg(
+          "Use a 1Password reference without spaces or query parameters. Use IDs for names with spaces.",
+        ),
+      );
+    default:
+      return message;
+  }
 }
-const decodeConfigByKind = new Map(
-  builtInSecretProviderDefinitions.definitions.map((definition) => [
-    definition.kind,
-    Schema.decodeUnknownOption(definition.configSchema),
-  ]),
-);
 
 /** Empty unless the server accepts reference answers; providers this build cannot read are left out. */
 export function secretRequestSources(
@@ -202,25 +205,16 @@ export function configuredSecretSources(
 ): ReadonlyArray<SecretRequestSource> {
   return (Object.keys(providers) as Array<SecretProviderId>).flatMap((id) => {
     const provider = providers[id];
-    const definition =
-      provider === undefined ? undefined : builtInSecretProviderDefinitions.find(provider.kind);
-    if (
-      provider === undefined ||
-      definition === undefined ||
-      decodeConfigByKind.get(definition.kind)?.(provider.config)._tag !== "Some"
-    ) {
-      return [];
-    }
+    const definition = provider && builtInSecretProviderDefinitions.find(provider.kind);
+    const rule = definition?.referenceRule(provider?.config);
+    if (provider === undefined || definition === undefined || rule === undefined) return [];
     return [
       {
         id,
         label: provider.label,
-        isReference: definition.isReference,
+        isReference: rule.isReference,
         referencePlaceholder: definition.referencePlaceholder,
-        invalidReferenceMessage: invalidSecretReferenceText(
-          definition.invalidReferenceMessage,
-          resolve,
-        ),
+        invalidReferenceMessage: invalidSecretReferenceText(rule.invalidReferenceMessage, resolve),
       },
     ];
   });

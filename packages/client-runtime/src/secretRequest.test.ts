@@ -153,6 +153,32 @@ describe("secretRequestSources", () => {
     expect(secretRequestSources({ secretRequestReferences: true }, {})).toEqual([]);
   });
 
+  it("holds a reference to what its sign-in method can read, in the person's language", () => {
+    const sources = secretRequestSources(
+      { secretRequestReferences: true },
+      Object.fromEntries(
+        [
+          { account: "my" },
+          { auth: "service-account" },
+          { auth: "linux-service-account" },
+          { auth: "from_a_newer_build" },
+        ].map((config, index) => [
+          SecretProviderId.make(`source-${index}`),
+          { kind: SecretProviderKind.make("one_password"), label: "1Password", config },
+        ]),
+      ),
+      () => "translated",
+    );
+    expect(sources.map((source) => source.isReference("op://vault/my item/field"))).toEqual([
+      true,
+      true,
+      false,
+    ]);
+    expect(sources.map((source) => source.invalidReferenceMessage)).toEqual(
+      sources.map(() => "translated"),
+    );
+  });
+
   it("answers with a reference only in the provider's syntax", () => {
     const [source] = secretRequestSources({ secretRequestReferences: true }, providers);
     if (source === undefined) throw new Error("expected a source");

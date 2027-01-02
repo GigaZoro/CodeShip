@@ -10,7 +10,10 @@ import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
-import { defineSecretProviderDriver } from "@t3tools/secret-provider-core/server/driver";
+import {
+  defineSecretProviderDriver,
+  type SecretReadOutcome,
+} from "@t3tools/secret-provider-core/server/driver";
 import { defineSecretProvider } from "@t3tools/secret-provider-core/shared/definition";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -73,23 +76,31 @@ const setup = Effect.fn("SecretCheckTest.setup")(function* (
 
   const secretDriver = defineSecretProviderDriver({
     kind: FAKE_KIND,
-    readFailureHint: () => "Verify the server token.",
     definition: defineSecretProvider({
       kind: FAKE_KIND,
       label: "Fake",
       configSchema: Schema.Struct({}),
-      isReference: (value) => value.startsWith("fake://"),
+      referenceRule: () => ({
+        isReference: (value) => value.startsWith("fake://"),
+        invalidReferenceMessage: "Use fake://item.",
+      }),
       referencePlaceholder: "fake://item",
-      invalidReferenceMessage: "Use fake://item.",
     }),
     read: (_config, references) =>
       Effect.forEach(references, (reference) =>
         (options.beforeRead?.(reference) ?? Effect.void).pipe(
           Effect.andThen(
-            Effect.sync(() => {
+            Effect.sync((): SecretReadOutcome => {
               reads.push(reference);
               const answers = vault.get(reference) ?? [];
-              return answers.length > 1 ? answers.shift() : answers[0];
+              const value = answers.length > 1 ? answers.shift() : answers[0];
+              return value === undefined
+                ? {
+                    _tag: "Failed",
+                    reason: "provider_unavailable",
+                    hint: "Verify the server token.",
+                  }
+                : { _tag: "Resolved", value };
             }),
           ),
         ),

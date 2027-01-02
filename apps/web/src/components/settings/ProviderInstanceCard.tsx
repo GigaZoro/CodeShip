@@ -48,7 +48,7 @@ import { normalizeProviderAccentColor } from "../../providerInstances";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
-import { SecretSourceInput, type SecretSource } from "./SecretSourceInput";
+import { SecretSourceInput } from "./SecretSourceInput";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Switch } from "../ui/switch";
 import { ManagedControl, ManagedNotice } from "../ManagedPolicy";
@@ -56,6 +56,7 @@ import { useManagedPolicy } from "../../state/managedPolicy";
 import { useServerConfigs } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import type { SecretRequestSource } from "@t3tools/client-runtime/secret-request";
 import { creditGrantLeftText } from "@t3tools/client-runtime/usage-holds";
 import { isManagedDriverAllowed } from "@t3tools/contracts";
 import {
@@ -309,7 +310,7 @@ function ProviderEnvironmentFieldRow(props: {
   ) => void;
   readonly onRemove: (field: ProviderEnvironmentField) => void;
   readonly managedReason?: string | undefined;
-  readonly secretSources: ReadonlyArray<SecretSource>;
+  readonly secretSources: ReadonlyArray<SecretRequestSource>;
   readonly environmentId?: EnvironmentId | undefined;
 }) {
   const inputId = `${props.idPrefix}-environment-${props.field.name}`;
@@ -371,7 +372,7 @@ export function ProviderEnvironmentSection(props: {
   readonly onChange: (environment: ReadonlyArray<ProviderInstanceEnvironmentVariable>) => void;
   /** Variables an administrator's policy pins: listed by name, never editable or removable. */
   readonly managed?: { readonly names: ReadonlySet<string>; readonly reason: string } | undefined;
-  readonly secretSources?: ReadonlyArray<SecretSource>;
+  readonly secretSources?: ReadonlyArray<SecretRequestSource>;
   readonly environmentId?: EnvironmentId | undefined;
 }) {
   const [storedDraft, setDraft] = useState(() =>
@@ -720,7 +721,7 @@ interface ProviderInstanceCardProps {
   readonly isUpdating?: boolean | undefined;
   readonly onAcceptUrlAuth?: ((action: AcpRegistryUrlAuthAction) => void) | undefined;
   readonly environmentId?: EnvironmentId | undefined;
-  readonly secretSources?: ReadonlyArray<SecretSource>;
+  readonly secretSources?: ReadonlyArray<SecretRequestSource>;
   readonly projectOverride?: ProjectOverrideControl | undefined;
   /**
    * Set when the account arrived through shared settings: the machine it came from, or null when
@@ -737,7 +738,7 @@ interface ProviderInstanceCardProps {
 }
 
 const EMPTY_ACP_PROJECTS: NonNullable<ProviderInstanceCardProps["acpProjects"]> = [];
-const NO_SECRET_SOURCES: ReadonlyArray<SecretSource> = [];
+const NO_SECRET_SOURCES: ReadonlyArray<SecretRequestSource> = [];
 const NO_CUSTOM_MODELS: ReadonlyArray<CustomModelDefinition> = [];
 
 /**

@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the fake `op` reads the template the driver wrote.
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -22,8 +23,9 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { vi } from "vite-plus/test";
 
-import { OnePasswordAccount } from "../shared/definition.ts";
+import { OnePasswordAccount, type OnePasswordSecretProviderConfig } from "../shared/definition.ts";
 import { driver } from "./driver.ts";
 
 const encoder = new TextEncoder();
@@ -37,6 +39,7 @@ type OpResult = {
   readonly code?: number;
   readonly hang?: boolean;
   readonly delay?: Duration.Input;
+  readonly onExit?: () => void;
 };
 
 type Installed = Readonly<Record<string, { readonly uid?: number; readonly mode?: number }>>;
@@ -114,6 +117,7 @@ function fakeOp(
             exitCode: result.hang
               ? Effect.never
               : Effect.sleep(result.delay ?? 0).pipe(
+                  Effect.andThen(Effect.sync(() => result.onExit?.())),
                   Effect.as(ChildProcessSpawner.ExitCode(result.code ?? 0)),
                 ),
             isRunning: Effect.succeed(false),
@@ -159,13 +163,41 @@ function assertOwnFolders(
   assert.isFalse(NodeFS.existsSync(directory));
 }
 
+const TEMPLATE_REFERENCE = /\{\{ (.+?) \}\}/g;
+const templateOf = (args: ReadonlyArray<string>) =>
+  NodeFS.readFileSync(args[args.indexOf("-i") + 1]!, "utf8");
+const askedFor = (args: ReadonlyArray<string>) =>
+  Array.from(templateOf(args).matchAll(TEMPLATE_REFERENCE), ([, reference]) => reference!);
+
 // Answers `op inject` by substituting each `{{ reference }}` in the template file it was handed.
 const injectFrom =
-  (secrets: Readonly<Record<string, string>>) =>
-  (args: ReadonlyArray<string>): OpResult => {
-    const template = NodeFS.readFileSync(args[args.indexOf("-i") + 1]!, "utf8");
-    return { stdout: template.replace(/\{\{ (\S+) \}\}/g, (_, reference) => secrets[reference]!) };
-  };
+  (secretOf: (reference: string) => string) =>
+  (args: ReadonlyArray<string>): OpResult => ({
+    stdout: templateOf(args).replace(TEMPLATE_REFERENCE, (_, reference) => secretOf(reference)),
+  });
+
+const opError = (text: string): OpResult => ({
+  code: 1,
+  stderr: `[ERROR] 2027/01/02 10:00:00 ${text}\n`,
+});
+
+/** Each value, or the reason there is none. */
+// Keeps the template off real disk I/O, so the virtual clock alone drives a read that fails.
+const noTemplateFile = FileSystem.layerNoop({
+  makeTempFileScoped: () => Effect.succeed("/template"),
+  writeFileString: () => Effect.void,
+});
+
+const read = (config: OnePasswordSecretProviderConfig, references: ReadonlyArray<string>) =>
+  driver
+    .read(config, references)
+    .pipe(
+      Effect.map((outcomes) =>
+        outcomes.map((outcome) =>
+          outcome._tag === "Resolved" ? outcome.value : { failed: outcome.reason },
+        ),
+      ),
+    );
 
 describe("1Password driver", () => {
   it.runIf(isDarwinHost)(
@@ -251,7 +283,7 @@ describe("1Password driver", () => {
       const file = NodePath.join(root, "codeship-1password", "service-account.dpapi");
       yield* fs.writeFileString(file, `${encrypted}\r\n`);
       const op = fakeOp((args, command) => {
-        if (args.includes("read")) return { stdout: "value" };
+        if (args.includes("inject")) return injectFrom(() => "value")(args);
         assert.equal(command.command, windowsPowerShellPath(env));
         const storeEnv: NodeJS.ProcessEnv = {};
         for (const [key, value] of Object.entries(command.options.env ?? {})) {
@@ -268,131 +300,255 @@ describe("1Password driver", () => {
         if (result.error) throw result.error;
         return { code: result.status ?? 1, stdout: result.stdout };
       });
-      const read = driver
-        .read(localServiceAccount, ["op://Vault/Item/key"])
-        .pipe(Effect.provide(op.layer), Effect.provideService(HostProcess.Environment, env));
-      assert.deepStrictEqual(yield* read, ["value"]);
+      const reading = read(localServiceAccount, ["op://Vault/Item/key"]).pipe(
+        Effect.provide(op.layer),
+        Effect.provideService(HostProcess.Environment, env),
+      );
+      assert.deepStrictEqual(yield* reading, ["value"]);
       assertOwnFolders(op.commands[1]!, "win32", token);
       yield* fs.writeFileString(file, encrypted.slice(0, -2));
-      assert.deepStrictEqual(yield* read, [undefined]);
+      assert.deepStrictEqual(yield* reading, [{ failed: "provider_unavailable" }]);
       assert.lengthOf(op.commands, 3);
       assert.equal(op.commands[2]?.command, windowsPowerShellPath(env));
     }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)),
   );
 
-  it("offers recovery for the configured authentication method", () => {
-    assert.match(driver.readFailureHint?.({ account }) ?? "", /unlock/i);
-    assert.match(
-      driver.readFailureHint?.(localServiceAccount) ?? "",
-      /macOS.*Windows.*CLI.*token/i,
-    );
-    assert.match(driver.readFailureHint?.(serviceAccount) ?? "", /Linux.*field grant/i);
-    assert.isUndefined(driver.readFailureHint?.({ auth: "unknown" }));
-  });
-
-  it.effect("reads one reference from the account", () => {
-    const op = fakeOp(() => ({ stdout: "sk-live" }));
-    return Effect.gen(function* () {
-      assert.deepStrictEqual(yield* driver.read({ account }, ["op://Private/OpenAI/credential"]), [
-        "sk-live",
-      ]);
-      assert.deepStrictEqual(op.invocations, [
-        [
-          "--cache=false",
-          "read",
-          "--account=my.1password.com",
-          "--no-newline",
-          "op://Private/OpenAI/credential",
-        ],
-      ]);
-    }).pipe(Effect.provide(op.layer));
-  });
-
-  it.effect("reads a failed reference as undefined", () => {
-    const op = fakeOp(() => ({ code: 1, stderr: "[ERROR] account is locked" }));
-    return Effect.gen(function* () {
-      assert.deepStrictEqual(yield* driver.read({ account }, ["op://Private/OpenAI/credential"]), [
-        undefined,
-      ]);
-    }).pipe(Effect.provide(op.layer));
-  });
-
   it.effect("reads every reference in a single call", () => {
-    const op = fakeOp(
-      injectFrom({
-        "op://Private/OpenAI/credential": "sk-a",
-        "op://Private/Anthropic/key": " sk-b\n",
-      }),
-    );
+    const secrets: Record<string, string> = {
+      "op://Private/Open AI/credential": "sk-a",
+      "op://Private/Anthropic/key": " sk-b\n",
+    };
+    const op = fakeOp(injectFrom((reference) => secrets[reference]!));
     return Effect.gen(function* () {
-      const values = yield* driver.read({ account }, [
-        "op://Private/OpenAI/credential",
-        "op://Private/Anthropic/key",
-      ]);
+      assert.deepStrictEqual(yield* read({ account }, Object.keys(secrets)), ["sk-a", " sk-b\n"]);
+      assert.deepStrictEqual(
+        op.invocations.map((args) => args.slice(0, 4)),
+        [["--cache=false", "inject", "--account=my.1password.com", "-i"]],
+      );
+    }).pipe(Effect.provide(op.layer));
+  });
 
-      assert.deepStrictEqual(values, ["sk-a", " sk-b\n"]);
-      assert.strictEqual(op.invocations.length, 1);
-      assert.deepStrictEqual(op.invocations[0]?.slice(0, 3), [
-        "--cache=false",
-        "inject",
-        "--account=my.1password.com",
+  it.effect("says that a field is empty", () => {
+    const op = fakeOp(injectFrom((reference) => (reference === "op://V/A/key" ? " \n" : "sk-b")));
+    return Effect.gen(function* () {
+      assert.deepStrictEqual(yield* read({ account }, ["op://V/A/key", "op://V/B/key"]), [
+        { failed: "not_found" },
+        "sk-b",
+      ]);
+      assert.lengthOf(op.invocations, 1);
+    }).pipe(Effect.provide(op.layer));
+  });
+
+  it.effect("reads the other eight of nine references when one item is gone", () => {
+    const references = Array.from({ length: 9 }, (_, index) => `op://V/ITEM${index}/key`);
+    const asked: Array<ReadonlyArray<string>> = [];
+    const op = fakeOp((args) => {
+      const wanted = askedFor(args);
+      asked.push(wanted);
+      return wanted.includes(references[4]!)
+        ? opError("could not find items: ITEM4 in batch vault item response for vault abc")
+        : injectFrom((reference) => `value of ${reference}`)(args);
+    });
+    return Effect.gen(function* () {
+      assert.deepStrictEqual(
+        yield* read({ account }, references),
+        references.map((reference, index) =>
+          index === 4 ? { failed: "not_found" } : `value of ${reference}`,
+        ),
+      );
+      assert.deepStrictEqual(asked, [
+        references,
+        references.filter((reference) => reference !== references[4]),
       ]);
     }).pipe(Effect.provide(op.layer));
   });
 
-  it.effect("falls back to one read at a time when the batch fails", () => {
+  it.effect("leaves out what op names, one kind of failure after another", () => {
+    const references = ["op://Gone/A/key", "op://V/B/key", "op://V/C/login.key", "op://V/D/key"];
+    const op = fakeOp((args) => {
+      const wanted = askedFor(args);
+      if (wanted.includes("op://Gone/A/key"))
+        return opError('"Gone" isn\'t a vault in this account.');
+      if (wanted.includes("op://V/B/key"))
+        return opError("could not find items: B in batch vault item response for vault abc");
+      if (wanted.includes("op://V/C/login.key"))
+        return opError("item 'V/C' does not have a field 'login.key'");
+      return injectFrom(() => "sk-d")(args);
+    });
+    return Effect.gen(function* () {
+      assert.deepStrictEqual(yield* read({ account }, references), [
+        { failed: "not_found" },
+        { failed: "not_found" },
+        { failed: "not_found" },
+        "sk-d",
+      ]);
+      assert.lengthOf(op.invocations, 4);
+    }).pipe(Effect.provide(op.layer));
+  });
+
+  it.effect.each([
+    ["locked", "authorization prompt dismissed, please try again"],
+    ["timeout", "request timeout"],
+    ["provider_unavailable", "connecting to desktop app: cannot connect"],
+    ["rate_limited", "Too many requests. Your client has been rate-limited."],
+  ] as const)("asks once when the whole read failed: %s", ([reason, text]) => {
+    const op = fakeOp(() => opError(text));
+    return Effect.gen(function* () {
+      assert.deepStrictEqual(yield* read({ account }, ["op://V/A/key", "op://V/B/key"]), [
+        { failed: reason },
+        { failed: reason },
+      ]);
+      assert.lengthOf(op.invocations, 1);
+    }).pipe(Effect.provide(op.layer));
+  });
+
+  it.effect.each([
+    ["once where someone must approve it", { account }, 1],
+    ["twice where nobody is asked", localServiceAccount, 2],
+  ] as const)("reads after an unknown error %s", ([_, config, injects]) => {
     const op = fakeOp((args) =>
-      args.includes("inject")
-        ? { code: 1, stderr: '[ERROR] could not resolve "op://Private/Gone/key"' }
-        : args.at(-1) === "op://Private/Gone/key"
-          ? { code: 1, stderr: "[ERROR] item not found" }
-          : { stdout: "sk-a" },
+      args.includes("inject") ? opError("something new") : { stdout: "ops_test-token" },
     );
     return Effect.gen(function* () {
-      const values = yield* driver.read({ account }, [
-        "op://Private/OpenAI/credential",
-        "op://Private/Gone/key",
+      assert.deepStrictEqual(yield* read(config, ["op://V/A/key", "op://V/B/key"]), [
+        { failed: "unknown_error" },
+        { failed: "unknown_error" },
       ]);
-
-      assert.deepStrictEqual(values, ["sk-a", undefined]);
-      assert.strictEqual(op.invocations.length, 3);
-    }).pipe(Effect.provide(op.layer));
+      assert.lengthOf(
+        op.invocations.filter((args) => args.includes("inject")),
+        injects,
+      );
+    }).pipe(Effect.provide(op.layer), Effect.provideService(HostProcess.Platform, "darwin"));
   });
 
-  it.effect("does not read one at a time after the batch times out", () => {
+  it.effect("ends a batch that does not answer, and does not ask again", () => {
     const op = fakeOp(() => ({ hang: true }));
     return Effect.gen(function* () {
-      const reading = yield* driver
-        .read({ account }, ["op://Private/OpenAI/credential", "op://Private/Anthropic/key"])
-        .pipe(Effect.forkChild);
+      const reading = yield* read({ account }, ["op://V/A/key", "op://V/B/key"]).pipe(
+        Effect.forkChild,
+      );
       yield* Deferred.await(op.spawned);
       yield* TestClock.adjust("1 minute");
 
-      assert.deepStrictEqual(yield* Fiber.join(reading), [undefined, undefined]);
-      assert.strictEqual(op.invocations.length, 1);
+      assert.deepStrictEqual(yield* Fiber.join(reading), [
+        { failed: "timeout" },
+        { failed: "timeout" },
+      ]);
+      assert.lengthOf(op.invocations, 1);
     }).pipe(Effect.provide(op.layer));
   });
 
-  it.effect("gives up within the read timeout when a slow batch fails", () => {
-    const op = fakeOp((args) =>
-      args.includes("inject")
-        ? { code: 1, delay: "40 seconds" }
-        : { stdout: "sk-a", delay: "40 seconds" },
-    );
-    // Keeps the temp template off real disk I/O so the virtual clock alone drives the read.
-    const templateFile = FileSystem.layerNoop({
-      makeTempFileScoped: () => Effect.succeed("/template"),
-      writeFileString: () => Effect.void,
-    });
+  it.effect.each([
+    ["darwin", "starts op by name"],
+    ["win32", "looks op up on the disk first"],
+  ] as const)("gives up within the read timeout when slow batches fail: %s %s", ([platform]) => {
+    let item = 0;
+    const op = fakeOp(() => ({
+      ...opError(`could not find items: ITEM${item++} in batch vault item response for vault abc`),
+      delay: "40 seconds",
+    }));
     return Effect.gen(function* () {
-      const reading = yield* driver
-        .read({ account }, ["op://Private/OpenAI/credential", "op://Private/Anthropic/key"])
-        .pipe(Effect.andThen(Clock.currentTimeMillis), Effect.forkChild);
+      const reading = yield* read({ account }, [
+        "op://V/ITEM0/key",
+        "op://V/ITEM1/key",
+        "op://V/ITEM2/key",
+      ]).pipe(
+        Effect.flatMap((values) =>
+          Effect.map(Clock.currentTimeMillis, (endedAt) => ({ values, endedAt })),
+        ),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(op.spawned);
       yield* TestClock.adjust("5 minutes");
 
-      assert.isAtMost(yield* Fiber.join(reading), 45_000);
-    }).pipe(Effect.provide(Layer.merge(op.layer, templateFile)));
+      const { values, endedAt } = yield* Fiber.join(reading);
+      assert.isAtMost(endedAt, 45_000);
+      assert.deepStrictEqual(values, [
+        { failed: "not_found" },
+        { failed: "timeout" },
+        { failed: "timeout" },
+      ]);
+    }).pipe(
+      Effect.provide(Layer.merge(op.layer, noTemplateFile)),
+      Effect.provideService(HostProcess.Platform, platform),
+    );
   });
+
+  it.effect("opens one approval window at a time, whichever account asks", () => {
+    let running = 0;
+    let most = 0;
+    const op = fakeOp(() => {
+      most = Math.max(most, (running += 1));
+      return {
+        ...opError("authorization prompt dismissed, please try again"),
+        delay: "1 second",
+        onExit: () => (running -= 1),
+      };
+    });
+    return Effect.gen(function* () {
+      const reading = yield* Effect.forEach(
+        [account, OnePasswordAccount.make("work.1password.com")],
+        (account) => read({ account }, ["op://V/A/key"]),
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(op.spawned);
+      yield* TestClock.adjust("5 seconds");
+
+      assert.deepStrictEqual(yield* Fiber.join(reading), [
+        [{ failed: "locked" }],
+        [{ failed: "locked" }],
+      ]);
+      assert.equal(most, 1);
+    }).pipe(
+      Effect.provide(Layer.merge(op.layer, noTemplateFile)),
+      Effect.provideService(HostProcess.Platform, "darwin"),
+    );
+  });
+
+  // On Windows `op` can be a batch file, which cmd.exe starts from one line of text.
+  it.live("reads through a script named op when paths hold spaces", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "cs-op-test-" });
+      const tools = NodePath.join(root, "My tools (1)", "1Password & CLI");
+      const temp = NodePath.join(root, "Some One", "Temp");
+      yield* fs.makeDirectory(tools, { recursive: true });
+      yield* fs.makeDirectory(temp, { recursive: true });
+      yield* isWindowsHost
+        ? fs.writeFileString(
+            NodePath.join(tools, "op.cmd"),
+            `@echo off\r\n"${process.execPath}" "%~dp0op.cjs" %*\r\n`,
+          )
+        : fs.writeFileString(
+            NodePath.join(tools, "op"),
+            `#!/bin/sh\nexec "${process.execPath}" "\${0%/*}/op.cjs" "$@"\n`,
+            { mode: 0o755 },
+          );
+      yield* fs.writeFileString(
+        NodePath.join(tools, "op.cjs"),
+        [
+          "const args = process.argv.slice(2);",
+          'const template = require("node:fs").readFileSync(args.pop(), "utf8");',
+          'const flags = args.join("|");',
+          'process.stdout.write(template.replace(/\\{\\{ (.+?) \\}\\}/g, "$1 from " + flags) + "\\n");',
+        ].join("\n"),
+      );
+      // The person's own op would ask them to approve the read, so nothing else is on the PATH.
+      vi.stubEnv("PATH", tools);
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+      const values = yield* read({ account }, ["op://V/Open AI/key", "op://V/A/key"]).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          makeTempFileScoped: (options) => fs.makeTempFileScoped({ ...options, directory: temp }),
+        }),
+      );
+      const flags = `--cache=false|inject|--account=${account}|-i`;
+      assert.deepStrictEqual(values, [
+        `op://V/Open AI/key from ${flags}`,
+        `op://V/A/key from ${flags}`,
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
 
   it.effect.each(["darwin", "win32"] as const)(
     "uses only the host service token for unattended reads on %s",
@@ -400,13 +556,13 @@ describe("1Password driver", () => {
       const reference = "op://CodeShip/Claude/API key";
       const token = "ops_test-token";
       const op = fakeOp((args) =>
-        args.includes("read") ? { stdout: " key\n" } : { stdout: token + "\n" },
+        args.includes("inject") ? injectFrom(() => " key\n")(args) : { stdout: token + "\n" },
       );
       return Effect.gen(function* () {
         assert.isTrue(driver.unattended?.(localServiceAccount));
-        assert.deepStrictEqual(yield* driver.read(localServiceAccount, [reference]), [" key\n"]);
+        assert.deepStrictEqual(yield* read(localServiceAccount, [reference]), [" key\n"]);
         assert.lengthOf(op.commands, 2);
-        const [store, read] = op.commands;
+        const [store, batch] = op.commands;
         assert.match(
           store!.command,
           platform === "darwin" ? /^\/usr\/bin\/security$/ : /powershell\.exe$/i,
@@ -424,12 +580,11 @@ describe("1Password driver", () => {
             PSModulePath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules",
           });
         }
-        assert.isFalse(read!.options.extendEnv);
-        assert.isFalse(read!.options.shell);
-        assertOwnFolders(read!, platform, token);
+        assert.isFalse(batch!.options.extendEnv);
+        assert.isFalse(batch!.options.shell);
+        assertOwnFolders(batch!, platform, token);
         assert.deepStrictEqual(op.daemonBlocked, [false, platform === "darwin"]);
-        assert.include(read!.args, "--cache=false");
-        assert.equal(read!.args.at(-1), reference);
+        assert.include(batch!.args, "--cache=false");
         assert.notInclude(JSON.stringify(op.invocations), token);
         assert.notInclude(JSON.stringify(op.invocations), "--account");
       }).pipe(
@@ -448,47 +603,44 @@ describe("1Password driver", () => {
     },
   );
 
-  it.effect(
-    "keeps a partial batch on the same service account without prompting or logging credentials",
-    () => {
-      const references = ["op://CodeShip/Claude/credential", "op://Other/Unknown/credential"];
-      const token = "ops_test-token";
-      const op = fakeOp((args) => {
-        if (args.includes("find-generic-password")) return { stdout: token };
-        if (args.at(-1) === references[0]) return { stdout: "first" };
-        return { code: 1, stdout: "partial", stderr: token };
-      });
-      const messages: unknown[] = [];
-      const logger = Logger.make(({ message }) => messages.push(message));
-      return Effect.gen(function* () {
-        assert.deepStrictEqual(yield* driver.read(localServiceAccount, references), [
-          "first",
-          undefined,
-        ]);
-        assert.lengthOf(op.commands, 4);
-        for (const child of op.commands.slice(1)) {
-          assertOwnFolders(child, "darwin", token);
-          assert.isFalse(child.options.extendEnv);
-        }
-        assert.deepStrictEqual(op.daemonBlocked, [false, true, true, true]);
-        assert.notInclude(JSON.stringify(messages), token);
-        assert.notInclude(JSON.stringify(messages), "op://");
-      }).pipe(
-        Effect.provide(Layer.merge(op.layer, Logger.layer([logger], { mergeWithExisting: false }))),
-        Effect.provideService(HostProcess.Platform, "darwin"),
+  it.effect("asks again on the same service account, and logs no credentials", () => {
+    const token = "ops_test-token";
+    const op = fakeOp((args) => {
+      if (args.includes("find-generic-password")) return { stdout: token };
+      return askedFor(args).length === 2
+        ? opError(`item 'Other/Unknown' does not have a field 'credential' ${token}`)
+        : injectFrom(() => "first")(args);
+    });
+    const messages: unknown[] = [];
+    const logger = Logger.make(({ message }) => messages.push(message));
+    return Effect.gen(function* () {
+      assert.deepStrictEqual(
+        yield* read(localServiceAccount, [
+          "op://CodeShip/Claude/credential",
+          "op://Other/Unknown/credential",
+        ]),
+        ["first", { failed: "not_found" }],
       );
-    },
-  );
+      assert.lengthOf(op.commands, 3);
+      for (const child of op.commands.slice(1)) {
+        assertOwnFolders(child, "darwin", token);
+        assert.isFalse(child.options.extendEnv);
+      }
+      assert.deepStrictEqual(op.daemonBlocked, [false, true, true]);
+      assert.notInclude(JSON.stringify(messages), token);
+      assert.notInclude(JSON.stringify(messages), "op://");
+    }).pipe(
+      Effect.provide(Layer.merge(op.layer, Logger.layer([logger], { mergeWithExisting: false }))),
+      Effect.provideService(HostProcess.Platform, "darwin"),
+    );
+  });
 
   it.effect("never tries the desktop account if the host token is unavailable", () => {
     const op = fakeOp(() => ({ code: 44, stdout: "ops_partial", stderr: "private-error" }));
     return Effect.gen(function* () {
       assert.deepStrictEqual(
-        yield* driver.read(localServiceAccount, [
-          "op://CodeShip/Claude/key",
-          "op://CodeShip/Other/key",
-        ]),
-        [undefined, undefined],
+        yield* read(localServiceAccount, ["op://CodeShip/Claude/key", "op://CodeShip/Other/key"]),
+        [{ failed: "provider_unavailable" }, { failed: "provider_unavailable" }],
       );
       assert.lengthOf(op.invocations, 1);
       assert.strictEqual(op.commands[0]?.command, "/usr/bin/security");
@@ -509,7 +661,7 @@ describe("1Password driver", () => {
         }),
       );
   const tokenThenValue = (args: ReadonlyArray<string>) =>
-    args.includes("read") ? { stdout: "value" } : { stdout: "ops_test-token" };
+    args.includes("inject") ? injectFrom(() => "value")(args) : { stdout: "ops_test-token" };
 
   const wingetPackage = "AgileBits.1Password.CLI_Microsoft.Winget.Source_8wekyb3d8bbwe";
   it.effect.each([
@@ -526,9 +678,7 @@ describe("1Password driver", () => {
   ] as const)("finds the 1Password CLI on %s in %s", ([platform, binary]) => {
     const op = fakeOp(tokenThenValue, { [binary]: {} });
     return Effect.gen(function* () {
-      assert.deepStrictEqual(yield* driver.read(localServiceAccount, ["op://V/Item/key"]), [
-        "value",
-      ]);
+      assert.deepStrictEqual(yield* read(localServiceAccount, ["op://V/Item/key"]), ["value"]);
       assert.equal(op.commands.at(-1)?.command, binary);
       assert.lengthOf(op.signatureChecks, 1);
     }).pipe(Effect.provide(op.layer), onHost(platform));
@@ -567,7 +717,7 @@ describe("1Password driver", () => {
       (binary) => binary !== "/usr/local/bin/op",
     );
     return Effect.gen(function* () {
-      yield* driver.read(localServiceAccount, ["op://V/Item/key"]);
+      yield* read(localServiceAccount, ["op://V/Item/key"]);
       assert.deepStrictEqual(
         op.commands.map(({ command }) => command),
         ["/usr/bin/security", "/Users/person/.local/bin/op"],
@@ -587,8 +737,8 @@ describe("1Password driver", () => {
     const messages: unknown[] = [];
     const logger = Logger.make(({ message }) => messages.push(message));
     return Effect.gen(function* () {
-      assert.deepStrictEqual(yield* driver.read(localServiceAccount, ["op://V/Item/key"]), [
-        undefined,
+      assert.deepStrictEqual(yield* read(localServiceAccount, ["op://V/Item/key"]), [
+        { failed: "provider_unavailable" },
       ]);
       assert.isEmpty(op.commands);
       const logged = JSON.stringify(messages);
@@ -606,8 +756,8 @@ describe("1Password driver", () => {
     (installed) => {
       const op = fakeOp(() => ({ stdout: "unexpected" }), installed);
       return Effect.gen(function* () {
-        assert.deepStrictEqual(yield* driver.read(serviceAccount, ["op://V/Item/key"]), [
-          undefined,
+        assert.deepStrictEqual(yield* read(serviceAccount, ["op://V/Item/key"]), [
+          { failed: "provider_unavailable" },
         ]);
         assert.isEmpty(op.commands);
       }).pipe(Effect.provide(op.layer), onHost("linux"));
@@ -621,9 +771,7 @@ describe("1Password driver", () => {
     }));
 
     return Effect.gen(function* () {
-      const values = yield* driver.read(serviceAccount, references);
-
-      assert.deepStrictEqual(values, [" first\n", "second"]);
+      assert.deepStrictEqual(yield* read(serviceAccount, references), [" first\n", "second"]);
       assert.deepStrictEqual(
         op.commands.map(({ command, args, options }) => ({ command, args, options })),
         references.map((reference) => ({
@@ -651,58 +799,117 @@ describe("1Password driver", () => {
     }).pipe(Effect.provide(op.layer), Effect.provideService(HostProcess.Platform, "linux"));
   });
 
-  it.effect("leaves denied or invalid Linux service account reads unresolved", () => {
-    const op = fakeOp(() => ({ code: 1, stdout: "partial-value", stderr: "private-error" }));
-    const messages: unknown[] = [];
-    const logger = Logger.make(({ message }) => messages.push(message));
-    const deniedReference = "op://CodeShip/OpenAI/key";
+  it.effect(
+    "reads at most four Linux references at a time, and one that hangs for 15 seconds",
+    () => {
+      const references = Array.from({ length: 9 }, (_, index) => `op://V/ITEM${index}/key`);
+      let running = 0;
+      let most = 0;
+      const op = fakeOp((args) => {
+        most = Math.max(most, (running += 1));
+        const reference = args.at(-1)!;
+        return reference === references[0]
+          ? { hang: true }
+          : { stdout: reference, delay: "1 second", onExit: () => (running -= 1) };
+      });
+      return Effect.gen(function* () {
+        const reading = yield* read(serviceAccount, references).pipe(
+          Effect.flatMap((values) =>
+            Effect.map(Clock.currentTimeMillis, (endedAt) => ({ values, endedAt })),
+          ),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(op.spawned);
+        yield* TestClock.adjust("45 seconds");
 
+        const { values, endedAt } = yield* Fiber.join(reading);
+        assert.deepStrictEqual(values, [{ failed: "timeout" }, ...references.slice(1)]);
+        assert.equal(most, 4);
+        assert.equal(endedAt, 15_000);
+      }).pipe(Effect.provide(op.layer), onHost("linux"));
+    },
+  );
+
+  it.effect("reports Linux references that it had no time to start as timed out", () => {
+    const references = Array.from({ length: 13 }, (_, index) => `op://V/ITEM${index}/key`);
+    const op = fakeOp(() => ({ hang: true }));
     return Effect.gen(function* () {
-      const values = yield* driver.read(serviceAccount, [
-        deniedReference,
-        "op://CodeShip/Open AI/key",
-        "op://CodeShip/OpenAI/key?attribute=otp",
-        "--version",
-      ]);
-
-      assert.deepStrictEqual(values, [undefined, undefined, undefined, undefined]);
+      const reading = yield* read(serviceAccount, references).pipe(Effect.forkChild);
+      yield* Deferred.await(op.spawned);
+      yield* TestClock.adjust("45 seconds");
       assert.deepStrictEqual(
-        op.invocations.map((args) => args.at(-1)),
-        [deniedReference],
+        yield* Fiber.join(reading),
+        references.map(() => ({ failed: "timeout" as const })),
       );
-      assert.include(JSON.stringify(messages), "Could not read secret from 1Password");
-      assert.notInclude(JSON.stringify(messages), deniedReference);
-      assert.notInclude(JSON.stringify(messages), "partial-value");
-      assert.notInclude(JSON.stringify(messages), "private-error");
-    }).pipe(
-      Effect.provide(Layer.merge(op.layer, Logger.layer([logger], { mergeWithExisting: false }))),
-      Effect.provideService(HostProcess.Platform, "linux"),
-    );
+      assert.lengthOf(op.invocations, 12);
+    }).pipe(Effect.provide(op.layer), onHost("linux"));
   });
 
-  it.effect("keeps Linux field grants separate from local service credentials", () => {
-    const op = fakeOp(() => ({ stdout: "unexpected" }));
-    const messages: unknown[] = [];
-    const logger = Logger.make(({ message }) => messages.push(message));
-
+  it.effect("starts no more Linux reads after one that is true of all", () => {
+    const references = Array.from({ length: 9 }, (_, index) => `op://V/ITEM${index}/key`);
+    const op = fakeOp(() => ({
+      ...opError("Too many requests. Your client has been rate-limited."),
+      delay: "1 second",
+    }));
     return Effect.gen(function* () {
-      const values = yield* driver.read(serviceAccount, ["op://CodeShip/OpenAI/key"]);
+      const reading = yield* read(serviceAccount, references).pipe(Effect.forkChild);
+      yield* Deferred.await(op.spawned);
+      yield* TestClock.adjust("10 seconds");
       assert.deepStrictEqual(
-        yield* driver
-          .read(localServiceAccount, ["op://CodeShip/OpenAI/key"])
-          .pipe(Effect.provideService(HostProcess.Platform, "linux")),
-        [undefined],
+        yield* Fiber.join(reading),
+        references.map(() => ({ failed: "rate_limited" as const })),
       );
+      assert.lengthOf(op.invocations, 4);
+    }).pipe(Effect.provide(op.layer), onHost("linux"));
+  });
 
-      assert.deepStrictEqual(values, [undefined]);
+  it.effect("starts no Linux read for a reference the sudo policy cannot hold", () => {
+    const denied = "op://CodeShip/OpenAI/key";
+    const references = [
+      denied,
+      "op://CodeShip/Open AI/key",
+      "op://CodeShip/OpenAI/key?attribute=otp",
+      "--version",
+    ];
+    const op = fakeOp(() => ({
+      code: 1,
+      stdout: "partial-value",
+      stderr: "sudo: a password is required",
+    }));
+    return Effect.gen(function* () {
+      assert.deepStrictEqual(yield* read(serviceAccount, references), [
+        { failed: "permission_denied" },
+        { failed: "invalid_reference_for_auth_mode" },
+        { failed: "invalid_reference_for_auth_mode" },
+        { failed: "invalid_reference_for_auth_mode" },
+      ]);
+      assert.deepStrictEqual(
+        op.invocations.map((args) => args.at(-1)),
+        [denied],
+      );
+    }).pipe(Effect.provide(op.layer), onHost("linux"));
+  });
+
+  it.effect("starts nothing for a sign-in method that this server cannot use", () => {
+    const op = fakeOp(() => ({ stdout: "unexpected" }));
+    return Effect.gen(function* () {
+      const reference = "op://CodeShip/OpenAI/key";
+      const hints = yield* Effect.forEach(
+        [
+          [serviceAccount, "darwin"],
+          [localServiceAccount, "linux"],
+        ] as const,
+        ([config, platform]) =>
+          driver.read(config, [reference]).pipe(
+            Effect.provideService(HostProcess.Platform, platform),
+            Effect.map(([outcome]) => (outcome?._tag === "Failed" ? outcome.hint : undefined)),
+          ),
+      );
+      assert.deepStrictEqual(hints, [
+        "This sign-in method needs a server on Linux.",
+        "This sign-in method needs a server on macOS or Windows.",
+      ]);
       assert.isEmpty(op.invocations);
-      assert.lengthOf(messages, 2);
-      assert.include(JSON.stringify(messages), "darwin");
-      assert.include(JSON.stringify(messages), "linux-service-account");
-      assert.notInclude(JSON.stringify(messages), "op://");
-    }).pipe(
-      Effect.provide(Layer.merge(op.layer, Logger.layer([logger], { mergeWithExisting: false }))),
-      Effect.provideService(HostProcess.Platform, "darwin"),
-    );
+    }).pipe(Effect.provide(op.layer));
   });
 });

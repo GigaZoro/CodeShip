@@ -80,6 +80,7 @@ import {
   mapSettingsSecrets,
   mapSettingsSecretValues,
   providerConfigSecretName,
+  settingsSecretReferences,
   withoutRemovedSecretProviderReferences,
   withoutRedirectedSecrets,
   SECRET_REDACTED,
@@ -211,11 +212,9 @@ export function redactServerSettingsForClient(
 
 /** A client shown a reference as a saved secret sends that marker back; it keeps the reference. */
 function withEchoedSecretReferences(current: ServerSettings, next: ServerSettings): ServerSettings {
-  const references = new Map<string, SecretReference>();
-  mapSettingsSecretValues(current, (value, secretName) => {
-    if (isSecretReference(value)) references.set(secretName, value);
-    return value;
-  });
+  const references = new Map(
+    settingsSecretReferences(current).map(({ secretName, reference }) => [secretName, reference]),
+  );
   if (references.size === 0) return next;
   return mapSettingsSecretValues(next, (value, secretName) =>
     value === SECRET_REDACTED ? (references.get(secretName) ?? value) : value,
@@ -228,7 +227,7 @@ function withoutUnknownSecretProviderConfigs(
 ): ServerSettings["secretProviders"] {
   return Object.fromEntries(
     Object.entries(settings.secretProviders).map(([id, entry]) => {
-      if (secretProviderConfigGuards.has(entry.kind)) return [id, entry];
+      if (secretProviderDefinitions.find(entry.kind) !== undefined) return [id, entry];
       const { config: _config, ...envelope } = entry;
       return [id, envelope];
     }),
@@ -263,13 +262,6 @@ export function applyProviderInstanceMutation(
   return { ...settings, providerInstances };
 }
 
-const secretProviderConfigGuards = new Map(
-  secretProviderDefinitions.definitions.map((definition) => [
-    definition.kind as string,
-    Schema.is(definition.configSchema),
-  ]),
-);
-
 // Rejects a kind this server has not loaded rather than storing a config it cannot check.
 function ensureSecretProviderWritesAllowed(
   patch: ServerSettingsPatch,
@@ -277,13 +269,13 @@ function ensureSecretProviderWritesAllowed(
 ): Effect.Effect<void, ServerSettingsError> {
   for (const [id, entry] of Object.entries(patch.secretProviders ?? {})) {
     if (entry === null) continue;
-    const isConfig = secretProviderConfigGuards.get(entry.kind);
+    const definition = secretProviderDefinitions.find(entry.kind);
     const problem =
-      isConfig === undefined
+      definition === undefined
         ? `Unsupported secret provider kind: ${entry.kind}.`
-        : isConfig(entry.config)
-          ? undefined
-          : `Invalid ${entry.kind} config for secret provider ${id}.`;
+        : definition.referenceRule(entry.config) === undefined
+          ? `Invalid ${entry.kind} config for secret provider ${id}.`
+          : undefined;
     if (problem !== undefined) {
       return Effect.fail(
         new ServerSettingsError({
@@ -293,6 +285,47 @@ function ensureSecretProviderWritesAllowed(
         }),
       );
     }
+  }
+  return Effect.void;
+}
+
+/** What to enter instead, when `settings` has the reference's provider and it cannot read this one. */
+function unreadableReferenceHint(
+  { secretProviders }: ServerSettings,
+  { provider, reference }: SecretReference,
+): string | undefined {
+  const entry = Object.hasOwn(secretProviders, provider) ? secretProviders[provider] : undefined;
+  const rule = entry && secretProviderDefinitions.find(entry.kind)?.referenceRule(entry.config);
+  return rule?.isReference(reference) === false ? rule.invalidReferenceMessage : undefined;
+}
+
+// A new sign-in method can leave references behind that it cannot read, so this looks at all of
+// them and not only at the ones in the patch. One that was unreadable before blocks no other write.
+function ensureSecretReferencesReadable(
+  current: ServerSettings,
+  next: ServerSettings,
+  settingsPath: string,
+): Effect.Effect<void, ServerSettingsError> {
+  const before = settingsSecretReferences(current);
+  for (const { secretName, reference, ...place } of settingsSecretReferences(next)) {
+    const hint = unreadableReferenceHint(next, reference);
+    if (hint === undefined) continue;
+    const wasSaved = before.some(
+      (saved) =>
+        saved.secretName === secretName &&
+        saved.reference.provider === reference.provider &&
+        saved.reference.reference === reference.reference,
+    );
+    if (wasSaved && unreadableReferenceHint(current, reference) !== undefined) continue;
+    return Effect.fail(
+      new ServerSettingsError({
+        settingsPath,
+        operation: "write-secret-reference",
+        ...place,
+        providerLabel: next.secretProviders[reference.provider]?.label,
+        hint,
+      }),
+    );
   }
   return Effect.void;
 }
@@ -1631,10 +1664,9 @@ const make = Effect.gen(function* () {
           });
         }
         // After vetting, which can keep stored variables a policy hides from clients.
-        const persisted = yield* persistSettingsSecrets(
-          current,
-          withoutRemovedSecretProviderReferences(current, vettedProviders.settings),
-        );
+        const readable = withoutRemovedSecretProviderReferences(current, vettedProviders.settings);
+        yield* ensureSecretReferencesReadable(current, readable, settingsPath);
+        const persisted = yield* persistSettingsSecrets(current, readable);
         const next = yield* normalizeServerSettings(persisted.settings);
         const materializedNext = yield* Effect.uninterruptibleMask(() =>
           Effect.gen(function* () {

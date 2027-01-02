@@ -1,20 +1,37 @@
-import { spawnAndCollect, type CommandResult } from "@t3tools/provider-core/server/snapshotProbe";
-import { defineSecretProviderDriver } from "@t3tools/secret-provider-core/server/driver";
+import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
+import {
+  defineSecretProviderDriver,
+  type SecretReadFailure,
+  type SecretReadFailureReason,
+  type SecretReadOutcome,
+} from "@t3tools/secret-provider-core/server/driver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsVariable } from "@t3tools/shared/windowsSystem";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Semaphore from "effect/Semaphore";
 import { ChildProcess } from "effect/process";
 
 import {
   definition,
-  isOnePasswordLinuxServiceAccountReference,
+  ONE_PASSWORD_AUTH_MODES,
+  onePasswordAuth,
+  type OnePasswordAuth,
   type OnePasswordSecretProviderConfig,
 } from "../shared/definition.ts";
+import {
+  cliNotStarted,
+  diagnose,
+  emptyField,
+  noAnswerInTime,
+  noToken,
+  noTrustedCli,
+  unknownError,
+  unsupportedPlatform,
+} from "./failures.ts";
 import {
   findOnePassword,
   runOnePassword,
@@ -24,6 +41,14 @@ import {
 
 // Bounds a read long enough to reach for a fingerprint reader, short enough not to wedge a rebuild.
 const READ_TIMEOUT = Duration.seconds(45);
+
+// A Linux host starts one command per reference. One that hangs leaves the others their time.
+const LINUX_READ_TIMEOUT = Duration.seconds(15);
+const LINUX_CONCURRENT_READS = 4;
+
+// 1Password shows one approval window at a time, whichever account asks. AB#24372 removes this
+// with the desktop sign-in.
+const approvalWindow = Semaphore.makeUnsafe(1);
 
 // ConvertFrom-SecureString writes hex-encoded CurrentUser DPAPI bytes on Windows.
 // Read them without depending on Microsoft.PowerShell.Security module autoloading.
@@ -45,7 +70,7 @@ const localServiceAccount = Effect.fn("OnePasswordDriver.localServiceAccount")(f
   platform: "darwin" | "win32",
 ) {
   const binary = yield* findOnePassword(platform);
-  if (binary === undefined) return;
+  if (binary === undefined) return noTrustedCli;
   const env = yield* HostProcess.Environment;
   const security = "/usr/bin/security";
   const result =
@@ -66,7 +91,7 @@ const localServiceAccount = Effect.fn("OnePasswordDriver.localServiceAccount")(f
     yield* Effect.logWarning("Could not read the 1Password service account token from the host", {
       exitCode: result.code,
     });
-    return;
+    return noToken;
   }
   return {
     kind: "service-account",
@@ -75,11 +100,11 @@ const localServiceAccount = Effect.fn("OnePasswordDriver.localServiceAccount")(f
   } satisfies OnePasswordAccess;
 });
 
-/** How this server reads for a source, or undefined when it cannot read the way the source asks. */
+/** How this server reads for a source, or why it cannot read the way the source asks. */
 const openAccess = Effect.fn("OnePasswordDriver.openAccess")(function* (
   config: OnePasswordSecretProviderConfig,
 ) {
-  if ("account" in config) {
+  if (config.auth === undefined) {
     return { kind: "desktop", account: config.account } satisfies OnePasswordAccess;
   }
   const platform = yield* HostProcess.Platform;
@@ -87,47 +112,36 @@ const openAccess = Effect.fn("OnePasswordDriver.openAccess")(function* (
     return yield* localServiceAccount(platform);
   }
   if (config.auth === "linux-service-account" && platform === "linux") {
-    if ((yield* findOnePassword(platform)) === undefined) return undefined;
-    return { kind: "linux-service-account" } satisfies OnePasswordAccess;
+    return (yield* findOnePassword(platform)) === undefined
+      ? noTrustedCli
+      : ({ kind: "linux-service-account" } satisfies OnePasswordAccess);
   }
-  yield* Effect.logWarning("Unsupported 1Password authentication method on this server", {
-    auth: config.auth,
-    platform,
-  });
-  return undefined;
+  return unsupportedPlatform(config.auth);
 });
 
 // A secret is passed on verbatim; surrounding whitespace can be part of it.
-const nonEmpty = (value: string) => (value.trim().length > 0 ? value : undefined);
+const outcomeOf = (value: string): SecretReadOutcome =>
+  value.trim().length > 0 ? { _tag: "Resolved", value } : emptyField;
 
-const readValue = Effect.fn("OnePasswordDriver.readValue")(function* (result: CommandResult) {
-  if (result.code !== 0) {
-    yield* Effect.logWarning("Could not read secret from 1Password", {
-      stage: "read",
-      exitCode: result.code,
-    });
-    return undefined;
-  }
-  return nonEmpty(result.stdout);
-});
+const orNotStarted = <A, E extends { readonly _tag: string }, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Could not run 1Password", { error: error._tag }).pipe(
+        Effect.as(cliNotStarted),
+      ),
+    ),
+  );
 
-const readOne = Effect.fn("OnePasswordDriver.readOne")(function* (
-  access: OnePasswordAccess,
-  reference: string,
-) {
-  if (
-    access.kind === "linux-service-account" &&
-    !isOnePasswordLinuxServiceAccountReference(reference)
-  ) {
-    return undefined;
-  }
-  return yield* readValue(yield* runOnePassword(access, "read", ["--no-newline", reference]));
-});
+const isFailure = (result: object): result is SecretReadFailure => "_tag" in result;
 
-// One `op inject` costs one unlock for every reference in the template. `op` ignores piped stdin
-// from Node, so the template goes through a temp file. A random separator after every reference
-// keeps one secret from shifting the others, and leaves any trailing newline outside the values.
-const readTogether = Effect.fn("OnePasswordDriver.readTogether")(function* (
+/** Keeps what a read has settled so far, so a deadline takes nothing back. */
+type Settle = (references: ReadonlyArray<string>, outcome: SecretReadOutcome) => void;
+
+// One `op inject` costs one unlock and one request for every reference in the template. `op`
+// ignores piped stdin from Node, so the template goes through a temp file. A random separator
+// after every reference keeps one secret from shifting the others, and leaves any trailing
+// newline outside the values.
+const inject = Effect.fn("OnePasswordDriver.inject")(function* (
   access: OnePasswordAccess,
   references: ReadonlyArray<string>,
 ) {
@@ -141,76 +155,104 @@ const readTogether = Effect.fn("OnePasswordDriver.readTogether")(function* (
   const result = yield* runOnePassword(access, "inject", ["-i", templatePath]);
   const values = result.stdout.split(separator);
   const trailing = values.pop();
-  if (
-    result.code !== 0 ||
-    values.length !== references.length ||
-    trailing === undefined ||
-    trailing.trim().length > 0
-  ) {
-    yield* Effect.logWarning("Could not batch-read secrets from 1Password", {
-      stage: "inject",
-      exitCode: result.code,
-      references: references.length,
-    });
-    return undefined;
-  }
-  return values.map(nonEmpty);
+  return {
+    stderr: result.stderr,
+    values:
+      result.code === 0 && values.length === references.length && trailing?.trim() === ""
+        ? values
+        : undefined,
+  };
 }, Effect.scoped);
 
-const recover = <A, E extends { readonly _tag: string }, R>(
-  stage: "access" | "read" | "inject",
-  effect: Effect.Effect<A | undefined, E, R>,
-) =>
-  effect.pipe(
-    Effect.catch((error) =>
-      Effect.logWarning("Could not run 1Password", { stage, error: error._tag }).pipe(
-        Effect.as(undefined),
-      ),
-    ),
+// op fails the whole batch for one bad reference, and names it. Without the ones it named, the
+// batch is asked again. Any other failure would only repeat, and could open one approval window
+// after another, so it ends the read. Only an unattended read tries an unknown failure once more.
+const readTogether = Effect.fn("OnePasswordDriver.readTogether")(function* (
+  auth: OnePasswordAuth,
+  access: OnePasswordAccess,
+  references: ReadonlyArray<string>,
+  settle: Settle,
+) {
+  let pending = references;
+  let triesLeft = ONE_PASSWORD_AUTH_MODES[auth].unattended ? 1 : 0;
+  while (pending.length > 0) {
+    const result = yield* orNotStarted(inject(access, pending));
+    if (isFailure(result)) return settle(pending, result);
+    if (result.values !== undefined) {
+      result.values.forEach((value, index) => settle([pending[index]!], outcomeOf(value)));
+      return;
+    }
+    const { failure, references: named } = diagnose(auth, result.stderr, pending);
+    if (named !== undefined) {
+      settle(named, failure);
+      pending = pending.filter((reference) => !named.includes(reference));
+    } else if (failure === unknownError && triesLeft > 0) {
+      triesLeft -= 1;
+    } else {
+      return settle(pending, failure);
+    }
+  }
+});
+
+// What op reports with these is true of every reference, so none of the rest is started.
+const ENDS_THE_READ: ReadonlySet<SecretReadFailureReason> = new Set([
+  "locked",
+  "timeout",
+  "provider_unavailable",
+  "rate_limited",
+]);
+
+// The sudo policy of a Linux host lets through one reference at a time.
+const readEach = Effect.fn("OnePasswordDriver.readEach")(function* (
+  auth: OnePasswordAuth,
+  access: OnePasswordAccess,
+  references: ReadonlyArray<string>,
+  settle: Settle,
+) {
+  let ended: SecretReadFailure | undefined;
+  const readOne = Effect.fn("OnePasswordDriver.readOne")(function* (reference: string) {
+    const result = yield* orNotStarted(runOnePassword(access, "read", ["--no-newline", reference]));
+    if (!isFailure(result) && result.code === 0) return outcomeOf(result.stdout);
+    const failure = isFailure(result) ? result : diagnose(auth, result.stderr, [reference]).failure;
+    if (ENDS_THE_READ.has(failure.reason)) ended ??= failure;
+    return failure;
+  });
+  yield* Effect.forEach(
+    references,
+    (reference) =>
+      Effect.suspend(() =>
+        ended === undefined
+          ? readOne(reference).pipe(
+              Effect.timeoutOrElse({
+                duration: LINUX_READ_TIMEOUT,
+                orElse: () => Effect.succeed(noAnswerInTime(auth)),
+              }),
+            )
+          : Effect.succeed(ended),
+      ).pipe(Effect.map((outcome) => settle([reference], outcome))),
+    { concurrency: LINUX_CONCURRENT_READS, discard: true },
   );
+});
 
 export const driver = defineSecretProviderDriver({
   kind: definition.kind,
   definition,
-  unattended: (config) => config.auth !== undefined,
-  readFailureHint: (config) => {
-    switch (config.auth) {
-      case "service-account":
-        return "This method requires macOS or Windows. Check the server’s 1Password CLI, service account token and vault reference.";
-      case "linux-service-account":
-        return "This method requires Linux. Check the server’s 1Password CLI, field grant and vault reference.";
-      default:
-        return "Check the vault reference and unlock 1Password on the server if needed.";
-    }
-  },
+  unattended: (config) => ONE_PASSWORD_AUTH_MODES[onePasswordAuth(config)].unattended,
   read: Effect.fn("OnePasswordDriver.read")(function* (config, references) {
-    if (references.length === 0) return [];
-    // One deadline covers the batch and the fallback; a reference not read by then is unreadable.
-    const values: Array<string | undefined> = references.map(() => undefined);
-    const outcome = yield* Effect.gen(function* () {
-      const access = yield* recover("access", openAccess(config));
-      if (access === undefined) return values;
-      // The sudo policy of a Linux host lets through one reference at a time.
-      if (access.kind !== "linux-service-account" && references.length > 1) {
-        const together = yield* recover("inject", readTogether(access, references));
-        if (together !== undefined) return together;
-      }
-      yield* Effect.forEach(
-        references,
-        (reference, index) =>
-          recover("read", readOne(access, reference)).pipe(
-            Effect.map((value) => {
-              values[index] = value;
-            }),
-          ),
-        { discard: true },
-      );
-      return values;
-    }).pipe(Effect.scoped, Effect.timeoutOption(READ_TIMEOUT));
-    if (Option.isSome(outcome)) return outcome.value;
-    yield* Effect.logWarning("1Password did not answer in time", {
-      references: references.length,
-    });
-    return values;
+    const auth = onePasswordAuth(config);
+    const mode = ONE_PASSWORD_AUTH_MODES[auth];
+    const outcomes = new Map<string, SecretReadOutcome>();
+    const settle: Settle = (settled, outcome) => {
+      for (const reference of settled) outcomes.set(reference, outcome);
+    };
+    const read = Effect.gen(function* () {
+      const access = yield* orNotStarted(openAccess(config));
+      if (isFailure(access)) return settle(references, access);
+      yield* mode.supportsInject
+        ? readTogether(auth, access, references, settle)
+        : readEach(auth, access, references, settle);
+    }).pipe(Effect.timeoutOption(READ_TIMEOUT));
+    yield* mode.unattended ? read : approvalWindow.withPermits(1)(read);
+    return references.map((reference) => outcomes.get(reference) ?? noAnswerInTime(auth));
   }),
 });

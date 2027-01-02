@@ -26,7 +26,7 @@ import { deriveProviderInstanceConfigMap } from "./provider/ProviderInstanceRegi
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { createModelSelection } from "@t3tools/shared/model";
-import { assert, it } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -458,6 +458,97 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.deepStrictEqual((yield* service.getSettings).secretProviders, {});
     }).pipe(Effect.provide(layerServerSettings())),
   );
+
+  describe("a secret reference that its source cannot read", () => {
+    const spaced = "op://Agents/Open AI/key";
+    const source = (config: unknown) => ({
+      secretProviders: { work: { kind: "one_password", label: "Work", config } },
+    });
+    const desktop = source({ account: "my" });
+    const linux = source({ auth: "linux-service-account" });
+    const speechKey = (reference: string) => ({
+      cloudSpeechCredentials: { openai: { provider: "work", reference } },
+    });
+    const instance = (...references: ReadonlyArray<string>) => ({
+      providerInstances: {
+        codex_work: {
+          driver: "codex",
+          environment: references.map((reference) => ({
+            name: "API_KEY",
+            value: "",
+            secret: { provider: "work", reference },
+            sensitive: true,
+          })),
+        },
+      },
+    });
+    const save = (patch: unknown) =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        return yield* service.updateSettings(yield* decodeServerSettingsPatch(patch));
+      });
+
+    it.effect("is refused wherever it is entered", () =>
+      Effect.gen(function* () {
+        yield* save(linux);
+        const field = yield* Effect.flip(save(speechKey(spaced)));
+        assert.equal(
+          field.message,
+          '"Work" cannot read one of its saved references. Use a 1Password reference without spaces or query parameters. Use IDs for names with spaces.',
+        );
+        const variable = yield* Effect.flip(save(instance(spaced)));
+        assert.deepInclude(variable, {
+          operation: "write-secret-reference",
+          providerInstanceId: "codex_work",
+          environmentVariable: "API_KEY",
+        });
+        for (const error of [field, variable]) {
+          assert.notInclude(JSON.stringify(error) + error.message, spaced);
+        }
+        yield* save(speechKey("op://Agents/OpenAI/key"));
+        yield* save(instance("op://Agents/OpenAI/key"));
+      }).pipe(Effect.provide(layerServerSettings())),
+    );
+
+    it.effect("is refused when a later variable has the same name", () =>
+      Effect.gen(function* () {
+        yield* save(linux);
+        assert.deepInclude(yield* Effect.flip(save(instance(spaced, "op://Agents/OpenAI/key"))), {
+          operation: "write-secret-reference",
+          environmentVariable: "API_KEY",
+        });
+      }).pipe(Effect.provide(layerServerSettings())),
+    );
+
+    it.effect("stops a change of the source's sign-in method", () =>
+      Effect.gen(function* () {
+        yield* save(desktop);
+        yield* save(speechKey(spaced));
+        assert.deepInclude(yield* Effect.flip(save(linux)), {
+          operation: "write-secret-reference",
+          providerLabel: "Work",
+        });
+        yield* save({ ...linux, ...speechKey("op://Agents/OpenAI/key") });
+      }).pipe(Effect.provide(layerServerSettings())),
+    );
+
+    it.effect("blocks no other change when it was saved before", () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({ ...linux, ...speechKey(spaced) }),
+        );
+        const saved = yield* save({ responseStreamingMode: "turn" });
+        assert.equal(saved.responseStreamingMode, "turn");
+        assert.deepInclude(yield* Effect.flip(save(speechKey("op://Agents/Open AI/other"))), {
+          operation: "write-secret-reference",
+        });
+        yield* save({ secretProviders: { work: null } });
+      }).pipe(Effect.provide(layerServerSettings())),
+    );
+  });
 
   it.effect.skipIf(!symlinksSupported)(
     "saves through a symlinked settings file without replacing the link",
@@ -2513,7 +2604,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         provider: SecretProviderId.make("personal"),
         reference: `op://Private/${reference}`,
       });
-      const work = { provider: SecretProviderId.make("work"), reference: "op://Work/token" };
+      const work = { provider: SecretProviderId.make("work"), reference: "op://Work/Hub/token" };
       const instanceId = ProviderInstanceId.make("antigravity_refs");
       const hub = UsageLimitSourceId.make("hub");
       yield* decodeServerSettingsPatch({

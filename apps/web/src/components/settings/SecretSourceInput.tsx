@@ -1,13 +1,9 @@
 import { isSecretsFeatureEnabled } from "../../env";
+import { SecretReference, type EnvironmentId, type SecretProviderId } from "@t3tools/contracts";
 import {
-  SecretReference,
-  type EnvironmentId,
-  type SecretProviderConfig,
-  type SecretProviderId,
-  type SecretProviderKind,
-} from "@t3tools/contracts";
-import { builtInSecretProviderDefinitions } from "@t3tools/secret-provider-definitions/registry";
-import { isOnePasswordLinuxServiceAccountReference } from "@t3tools/secret-provider-onepassword/shared/definition";
+  configuredSecretSources,
+  type SecretRequestSource,
+} from "@t3tools/client-runtime/secret-request";
 import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
@@ -25,26 +21,15 @@ import { DraftInput } from "../ui/draft-input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Spinner } from "../ui/spinner";
 import { SecretInput } from "./SecretInput";
-import {
-  classifySecretProvider,
-  serviceAccountAuth,
-  type SecretProviderAuth,
-} from "./SecretProviderDialog.logic";
+import { classifySecretProvider, serviceAccountAuth } from "./SecretProviderDialog.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
-export interface SecretSource {
-  readonly id: SecretProviderId;
-  readonly kind: SecretProviderKind;
-  readonly label: string;
-  readonly auth: SecretProviderAuth;
-}
-
-const NO_SECRET_SOURCES: ReadonlyArray<SecretSource> = [];
+const NO_SECRET_SOURCES: ReadonlyArray<SecretRequestSource> = [];
 const STORED_VALUE = "__stored__";
 const decodeSecretReference = Schema.decodeUnknownOption(SecretReference);
 
 /** Secret providers a setting can point at; empty when the environment cannot read references. */
-export function useSecretSources(environmentId: EnvironmentId): ReadonlyArray<SecretSource> {
+export function useSecretSources(environmentId: EnvironmentId): ReadonlyArray<SecretRequestSource> {
   const providers = useEnvironmentSettings(environmentId, (settings) => settings.secretProviders);
   const configAtom = serverEnvironment.configValueAtom(environmentId);
   const supported = useAtomValue(
@@ -56,15 +41,14 @@ export function useSecretSources(environmentId: EnvironmentId): ReadonlyArray<Se
   );
   const supportedAuth = useAtomValue(configAtom, serviceAccountAuth);
   if (!supported) return NO_SECRET_SOURCES;
-  return (Object.entries(providers) as Array<[SecretProviderId, SecretProviderConfig]>).flatMap(
-    ([id, config]) => {
-      const classified = classifySecretProvider(config);
-      return classified.kind === "unsupported" ||
-        (classified.auth !== "desktop" && classified.auth !== supportedAuth)
-        ? []
-        : [{ id, kind: config.kind, label: config.label, auth: classified.auth }];
-    },
-  );
+  return configuredSecretSources(providers, t).filter(({ id }) => {
+    const provider = providers[id];
+    const classified = provider && classifySecretProvider(provider);
+    return (
+      classified?.kind === "one_password" &&
+      (classified.auth === "desktop" || classified.auth === supportedAuth)
+    );
+  });
 }
 
 function SourceIcon(props: { readonly icon: ComponentType<{ readonly className?: string }> }) {
@@ -86,7 +70,7 @@ function SourceLabel(props: {
 /** Picks Value (`null`) or one of `sources`; a `value` no longer among them stays listed. */
 export function SecretSourceSelect(props: {
   readonly value: SecretProviderId | null;
-  readonly sources: ReadonlyArray<Pick<SecretSource, "id" | "label">>;
+  readonly sources: ReadonlyArray<Pick<SecretRequestSource, "id" | "label">>;
   readonly label: string;
   readonly disabled?: boolean | undefined;
   readonly readOnly?: boolean | undefined;
@@ -224,7 +208,7 @@ type SecretSourceInputProps = Omit<ComponentProps<typeof SecretInput>, "value" |
   readonly value: string | SecretReference;
   /** Offers a check of the committed reference on this environment. */
   readonly environmentId?: EnvironmentId | undefined;
-  readonly sources: ReadonlyArray<SecretSource>;
+  readonly sources: ReadonlyArray<SecretRequestSource>;
   readonly onSecretChange: (secret: SecretReference | undefined) => void;
   /** Whether the selected source and committed field can be saved or used. */
   readonly onValidityChange?: (valid: boolean) => void;
@@ -255,8 +239,6 @@ export function SecretSourceInput({
   const provider = availablePendingSource?.id ?? secret?.provider ?? null;
   const reference = secret !== undefined && secret.provider === provider ? secret.reference : "";
   const providerSource = availablePendingSource ?? sources.find((source) => source.id === provider);
-  const definition = providerSource && builtInSecretProviderDefinitions.find(providerSource.kind);
-  const isLinuxServiceAccount = providerSource?.auth === "linux-service-account";
   const label = input["aria-label"] ?? t("Secret");
   const source =
     sources.length === 0 && provider === null ? null : (
@@ -306,9 +288,7 @@ export function SecretSourceInput({
               const decoded = decodeSecretReference({ provider, reference: next });
               if (
                 Option.isNone(decoded) ||
-                (isLinuxServiceAccount
-                  ? !isOnePasswordLinuxServiceAccountReference(decoded.value.reference)
-                  : definition?.isReference(decoded.value.reference) === false)
+                providerSource?.isReference(decoded.value.reference) === false
               ) {
                 setRejectedReference(next);
                 onValidityChange?.(false);
@@ -320,7 +300,7 @@ export function SecretSourceInput({
               onSecretChange(decoded.value);
             }}
             autoComplete="off"
-            placeholder={definition?.referencePlaceholder}
+            placeholder={providerSource?.referencePlaceholder}
             spellCheck={false}
             aria-label={t("{label} reference", { label })}
             aria-invalid={rejectedReference !== null}
@@ -340,11 +320,7 @@ export function SecretSourceInput({
         </div>
         {rejectedReference !== null ? (
           <p id={referenceErrorId} className="text-2xs text-destructive-foreground">
-            {isLinuxServiceAccount
-              ? t(
-                  "Use a 1Password reference without spaces or query parameters. Use IDs for names with spaces.",
-                )
-              : (definition?.invalidReferenceMessage ?? t("Enter a valid secret reference."))}
+            {providerSource?.invalidReferenceMessage ?? t("Enter a valid secret reference.")}
           </p>
         ) : null}
       </div>
