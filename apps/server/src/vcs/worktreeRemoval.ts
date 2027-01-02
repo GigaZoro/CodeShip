@@ -827,14 +827,16 @@ const finishRemoval = Effect.fnUntraced(function* <A, E, R>(
     if (!(yield* lock.owned)) return;
     if (yield* staged) {
       if ((yield* original) || (yield* checkoutDirectoryIdentity(stage)) !== directory) return;
-      if (!(yield* directoryEntryExists(marker)))
-        yield* fs.writeFileString(marker, contents, { flag: "wx" });
-      else if (
-        (yield* gitFileIdentity(marker)) !== pointer ||
-        (yield* fs.readFileString(marker)) !== contents
+      const missingMarker = !(yield* directoryEntryExists(marker));
+      if (
+        !missingMarker &&
+        ((yield* gitFileIdentity(marker)) !== pointer ||
+          (yield* fs.readFileString(marker)) !== contents)
       )
         return;
       yield* fs.rename(stage, worktreePath);
+      if (missingMarker)
+        yield* writeSynced(NodePath.join(worktreePath, ".git"), Buffer.from(contents), "wx");
     }
     if ((yield* checkoutDirectoryIdentity(worktreePath)) !== directory) return;
     yield* lock.release;
@@ -972,13 +974,12 @@ export const resumeOrdinaryRemovals = Effect.fn("WorktreeRemoval.resumeOrdinary"
           return yield* changedRemoval(intent);
         const exists = yield* directoryEntryExists(worktreePath);
         const staged = yield* directoryEntryExists(stage);
-        // After Git unregisters, a new checkout can reuse both names before
-        // the next sweep. The completed record only owns the old registration.
+        // Once no private stage exists, the record only owns the recorded
+        // registration directory. A missing or reused name belongs to someone else.
         if (
           !staged &&
           (!(yield* directoryEntryExists(adminDir)) ||
-            (record.endsWith(".complete") &&
-              (yield* checkoutDirectoryIdentity(adminDir)) !== intent.adminIdentity))
+            (yield* checkoutDirectoryIdentity(adminDir)) !== intent.adminIdentity)
         ) {
           yield* fs.remove(record);
           if (exists)
@@ -990,13 +991,22 @@ export const resumeOrdinaryRemovals = Effect.fn("WorktreeRemoval.resumeOrdinary"
           return;
         }
         if (exists && (yield* checkoutDirectoryIdentity(worktreePath)) === directory) {
-          if (
-            staged ||
-            (yield* gitFileIdentity(NodePath.join(worktreePath, ".git"))) !== intent.pointer
-          )
-            return yield* changedRemoval(intent);
+          if (staged) return yield* changedRemoval(intent);
           yield* verifyRegistration(intent);
-          yield* removalLock(intent).release;
+          const lock = removalLock(intent);
+          const worktreeGit = NodePath.join(worktreePath, ".git");
+          if (!(yield* directoryEntryExists(worktreeGit))) {
+            if (!(yield* lock.owned)) return yield* changedRemoval(intent);
+            yield* writeSynced(worktreeGit, Buffer.from(intent.contents), "wx");
+          } else {
+            const observed = yield* gitFileIdentity(worktreeGit);
+            if (
+              observed !== intent.pointer &&
+              (yield* fs.readFileString(worktreeGit)) !== intent.contents
+            )
+              return yield* changedRemoval(intent);
+          }
+          yield* lock.release;
           yield* fs.remove(record);
           return;
         }

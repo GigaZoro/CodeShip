@@ -743,17 +743,7 @@ describe("Windows worktree inspection", () => {
     });
   });
 
-  it.runIf(isWindowsHost).each([
-    ["tag query", "FileAttributeTagInfo, worker.Buffer"],
-    ["extended disposition", "FileDispositionInfoEx, ref flags"],
-  ] as const)("deletes a read-only file without support for %s", async (_feature, call) => {
-    const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "ordinary-volume-"));
-    onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
-    const tree = NodePath.join(temp, "checkout");
-    const file = NodePath.join(tree, "object");
-    await NodeFSP.mkdir(tree);
-    await NodeFSP.writeFile(file, "read-only", { mode: 0o444 });
-    await NodeFSP.chmod(file, 0o444);
+  async function runLimitedOrdinaryWorker(tree: string, patchSource: (source: string) => string) {
     const stat = await NodeFSP.lstat(tree, { bigint: true });
     const worker = launchMockChild(
       () =>
@@ -771,21 +761,97 @@ describe("Windows worktree inspection", () => {
     await worker.result;
     // Ask Windows for an unsupported information class in just this worker.
     // All opens, permission checks, attribute updates and deletes use real handles.
-    expect(source).toContain(call);
-    const limited = source.replace(call, call.replace(/^[^,]+/, "Int32.MaxValue"));
+    const limited = patchSource(source);
     const payload = JSON.stringify(worker.readPayload()).replace(
       /[^\x20-\x7e]/g,
       (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
     );
-    const run = NodeChildProcess.spawnSync(executable, args, {
+    return NodeChildProcess.spawnSync(executable, args, {
       windowsHide: true,
       encoding: "utf8",
       timeout: 60_000,
       input: Buffer.from(limited).toString("base64") + "\n" + payload,
     });
+  }
+
+  it.runIf(isWindowsHost).each([
+    ["tag query", "FileAttributeTagInfo, worker.Buffer"],
+    ["extended disposition", "FileDispositionInfoEx, ref flags"],
+  ] as const)("deletes a read-only file without support for %s", async (_feature, call) => {
+    const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "ordinary-volume-"));
+    onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
+    const tree = NodePath.join(temp, "checkout");
+    const file = NodePath.join(tree, "object");
+    await NodeFSP.mkdir(tree);
+    await NodeFSP.writeFile(file, "read-only", { mode: 0o444 });
+    await NodeFSP.chmod(file, 0o444);
+    const run = await runLimitedOrdinaryWorker(tree, (source) => {
+      expect(source).toContain(call);
+      return source.replace(call, call.replace(/^[^,]+/, "Int32.MaxValue"));
+    });
     expect(run.status, run.stderr).toBe(0);
     expect(NodeFS.existsSync(tree), run.stdout).toBe(false);
   });
+
+  it.runIf(isWindowsHost)(
+    "refuses to alter a read-only hard link shared outside the stage without extended disposition",
+    async () => {
+      const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "ordinary-hardlink-"));
+      onTestFinished(async () => {
+        await NodeFSP.chmod(NodePath.join(temp, "outside"), 0o666).catch(() => {});
+        await NodeFSP.rm(temp, { recursive: true, force: true });
+      });
+      const tree = NodePath.join(temp, "checkout");
+      const file = NodePath.join(tree, "shared");
+      const outside = NodePath.join(temp, "outside");
+      await NodeFSP.mkdir(tree);
+      await NodeFSP.writeFile(file, "shared-read-only", { mode: 0o444 });
+      await NodeFSP.chmod(file, 0o444);
+      await NodeFSP.link(file, outside);
+      const call = "FileDispositionInfoEx, ref flags";
+      const run = await runLimitedOrdinaryWorker(tree, (source) => {
+        expect(source).toContain(call);
+        return source.replace(call, "Int32.MaxValue, ref flags");
+      });
+      expect(run.status, run.stderr).not.toBe(0);
+      expect(run.stdout).toContain('"check":"remove-entry/5"');
+      expect(NodeFS.existsSync(outside)).toBe(true);
+      expect((await NodeFSP.stat(outside)).mode & 0o222).toBe(0);
+    },
+  );
+
+  it.runIf(isWindowsHost)(
+    "restores read-only attributes when fallback plain delete fails",
+    async () => {
+      const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "ordinary-restore-ro-"));
+      onTestFinished(async () => {
+        await NodeFSP.chmod(NodePath.join(temp, "checkout", "object"), 0o666).catch(() => {});
+        await NodeFSP.rm(temp, { recursive: true, force: true });
+      });
+      const tree = NodePath.join(temp, "checkout");
+      const file = NodePath.join(tree, "object");
+      await NodeFSP.mkdir(tree);
+      await NodeFSP.writeFile(file, "read-only", { mode: 0o444 });
+      await NodeFSP.chmod(file, 0o444);
+      const exCall = "FileDispositionInfoEx, ref flags";
+      const plainCall =
+        "if (SetFileInformationByHandle(handle, FileDispositionInfo, ref flags, 4)) return;";
+      const run = await runLimitedOrdinaryWorker(tree, (source) => {
+        expect(source).toContain(exCall);
+        expect(source).toContain(plainCall);
+        return source
+          .replace(exCall, "Int32.MaxValue, ref flags")
+          .replace(
+            plainCall,
+            "if (SetFileInformationByHandle(handle, Int32.MaxValue, ref flags, 4)) return;",
+          );
+      });
+      expect(run.status, run.stderr).not.toBe(0);
+      expect(run.stdout).toContain('"check":"remove-entry/87"');
+      expect(NodeFS.existsSync(file)).toBe(true);
+      expect((await NodeFSP.stat(file)).mode & 0o222).toBe(0);
+    },
+  );
 
   it("allows a network share only for ordinary handle-based deletion", async () => {
     const share = String.raw`\\fileserver\dev\checkout`;
