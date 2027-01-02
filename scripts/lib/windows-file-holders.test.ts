@@ -7,12 +7,14 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { createLineReader } from "@t3tools/shared/testing/lineReader";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import {
   extractWindowsFailurePaths,
   logWindowsFileHolders,
   queryWindowsFileHolders,
   WINDOWS_HOLDER_LOOKUP_TIMEOUT_MS,
+  windowsHolderLookupBudgetMs,
 } from "./windows-file-holders.ts";
 
 vi.mock("node:os", async (importOriginal) => ({
@@ -178,7 +180,7 @@ describe("queryWindowsFileHolders and logWindowsFileHolders", () => {
 
     const first = mockSpawnChild();
     const lines: string[] = [];
-    const logging = logWindowsFileHolders([target], undefined, (text) => lines.push(text));
+    const logging = logWindowsFileHolders([target], { write: (text) => lines.push(text) });
     const spawnEnv = (first.getSpawnArgs()?.[2] as NodeChildProcess.SpawnOptions | undefined)?.env;
     expect(spawnEnv).toMatchObject({
       PSModulePath: String.raw`C:\Windows\System32\WindowsPowerShell\v1.0\Modules`,
@@ -215,7 +217,7 @@ describe("queryWindowsFileHolders and logWindowsFileHolders", () => {
 
     const empty = mockSpawnChild();
     const emptyLines: string[] = [];
-    const emptyRun = logWindowsFileHolders([target], undefined, (text) => emptyLines.push(text));
+    const emptyRun = logWindowsFileHolders([target], { write: (text) => emptyLines.push(text) });
     empty.stdout.end(JSON.stringify({ ok: true, results: [{ path: target, holders: [] }] }) + "\n");
     empty.close(0);
     await emptyRun;
@@ -236,13 +238,39 @@ describe("queryWindowsFileHolders and logWindowsFileHolders", () => {
     const controller = new AbortController();
     const aborted = mockSpawnChild();
     const lines: string[] = [];
-    const abortedRun = logWindowsFileHolders([target], controller.signal, (text) =>
-      lines.push(text),
-    );
+    const abortedRun = logWindowsFileHolders([target], {
+      signal: controller.signal,
+      write: (text) => lines.push(text),
+    });
     controller.abort(new Error("Cancelled by SIGTERM."));
     await abortedRun;
     expect(aborted.kill).toHaveBeenCalledOnce();
     expect(lines).toEqual([]);
+
+    expect(windowsHolderLookupBudgetMs(0)).toBe(0);
+    expect(windowsHolderLookupBudgetMs(3_999)).toBe(0);
+    expect(windowsHolderLookupBudgetMs(8_000)).toBe(2_000);
+    expect(windowsHolderLookupBudgetMs(120_000)).toBe(WINDOWS_HOLDER_LOOKUP_TIMEOUT_MS);
+
+    vi.mocked(NodeChildProcess.spawn).mockClear();
+    const skippedLines: string[] = [];
+    await logWindowsFileHolders([target], {
+      timeoutMs: windowsHolderLookupBudgetMs(3_000),
+      write: (text) => skippedLines.push(text),
+    });
+    expect(NodeChildProcess.spawn).not.toHaveBeenCalled();
+    expect(skippedLines).toEqual([]);
+
+    const capped = mockSpawnChild();
+    const cappedLines: string[] = [];
+    const cappedRun = logWindowsFileHolders([target], {
+      timeoutMs: windowsHolderLookupBudgetMs(8_000),
+      write: (text) => cappedLines.push(text),
+    });
+    vi.advanceTimersByTime(2_000);
+    await cappedRun;
+    expect(capped.kill).toHaveBeenCalledOnce();
+    expect(cappedLines).toEqual([`Could not inspect Windows file holder for ${target}.\n`]);
 
     vi.mocked(NodeChildProcess.spawn).mockImplementationOnce(() => {
       throw new Error("spawn EACCES");
@@ -350,13 +378,29 @@ describe("queryWindowsFileHolders and logWindowsFileHolders", () => {
         });
       });
 
-      await new Promise<void>((resolve, reject) => {
-        holder.once("error", reject);
-        holder.once("exit", () => reject(new Error("Lock holder exited before locking")));
-        holder.stdout.on("data", (chunk: Buffer | string) => {
-          if (chunk.toString("utf8").includes("locked")) resolve();
-        });
+      const lines = createLineReader(holder.stdout);
+      let onError: ((error: Error) => void) | undefined;
+      let onExit: (() => void) | undefined;
+      const exited = new Promise<never>((_, reject) => {
+        onError = reject;
+        onExit = () => reject(new Error("Lock holder exited before locking"));
+        holder.once("error", onError);
+        holder.once("exit", onExit);
       });
+      try {
+        await Promise.race([
+          (async () => {
+            while ((await lines.nextLine()) !== "locked") {
+              // Wait for the holder process to signal lock acquisition.
+            }
+          })(),
+          exited,
+        ]);
+      } finally {
+        if (onError) holder.off("error", onError);
+        if (onExit) holder.off("exit", onExit);
+        exited.catch(() => {});
+      }
 
       const results = await queryWindowsFileHolders([target], { timeoutMs: 30_000 });
       expect(results).not.toBeNull();

@@ -7,8 +7,10 @@ import {
   SETUP_TOTAL_LIMIT_MS,
   setupCheck,
   setupOptionalLimit,
+  setupOptionalRemainingMs,
   setupStep,
   setupTotalLimit,
+  setupTotalRemainingMs,
   startSetupHeartbeat,
 } from "./worktree-setup-progress.ts";
 
@@ -124,6 +126,10 @@ it("bounds remaining setup work within the total setup time limit", async () => 
   expect(early.aborted).toBe(false);
   expect(over.aborted).toBe(true);
   expect(over.reason).toMatchObject({ name: "TimeoutError" });
+  expect(setupTotalRemainingMs(SETUP_TOTAL_LIMIT_MS - 20)).toBe(20);
+  expect(setupTotalRemainingMs(SETUP_TOTAL_LIMIT_MS)).toBe(0);
+  expect(setupOptionalRemainingMs(SETUP_TOTAL_LIMIT_MS - SETUP_OPTIONAL_RESERVE_MS - 20)).toBe(20);
+  expect(setupOptionalRemainingMs(SETUP_TOTAL_LIMIT_MS)).toBe(0);
 });
 
 it("reads a check that failed on its own as changed files", async () => {

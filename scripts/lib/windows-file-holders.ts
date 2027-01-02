@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- Worktree setup runs before dependencies are installed.
 import * as NodeChildProcess from "node:child_process";
-import { windowsSetupHost } from "./windows-worktree-files.ts";
+import { sanitizeDisplayPath, windowsSetupHost } from "./windows-worktree-files.ts";
 
 // Kept local because apps/desktop/tsconfig.json includes scripts/lib without packages/shared sources.
 const windowsSystem32Path = (env: NodeJS.ProcessEnv, executable: string) =>
@@ -11,9 +11,21 @@ const windowsPowerShellPath = (env: NodeJS.ProcessEnv) =>
 
 /** Upper bound on a best-effort Windows file-holder lookup so it never noticeably delays setup. */
 export const WINDOWS_HOLDER_LOOKUP_TIMEOUT_MS = 10_000;
+const MIN_WINDOWS_HOLDER_LOOKUP_MS = 1_000;
 const MAX_HOLDER_PATHS = 4;
 const MAX_OUTPUT_BYTES = 64 * 1024;
-const MAX_DISPLAY_LENGTH = 360;
+
+/**
+ * Caps diagnostic holder lookups to a quarter of the remaining retry budget (at most 10 s),
+ * returning 0 when too little time remains so diagnostics never starve a retry or cleanup.
+ */
+export const windowsHolderLookupBudgetMs = (remainingMs: number): number => {
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return 0;
+  const share = Math.floor(remainingMs / 4);
+  return share < MIN_WINDOWS_HOLDER_LOOKUP_MS
+    ? 0
+    : Math.min(WINDOWS_HOLDER_LOOKUP_TIMEOUT_MS, share);
+};
 
 interface WindowsFileHolder {
   readonly pid: number;
@@ -443,21 +455,10 @@ export const extractWindowsFailurePaths = (output: string): string[] => {
   return collected;
 };
 
-const sanitizeDisplayText = (value: string) => {
-  const escaped = value.replace(
-    /[\x00-\x1f\x7f-\x9f\u2028\u2029]/g,
-    (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
-  );
-  if (escaped.length <= MAX_DISPLAY_LENGTH) return escaped;
-  const prefix = 140;
-  const suffix = MAX_DISPLAY_LENGTH - prefix - "...".length;
-  return `${escaped.slice(0, prefix)}...${escaped.slice(-suffix)}`;
-};
-
 const formatWindowsFileHolder = (holder: WindowsFileHolder) => {
-  const name = holder.name ? sanitizeDisplayText(holder.name) : undefined;
-  const app = holder.app ? sanitizeDisplayText(holder.app) : undefined;
-  const service = holder.service ? sanitizeDisplayText(holder.service) : undefined;
+  const name = holder.name ? sanitizeDisplayPath(holder.name) : undefined;
+  const app = holder.app ? sanitizeDisplayPath(holder.app) : undefined;
+  const service = holder.service ? sanitizeDisplayPath(holder.service) : undefined;
   const details = [`pid ${holder.pid}`];
   if (name) {
     if (
@@ -606,7 +607,6 @@ export const queryWindowsFileHolders = (
     const onAbort = () => finish(null, true);
     signal?.addEventListener("abort", onAbort, { once: true });
     timer = setTimeout(() => finish(null, true), timeoutMs);
-    timer.unref();
 
     child.on("error", () => finish(null));
     child.stdin?.on("error", () => finish(null, true));
@@ -644,22 +644,39 @@ export const queryWindowsFileHolders = (
     }
   });
 
+interface LogWindowsFileHoldersOptions {
+  readonly signal?: AbortSignal | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly write?: ((text: string) => void) | undefined;
+}
+
 /**
  * Logs which Windows process(es) held the named file(s) on stderr. Never throws and never delays
  * setup past its bounded lookup timeout.
  */
 export const logWindowsFileHolders = async (
   paths: readonly string[],
-  signal?: AbortSignal,
-  write: (text: string) => void = (text) => {
-    process.stderr.write(text);
-  },
+  options: LogWindowsFileHoldersOptions = {},
 ): Promise<void> => {
-  if (!windowsSetupHost || paths.length === 0 || signal?.aborted) return;
-  const results = await queryWindowsFileHolders(paths, { signal });
+  const {
+    signal,
+    timeoutMs,
+    write = (text: string) => {
+      process.stderr.write(text);
+    },
+  } = options;
+  if (
+    !windowsSetupHost ||
+    paths.length === 0 ||
+    signal?.aborted ||
+    (timeoutMs !== undefined && timeoutMs <= 0)
+  ) {
+    return;
+  }
+  const results = await queryWindowsFileHolders(paths, { signal, timeoutMs });
   if (signal?.aborted) return;
   if (results === null) {
-    const names = paths.slice(0, MAX_HOLDER_PATHS).map(sanitizeDisplayText).join(", ");
+    const names = paths.slice(0, MAX_HOLDER_PATHS).map(sanitizeDisplayPath).join(", ");
     write(`Could not inspect Windows file holder for ${names}.\n`);
     return;
   }
@@ -668,10 +685,10 @@ export const logWindowsFileHolders = async (
     if (result.holders.length === 0) continue;
     loggedAny = true;
     const summary = result.holders.map(formatWindowsFileHolder).join(", ");
-    write(`Windows file holder for ${sanitizeDisplayText(result.path)}: ${summary}\n`);
+    write(`Windows file holder for ${sanitizeDisplayPath(result.path)}: ${summary}\n`);
   }
   if (!loggedAny && results.length > 0) {
-    const names = results.map((result) => sanitizeDisplayText(result.path)).join(", ");
+    const names = results.map((result) => sanitizeDisplayPath(result.path)).join(", ");
     write(`No Windows process still held ${names} when checked.\n`);
   }
 };

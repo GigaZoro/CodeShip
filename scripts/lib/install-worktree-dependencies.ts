@@ -3,7 +3,11 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-import { extractWindowsFailurePaths, logWindowsFileHolders } from "./windows-file-holders.ts";
+import {
+  extractWindowsFailurePaths,
+  logWindowsFileHolders,
+  windowsHolderLookupBudgetMs,
+} from "./windows-file-holders.ts";
 import {
   checkWindowsWorktreeFiles,
   removeWindowsDependencyStage,
@@ -13,6 +17,7 @@ import {
 import {
   setupCancelSignal,
   setupOptionalLimit,
+  setupOptionalRemainingMs,
   setupStep,
   setupStepSignal,
 } from "./worktree-setup-progress.ts";
@@ -238,6 +243,14 @@ export const windowsInstallTargetsSafe = async (cwd: string, verified: ReadonlyS
   return true;
 };
 
+// @effect-diagnostics-next-line extendsNativeError:off -- Setup runs before workspace dependencies are installed.
+export class SealRetryExhaustedError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "SealRetryExhaustedError";
+  }
+}
+
 const isBusyFileError = (error: unknown): error is NodeJS.ErrnoException =>
   error instanceof Error && "code" in error && error.code === "EBUSY";
 
@@ -257,14 +270,24 @@ const sealWithWindowsBusyRetry = async (
   } catch (error) {
     if (signal.aborted) throw signal.reason;
     if (!windowsSetupHost || !isBusyFileError(error)) throw error;
+    if (setupCancelSignal.aborted) throw setupCancelSignal.reason;
     process.stderr.write(`Dependencies could not be sealed (${error.message}).\n`);
+    const retrySignal = AbortSignal.any([setupCancelSignal, signal]);
+    const diagnosticTimeoutMs = windowsHolderLookupBudgetMs(setupOptionalRemainingMs());
     const paths = busyFileErrorPaths(error);
-    if (paths.length > 0) {
-      await logWindowsFileHolders(paths, AbortSignal.any([setupCancelSignal, signal]));
+    if (paths.length > 0 && diagnosticTimeoutMs > 0) {
+      await logWindowsFileHolders(paths, { signal: retrySignal, timeoutMs: diagnosticTimeoutMs });
     }
+    if (setupCancelSignal.aborted) throw setupCancelSignal.reason;
     if (signal.aborted) throw signal.reason;
     setupStep("Retrying sealing the installed dependencies");
-    return await sealSetupTrees(root, modules, signal, stagingPath);
+    try {
+      return await sealSetupTrees(root, modules, retrySignal, stagingPath);
+    } catch (secondError) {
+      if (setupCancelSignal.aborted) throw setupCancelSignal.reason;
+      if (signal.aborted) throw signal.reason;
+      throw new SealRetryExhaustedError(secondError);
+    }
   }
 };
 
@@ -579,6 +602,7 @@ export const installWorktreeDependencies = async (
       AbortSignal.any([setupCancelSignal, limit]),
       staging,
     ).catch((error) => {
+      if (error instanceof SealRetryExhaustedError) throw error;
       outOfTime = windowsSetupHost && error === limit.reason;
       process.stderr.write(
         `Dependencies could not be sealed (${error instanceof Error ? error.message : String(error)}).\n`,

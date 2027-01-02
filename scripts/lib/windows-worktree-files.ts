@@ -1981,7 +1981,7 @@ const accessDenied = "5"; // ERROR_ACCESS_DENIED
 const writerErrors: ReadonlySet<string | undefined> = new Set(["2", "3", "32", "33"]);
 const inspectionCheckPattern = /^[a-z-]{1,40}(?:\/-?\d{1,10})?$/;
 
-const sanitizeDisplayPath = (value: string) => {
+export const sanitizeDisplayPath = (value: string) => {
   const escaped = value.replace(
     /[\x00-\x1f\x7f-\x9f\u2028\u2029]/g,
     (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),

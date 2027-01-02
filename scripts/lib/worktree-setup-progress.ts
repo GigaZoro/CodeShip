@@ -48,26 +48,38 @@ export const cancelSetupSteps = (reason: string) => cancelled.abort(new Error(re
 /** Aborts when the setup is cancelled. */
 export const setupCancelSignal: AbortSignal = cancelled.signal;
 
+/** Milliseconds left for optional setup steps (proof or store check), or 0 once reached. */
+export const setupOptionalRemainingMs = (elapsedMs = performance.now()) => {
+  const left = SETUP_TOTAL_LIMIT_MS - SETUP_OPTIONAL_RESERVE_MS - elapsedMs;
+  return left > 0 ? Math.ceil(Math.min(SETUP_STEP_LIMIT_MS, left)) : 0;
+};
+
 /**
  * Bounds work that a worktree can do without, its proof or the store check: one step at most, and never
  * so long that the setup reaches its total limit. The time counts from the start of its own process.
  */
 export const setupOptionalLimit = (elapsedMs = performance.now()) => {
-  const left = SETUP_TOTAL_LIMIT_MS - SETUP_OPTIONAL_RESERVE_MS - elapsedMs;
+  const left = setupOptionalRemainingMs(elapsedMs);
   return left > 0
-    ? AbortSignal.timeout(Math.ceil(Math.min(SETUP_STEP_LIMIT_MS, left)))
+    ? AbortSignal.timeout(left)
     : AbortSignal.abort(
         new DOMException("The setup has no time left for this optional step.", "TimeoutError"),
       );
+};
+
+/** Milliseconds left inside CodeShip's total setup time limit, or 0 once reached. */
+export const setupTotalRemainingMs = (elapsedMs = performance.now()) => {
+  const left = SETUP_TOTAL_LIMIT_MS - elapsedMs;
+  return left > 0 ? Math.ceil(left) : 0;
 };
 
 /**
  * Bounds remaining setup work inside CodeShip's total setup time limit, counted from process start.
  */
 export const setupTotalLimit = (elapsedMs = performance.now()) => {
-  const left = SETUP_TOTAL_LIMIT_MS - elapsedMs;
+  const left = setupTotalRemainingMs(elapsedMs);
   return left > 0
-    ? AbortSignal.timeout(Math.ceil(left))
+    ? AbortSignal.timeout(left)
     : AbortSignal.abort(new DOMException("The setup has no time left.", "TimeoutError"));
 };
 

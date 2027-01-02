@@ -1,10 +1,11 @@
-// @effect-diagnostics nodeBuiltinImport:off - runs before `vp i`, so only Node built-ins exist.
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off - runs before `vp i`, so only Node built-ins exist.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
+import { spawnTree } from "../.github/scripts/process-tree.cjs";
 import { isProcessAlive } from "../packages/shared/src/processProbe.ts";
 import {
   PROCESS_START_TIME_TIMEOUT_MS,
@@ -15,6 +16,7 @@ import {
   hasSetupEntry,
   installWorktreeDependencies,
   inspectWindowsInPlaceModules,
+  SealRetryExhaustedError,
   setupCheckout,
   setupStatus,
   windowsInstallInputsUnchanged,
@@ -27,7 +29,11 @@ import {
   sampleCopiedPackages,
   shareStoreFiles,
 } from "./lib/pnpm-store-links.ts";
-import { extractWindowsFailurePaths, logWindowsFileHolders } from "./lib/windows-file-holders.ts";
+import {
+  extractWindowsFailurePaths,
+  logWindowsFileHolders,
+  windowsHolderLookupBudgetMs,
+} from "./lib/windows-file-holders.ts";
 import {
   checkWindowsWorktreeFiles,
   removeWindowsDependencyStage,
@@ -41,6 +47,7 @@ import {
   setupOptionalLimit,
   setupStep,
   setupTotalLimit,
+  setupTotalRemainingMs,
   startSetupHeartbeat,
 } from "./lib/worktree-setup-progress.ts";
 import {
@@ -246,12 +253,12 @@ const clearEmptyWindowsClaim = async (directory: string) => {
 };
 
 let cancelSignal: NodeJS.Signals | undefined;
-let activeInstall: NodeChildProcess.ChildProcess | undefined;
+let stopActiveInstall: (() => void) | undefined;
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   process.on(signal, () => {
     cancelSignal = signal;
     cancelSetupSteps(`Cancelled by ${signal}.`);
-    activeInstall?.kill(signal);
+    stopActiveInstall?.();
   });
 }
 /** Ends a cancelled setup, also when the signal arrived during the synchronous work just done. */
@@ -262,6 +269,16 @@ const requireActive = async () => {
   if (cancelSignal) throw new Error(`Cancelled by ${cancelSignal}.`);
 };
 
+const installErrorPaths = (error: Error, output: string): string[] => {
+  const paths: string[] = [];
+  if ("path" in error && typeof error.path === "string" && error.path.length > 0) {
+    paths.push(error.path);
+  }
+  for (const candidate of extractWindowsFailurePaths(output)) paths.push(candidate);
+  for (const candidate of extractWindowsFailurePaths(error.message)) paths.push(candidate);
+  return paths;
+};
+
 const installOnce = async (
   cwd: string,
   deadline?: AbortSignal,
@@ -270,79 +287,79 @@ const installOnce = async (
   if (deadline?.aborted) {
     throw new Error("The setup reached its time limit before retrying the dependency install.");
   }
-  // Closed stdin and --yes keep pnpm unattended. The shell also handles Windows vp shims.
-  const child = NodeChildProcess.spawn("vp i --frozen-lockfile -- --yes", {
-    cwd,
-    shell: true,
-    stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      T3CODE_WORKTREE_PATH: cwd,
-      ...(isWindows ? { NO_GRAPHICS: "1" } : {}),
-    },
-  });
-  activeInstall = child;
+  let tree: ReturnType<typeof spawnTree>;
+  try {
+    // Closed stdin and --yes keep pnpm unattended. The shell also handles Windows vp shims.
+    tree = spawnTree("vp i --frozen-lockfile -- --yes", [], {
+      cwd,
+      shell: true,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        T3CODE_WORKTREE_PATH: cwd,
+        ...(isWindows ? { NO_GRAPHICS: "1" } : {}),
+      },
+    });
+  } catch (spawnError) {
+    await requireActive();
+    if (deadline?.aborted) {
+      throw new Error("The setup reached its time limit while retrying the dependency install.", {
+        cause: spawnError,
+      });
+    }
+    return {
+      error: spawnError instanceof Error ? spawnError : new Error(String(spawnError)),
+      output: "",
+    };
+  }
   let output = "";
   for (const [source, target] of [
-    [child.stdout, process.stdout],
-    [child.stderr, process.stderr],
+    [tree.child.stdout, process.stdout],
+    [tree.child.stderr, process.stderr],
   ] as const) {
-    source.setEncoding("utf8");
-    source.on("data", (chunk: string) => {
+    source?.setEncoding("utf8");
+    source?.on("data", (chunk: string) => {
       target.write(chunk);
       output = (output + chunk).slice(-8_000);
     });
   }
+  const onDeadline = () => tree.stop();
+  stopActiveInstall = tree.stop;
+  deadline?.addEventListener("abort", onDeadline, { once: true });
+  if (cancelSignal || deadline?.aborted) tree.stop();
   try {
-    const status = await new Promise<number | null>((resolve, reject) => {
-      const cleanup = () => {
-        deadline?.removeEventListener("abort", onDeadline);
-        child.off("error", onError);
-        child.off("close", onClose);
-        child.off("exit", onExit);
-      };
-      const onError = (error: Error) => {
-        cleanup();
-        reject(error);
-      };
-      const onClose = (code: number | null) => {
-        cleanup();
-        resolve(code);
-      };
-      const onExit = (code: number | null) => {
-        if (!deadline?.aborted) return;
-        cleanup();
-        resolve(code);
-      };
-      const onDeadline = () => {
-        try {
-          child.kill();
-        } catch {
-          // Child may have already exited.
-        }
-        if (child.exitCode !== null || child.signalCode !== null) {
-          cleanup();
-          resolve(child.exitCode);
-        }
-      };
-      deadline?.addEventListener("abort", onDeadline, { once: true });
-      child.once("error", onError);
-      child.once("close", onClose);
-      child.once("exit", onExit);
-    });
+    const result = await tree.done;
     await requireActive();
     if (deadline?.aborted) {
       throw new Error("The setup reached its time limit while retrying the dependency install.");
     }
-    if (status !== 0) {
+    if (result.code !== 0) {
+      const detail =
+        output.trimEnd().split("\n").slice(-30).join("\n") ||
+        (result.signal
+          ? `Dependency install ended by signal ${result.signal}.`
+          : `Dependency install exited with code ${result.code ?? "unknown"}.`);
       return {
-        error: new Error(output.trimEnd().split("\n").slice(-30).join("\n")),
+        error: new Error(detail),
         output,
       };
     }
     return undefined;
+  } catch (error) {
+    await requireActive();
+    if (deadline?.aborted) {
+      throw new Error("The setup reached its time limit while retrying the dependency install.", {
+        cause: error,
+      });
+    }
+    return {
+      error: error instanceof Error ? error : new Error(String(error)),
+      output,
+    };
   } finally {
-    activeInstall = undefined;
+    deadline?.removeEventListener("abort", onDeadline);
+    stopActiveInstall = undefined;
   }
 };
 
@@ -351,7 +368,8 @@ const install = async (cwd: string) => {
   if (!first) return;
   if (!isWindows) throw first.error;
   await requireActive();
-  const remaining = setupTotalLimit();
+  const elapsed = performance.now();
+  const remaining = setupTotalLimit(elapsed);
   const requireRemainingTime = () => {
     if (!remaining.aborted) return;
     process.stderr.write(
@@ -360,9 +378,13 @@ const install = async (cwd: string) => {
     throw first.error;
   };
   requireRemainingTime();
-  const paths = extractWindowsFailurePaths(first.output);
-  if (paths.length > 0) {
-    await logWindowsFileHolders(paths, AbortSignal.any([setupCancelSignal, remaining]));
+  const diagnosticTimeoutMs = windowsHolderLookupBudgetMs(setupTotalRemainingMs(elapsed));
+  const paths = installErrorPaths(first.error, first.output);
+  if (paths.length > 0 && diagnosticTimeoutMs > 0) {
+    await logWindowsFileHolders(paths, {
+      signal: AbortSignal.any([setupCancelSignal, remaining]),
+      timeoutMs: diagnosticTimeoutMs,
+    });
   }
   await requireActive();
   requireRemainingTime();
@@ -675,6 +697,8 @@ const setup = async () => {
       ? installed.seal
       : isWindows && canRecordProof && context
         ? await inspectWindowsInPlaceModules(worktree).catch((error) => {
+            if (setupCancelSignal.aborted) throw setupCancelSignal.reason;
+            if (error instanceof SealRetryExhaustedError) throw error;
             const reason =
               error instanceof WindowsWorktreeInspectionError
                 ? error.message
