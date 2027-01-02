@@ -274,7 +274,7 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
       // signal is left. Only a SIGKILL to the group ends that process, which keeps the output open.
       const orphan = yield* spawnGroup(
         SERVE_ARGS,
-        `trap '(trap "" TERM; sleep 600) & exit 0' TERM; echo ready; sleep 600 & wait`,
+        `trap '(trap "" TERM; sleep 600) & exit 0' TERM; echo ready; sleep 600 & while wait; do :; done`,
         { fifo: holder },
       );
       yield* orphan.printed;
@@ -317,7 +317,7 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
         yield* Effect.addFinalizer(() => Effect.sync(() => releaseFifoHolder(holder.fifo)));
         const orphan = yield* spawnGroup(
           SERVE_ARGS,
-          `trap '(trap "" TERM; sleep 600) & exit 0' TERM; echo ready; sleep 600 & wait`,
+          `trap '(trap "" TERM; sleep 600) & exit 0' TERM; echo ready; sleep 600 & while wait; do :; done`,
           holder,
         );
         yield* orphan.printed;
@@ -411,7 +411,7 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
           Effect.andThen(
             spawnGroup(
               SERVE_ARGS,
-              `trap '(trap "" TERM; sleep 600) & exit 0' TERM; echo ready; sleep 600 & wait`,
+              `trap '(trap "" TERM; sleep 600) & exit 0' TERM; echo ready; sleep 600 & while wait; do :; done`,
               holder,
             ),
           ),
