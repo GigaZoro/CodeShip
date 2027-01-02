@@ -4354,6 +4354,10 @@ describe("Windows worktree setup reruns", () => {
     readonly descendantHoldPipe?: string | undefined;
     readonly triggerDeadlineOnDescendant?: boolean | undefined;
     readonly failTreeStop?: "attempt-1" | "attempt-2" | undefined;
+    readonly removeStageReceiptBeforeFail?: boolean | undefined;
+    readonly failStageReceiptWrite?: boolean | undefined;
+    readonly failPs?: boolean | undefined;
+    readonly exitWithDetachedDescendantPipe?: string | undefined;
   }
 
   const createSetupRerunFixture = (options: SetupRerunFixtureOptions = {}) =>
@@ -4421,6 +4425,32 @@ if (process.env.T3_TEST_HANG_INSTALL) {
 const attemptPath = process.env.T3_TEST_ATTEMPT_FILE;
 const attempt = (fs.existsSync(attemptPath) ? Number(fs.readFileSync(attemptPath, "utf8")) : 0) + 1;
 fs.writeFileSync(attemptPath, String(attempt));
+
+if (attempt === 1 && process.env.T3_TEST_DETACHED_DESCENDANT_PIPE) {
+  const detachedCode = [
+    'const net = require("node:net");',
+    'const pipe = net.connect(process.env.T3_TEST_DETACHED_DESCENDANT_PIPE, () => {',
+    '  pipe.write(String(process.pid));',
+    '  if (process.connected) process.send("connected");',
+    '});',
+    'pipe.on("error", () => {});',
+    'pipe.on("close", () => process.exit(1));',
+    'setInterval(() => {}, 60_000);',
+  ].join("\n");
+  const child = childProcess.spawn(process.execPath, ["-e", detachedCode], {
+    cwd,
+    detached: true,
+    env: process.env,
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+  });
+  await new Promise((resolve) => {
+    child.once("message", () => resolve());
+    child.once("exit", () => resolve());
+  });
+  child.disconnect();
+  child.unref();
+  process.exit(0);
+}
 
 if (attempt === 2 && process.env.T3_TEST_DESCENDANT_HOLD_PIPE) {
   const descendantCode = [
@@ -4563,11 +4593,13 @@ const _readyServer = _readyNet.createServer((socket) => {
     _descendantSocketClosed = true;
   });
 });
-await new Promise((resolve, reject) => {
-  _readyServer.once("error", reject);
-  _readyServer.listen(process.env.T3_TEST_DESCENDANT_READY_PIPE, resolve);
-});
-_readyServer.unref();
+if (process.env.T3_TEST_DESCENDANT_READY_PIPE) {
+  await new Promise((resolve, reject) => {
+    _readyServer.once("error", reject);
+    _readyServer.listen(process.env.T3_TEST_DESCENDANT_READY_PIPE, resolve);
+  });
+  _readyServer.unref();
+}
 AbortSignal.timeout = (ms) => {
   if (ms === ${options.fixedRemainingMs}) {
     _retryDeadlineController = new AbortController();
@@ -4621,7 +4653,9 @@ _mod.registerHooks({
 });
 if (typeof _readyServer !== "undefined") {
   globalThis.__t3RecordCleanup = () => {
-    _readyServer.close();
+    try {
+      _readyServer.close();
+    } catch {}
     _fs.appendFileSync(
       process.env.T3_TEST_CLEANUP_LOG,
       (_attempt2StdoutClosed && _attempt2Closed && _descendantSocketClosed ? "drained" : "open") + "\n",
@@ -4629,6 +4663,27 @@ if (typeof _readyServer !== "undefined") {
   };
 }
 const _realSpawn = _cp.spawn;
+const _realSpawnSync = _cp.spawnSync;
+if (process.env.T3_TEST_FAIL_PS === "1") {
+  _cp.spawnSync = function (command, args, opts) {
+    if (String(command) === "ps") {
+      const error = Object.assign(new Error("spawnSync ps ENOENT"), { code: "ENOENT" });
+      return { pid: 0, output: [null, "", ""], stdout: "", stderr: "", status: null, signal: null, error };
+    }
+    return _realSpawnSync.call(this, command, args, opts);
+  };
+}
+if (process.env.T3_TEST_FAIL_STAGE_RECEIPT_WRITE === "1") {
+  const _realWriteFileSync = _fs.writeFileSync;
+  _fs.writeFileSync = function (target, data, opts) {
+    if (String(target).endsWith("setup-stage-cleanup")) {
+      throw Object.assign(new Error("EACCES: permission denied, open 'setup-stage-cleanup'"), {
+        code: "EACCES",
+      });
+    }
+    return _realWriteFileSync.call(this, target, data, opts);
+  };
+}
 let _vpSpawnCount = 0;
 const _isInstallSpawn = (command, args) =>
   String(command).startsWith("vp i ") ||
@@ -4743,9 +4798,17 @@ if (process.env.T3_TEST_FAIL_TREE_STOP) {
       group: tree.group,
       done,
       stop: () => {
+        if (process.env.T3_TEST_REMOVE_STAGE_RECEIPT_BEFORE_FAIL === "1") {
+          try {
+            _fs.unlinkSync(".t3/setup-stage-cleanup");
+          } catch {}
+        }
         rejectDone(
-          new Error(
-            "could not stop the processes of " + tree.child.pid + ": powershell.exe unavailable",
+          Object.assign(
+            new Error(
+              "could not stop the processes of " + tree.child.pid + ": powershell.exe unavailable",
+            ),
+            { processTreePhase: "stop" },
           ),
         );
       },
@@ -4830,6 +4893,10 @@ _wtMod.syncBuiltinESMExports();
         T3_TEST_DESCENDANT_HOLD_PIPE: options.descendantHoldPipe ?? "",
         T3_TEST_DESCENDANT_READY_PIPE: options.triggerDeadlineOnDescendant ? readySocket : "",
         T3_TEST_FAIL_TREE_STOP: options.failTreeStop ?? "",
+        T3_TEST_REMOVE_STAGE_RECEIPT_BEFORE_FAIL: options.removeStageReceiptBeforeFail ? "1" : "",
+        T3_TEST_FAIL_STAGE_RECEIPT_WRITE: options.failStageReceiptWrite ? "1" : "",
+        T3_TEST_FAIL_PS: options.failPs ? "1" : "",
+        T3_TEST_DETACHED_DESCENDANT_PIPE: options.exitWithDetachedDescendantPipe ?? "",
         T3_TEST_LATE_SEAL_ADVANCE_MS:
           options.lateSealAdvanceMs !== undefined ? String(options.lateSealAdvanceMs) : "",
         T3_TEST_ADVANCE_INPLACE_INSPECT_MS:
@@ -4859,14 +4926,14 @@ _wtMod.syncBuiltinESMExports();
         "t3-setup-proof-v1",
       ])).stdout.trim();
 
-      const runSetup = () =>
+      const runSetup = (envOverrides?: NodeJS.ProcessEnv) =>
         Effect.promise(
           () =>
             new Promise<{ success: boolean; output: string }>((resolve) => {
               NodeChildProcess.execFile(
                 process.execPath,
                 nodeArgs,
-                { cwd: worktree, env },
+                { cwd: worktree, env: envOverrides ? { ...env, ...envOverrides } : env },
                 (error, stdout, stderr) => resolve({ success: !error, output: stdout + stderr }),
               );
             }),
@@ -5421,6 +5488,98 @@ _wtMod.syncBuiltinESMExports();
               expect(yield* f.fs.exists(f.holderLog)).toBe(false);
               expect(yield* f.fs.exists(f.done)).toBe(true);
               expect(yield* f.fs.exists(f.proof)).toBe(true);
+            }),
+          ),
+      );
+
+      it.live.each(["private-copy", "in-place"] as const)(
+        "preserves ownership when automatic POSIX tree termination fails with a live detached descendant during %s install",
+        (mode) =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              const descendantPipe = yield* processPipe;
+              const f = yield* createSetupRerunFixture({
+                dirtyPnpmfile: mode === "in-place",
+                failPs: true,
+                exitWithDetachedDescendantPipe: descendantPipe.path,
+              });
+              const result = yield* f.runSetup();
+              const descendantPid = yield* descendantPipe.started;
+              expect(descendantPid).toBeGreaterThan(0);
+              expect(result.success, result.output).toBe(false);
+              const expectedEntry = mode === "in-place" ? "install\n" : "stage\n";
+              expect(yield* f.fs.readFileString(f.installLog)).toBe(expectedEntry);
+              expect(yield* f.fs.exists(f.done)).toBe(false);
+              const failedText = yield* f.fs.readFileString(f.failed);
+              expect(failedText).toContain("Could not confirm");
+              expect(failedText).toContain("ps ENOENT");
+              if (mode === "in-place") {
+                expect(yield* f.fs.exists(f.inPlaceMarker)).toBe(true);
+              } else {
+                expect(yield* f.fs.exists(f.stageDir)).toBe(true);
+                expect((yield* f.fs.readFileString(f.stageReceipt)).startsWith("keep ")).toBe(true);
+                expect(yield* f.fs.exists(f.cleanupLog)).toBe(false);
+              }
+            }),
+          ),
+      );
+
+      it.live(
+        "refuses to start a private-copy install when writing the pre-install keep receipt fails",
+        () =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              const f = yield* createSetupRerunFixture({
+                failStageReceiptWrite: true,
+              });
+              const result = yield* f.runSetup();
+              expect(result.success, result.output).toBe(false);
+              expect(yield* f.fs.exists(f.installLog)).toBe(false);
+              expect(yield* f.fs.exists(f.stageDir)).toBe(false);
+              expect(yield* f.fs.exists(f.done)).toBe(false);
+              expect(yield* f.fs.readFileString(f.failed)).toContain("EACCES");
+            }),
+          ),
+      );
+
+      it.live.each(["with-keep-receipt", "missing-keep-receipt"] as const)(
+        "preserves an interrupted private stage across a second setup run after failed termination (%s)",
+        (variant) =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              const descendantPipe = yield* processPipe;
+              const f = yield* createSetupRerunFixture({
+                failAttempts: 1,
+                firstError: "first transient failure",
+                fixedRemainingMs: 1_234,
+                descendantHoldPipe: descendantPipe.path,
+                triggerDeadlineOnDescendant: true,
+                failTreeStop: "attempt-2",
+                removeStageReceiptBeforeFail: variant === "missing-keep-receipt",
+              });
+              const first = yield* f.runSetup();
+              yield* descendantPipe.ended;
+              expect(first.success, first.output).toBe(false);
+              expect(yield* f.fs.exists(f.stageDir)).toBe(true);
+              expect(yield* f.fs.exists(f.cleanupLog)).toBe(false);
+              if (variant === "missing-keep-receipt") {
+                expect(yield* f.fs.exists(f.failed)).toBe(false);
+                expect(yield* f.fs.exists(f.stageReceipt)).toBe(false);
+              } else {
+                expect((yield* f.fs.readFileString(f.stageReceipt)).startsWith("keep ")).toBe(true);
+              }
+              const second = yield* f.runSetup({
+                T3_TEST_FAIL_ATTEMPTS: "0",
+                T3_TEST_FAIL_TREE_STOP: "",
+                T3_TEST_DESCENDANT_HOLD_PIPE: "",
+                T3_TEST_DESCENDANT_READY_PIPE: "",
+                T3_TEST_REMOVE_STAGE_RECEIPT_BEFORE_FAIL: "",
+              });
+              expect(second.success, second.output).toBe(true);
+              expect(yield* f.fs.exists(f.cleanupLog)).toBe(false);
+              expect(yield* f.fs.exists(f.stageDir)).toBe(true);
+              expect((yield* f.fs.readFileString(f.stageReceipt)).startsWith("keep ")).toBe(true);
+              expect(yield* f.fs.exists(f.done)).toBe(true);
             }),
           ),
       );

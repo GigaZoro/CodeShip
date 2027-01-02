@@ -298,3 +298,40 @@ test("a tree ends within the limit when its stopper hangs", POSIX_ONLY, async (t
   const stopperGone = new Promise((resolve) => server.close(resolve));
   await goneInTime(stopperGone, () => "the stopper");
 });
+
+test("spawnTree marks a missing-command launch failure as phase launch", async () => {
+  const { done } = spawnTree("definitely-nonexistent-t3-command-xyz-15552", [], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  await assert.rejects(done, (error) => {
+    assert.equal(error.processTreePhase, "launch");
+    return true;
+  });
+});
+
+test(
+  "spawnTree marks an automatic post-exit termination failure as phase stop",
+  POSIX_ONLY,
+  async (t) => {
+    const folder = mkdtempSync(join(tmpdir(), "process-tree-stop-phase-"));
+    t.after(() => rmSync(folder, { recursive: true, force: true }));
+    const script = join(folder, "process-tree.cjs");
+    writeFileSync(
+      script,
+      withFunction(
+        processTreeSource,
+        'function endGroup() { return Promise.reject(Object.assign(new Error("spawnSync ps ENOENT"), { code: "ENOENT" })); }',
+      ),
+    );
+    const { spawnTree: loadedSpawnTree } = require(script);
+    const { child, done } = loadedSpawnTree(process.execPath, ["-e", "process.exit(0)"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    t.after(() => endGroup(child.pid));
+    await assert.rejects(done, (error) => {
+      assert.equal(error.processTreePhase, "stop");
+      assert.match(error.message, /ps ENOENT/);
+      return true;
+    });
+  },
+);

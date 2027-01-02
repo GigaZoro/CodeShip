@@ -94,7 +94,7 @@ const cleanSetupInputs = (status: string) =>
       (record) =>
         record === "" ||
         record === "!! .t3/" ||
-        /^!! \.t3\/setup-(?:running|done|stage\/|owner-[1-9]\d*)$/.test(record),
+        /^!! \.t3\/setup-(?:running|done|stage\/|stage-cleanup|owner-[1-9]\d*)$/.test(record),
     );
 
 const onlyAttemptMarkers = async (staging: string, owner: string, ownStage: boolean) => {
@@ -103,7 +103,9 @@ const onlyAttemptMarkers = async (staging: string, owner: string, ownStage: bool
     (name) =>
       name === "setup-running" ||
       (windowsSetupHost ? name === owner : /^setup-owner-[1-9]\d*$/.test(name)) ||
-      (ownStage && name === NodePath.basename(staging)),
+      (ownStage &&
+        (name === NodePath.basename(staging) ||
+          (windowsSetupHost && name === "setup-stage-cleanup"))),
   );
 };
 
@@ -508,7 +510,10 @@ export const installWorktreeDependencies = async (
   staging: string,
   owner: string,
   install: (cwd: string) => Promise<void>,
-  deferCleanup?: (stage: { ino: bigint; birthtimeNs: bigint }, action?: "keep" | "remove") => void,
+  stageOwnership?: {
+    readonly claim: (stage: { ino: bigint; birthtimeNs: bigint }) => void;
+    readonly release: (stage: { ino: bigint; birthtimeNs: bigint }) => void;
+  },
 ) => {
   if (
     !cleanSetupInputs(setupStatus(worktree)) ||
@@ -533,6 +538,14 @@ export const installWorktreeDependencies = async (
   // A dead setup leaves at most one private copy, inside its worktree. It may still have an installer.
   await NodeFSP.mkdir(staging, { mode: 0o700 });
   const stage = windowsSetupHost ? await NodeFSP.lstat(staging, { bigint: true }) : undefined;
+  if (stage && stageOwnership) {
+    try {
+      stageOwnership.claim(stage);
+    } catch (error) {
+      await NodeFSP.rmdir(staging).catch(() => {});
+      throw error;
+    }
+  }
   let keepStage = false;
   try {
     const cwd = NodePath.join(staging, "repo");
@@ -639,9 +652,10 @@ export const installWorktreeDependencies = async (
     if (error instanceof InstallerTerminationError) keepStage = true;
     throw error;
   } finally {
-    // The setup owner defers Windows cleanup so a lock cannot mask the install result.
-    if (stage && deferCleanup) deferCleanup(stage, keepStage ? "keep" : "remove");
-    else if (keepStage) {
+    // The setup owner records `keep` before installing and only promotes to `remove` once confirmed stopped.
+    if (stage && stageOwnership) {
+      if (!keepStage) stageOwnership.release(stage);
+    } else if (keepStage) {
       // Preserve the stage while an installer process could not be confirmed stopped.
     } else if (stage) {
       await removeWindowsDependencyStage(staging, stage.ino, undefined, {

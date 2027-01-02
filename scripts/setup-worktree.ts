@@ -280,6 +280,9 @@ const installErrorPaths = (error: Error, output: string): string[] => {
   return paths;
 };
 
+const isConfirmedLaunchFailure = (error: unknown): boolean =>
+  error instanceof Error && "processTreePhase" in error && error.processTreePhase === "launch";
+
 const installOnce = async (
   cwd: string,
   deadline?: AbortSignal,
@@ -327,10 +330,6 @@ const installOnce = async (
   }
   let stopRequested = false;
   let stopError: unknown;
-  let closed = false;
-  tree.child.once("close", () => {
-    closed = true;
-  });
   const requestStop = () => {
     if (stopRequested) return;
     stopRequested = true;
@@ -351,9 +350,7 @@ const installOnce = async (
     // Allow any pending process signal to be delivered before classifying the tree.done rejection.
     await NodeTimersPromises.setImmediate();
     await NodeTimersPromises.setImmediate();
-    const terminationUnconfirmed =
-      tree.child.pid !== undefined && (stopRequested || stopError !== undefined || !closed);
-    if (terminationUnconfirmed) {
+    if (!isConfirmedLaunchFailure(error) || stopError !== undefined) {
       const detail = error instanceof Error ? error.message : String(error);
       if (cancelSignal) {
         throw new InstallerTerminationError(
@@ -598,13 +595,31 @@ const setup = async () => {
   const ownClaim = isWindows ? NodeFS.lstatSync(claim, { bigint: true }) : undefined;
   let running = false;
   let deferredStage: StageIdentity | undefined;
-  const deferCleanup = (stage: StageIdentity, action: "keep" | "remove" = "remove") => {
-    try {
-      recordStage(stage, action);
-      if (action === "remove") deferredStage = stage;
-    } catch (error) {
-      stageWarning(error);
-    }
+  const stageOwnership = {
+    claim: (stage: StageIdentity) => {
+      recordStage(stage, "keep");
+    },
+    release: (stage: StageIdentity) => {
+      const pending = NodePath.join(claim, "stage-cleanup");
+      try {
+        if (readMarker(stageReceipt, 128) !== `keep ${stageKey(stage)}\n`) {
+          throw new Error("Dependency stage ownership changed");
+        }
+        NodeFS.writeFileSync(pending, `remove ${stageKey(stage)}\n`, {
+          flag: "wx",
+          mode: 0o600,
+        });
+        NodeFS.renameSync(pending, stageReceipt);
+        deferredStage = stage;
+      } catch (error) {
+        try {
+          NodeFS.unlinkSync(pending);
+        } catch {
+          // Promotion temp file may not have been created.
+        }
+        stageWarning(error);
+      }
+    },
   };
   try {
     let preservedClaim: string | undefined;
@@ -730,7 +745,7 @@ const setup = async () => {
         staging,
         claimName,
         install,
-        deferCleanup,
+        stageOwnership,
       ));
     if (!installed) {
       await requireActive();
@@ -794,7 +809,22 @@ const setup = async () => {
     await requireActive();
     if (!(isWindows && (await hasSetupEntry(doneMarker)))) publishDone(marker);
   } catch (error) {
-    if (running && !NodeFS.lstatSync(doneMarker, { throwIfNoEntry: false })) {
+    let stageProtected = false;
+    try {
+      stageProtected = Boolean(readMarker(stageReceipt, 128)?.startsWith("keep "));
+    } catch {
+      stageProtected = false;
+    }
+    const suppressFailedMarker =
+      error instanceof InstallerTerminationError &&
+      isWindows &&
+      NodeFS.lstatSync(staging, { throwIfNoEntry: false }) !== undefined &&
+      !stageProtected;
+    if (
+      running &&
+      !suppressFailedMarker &&
+      !NodeFS.lstatSync(doneMarker, { throwIfNoEntry: false })
+    ) {
       const detail = error instanceof Error ? error.message : String(error);
       NodeFS.writeFileSync(failedMarker, `Setup exited with code 1.\n${detail.slice(-8_000)}\n`, {
         flag: "wx",

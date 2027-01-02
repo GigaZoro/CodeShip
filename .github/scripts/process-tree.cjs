@@ -10,6 +10,23 @@ const GONE_POLL_MS = 50;
 // How long a tree's output may stay open once the tree ended: what is left in the pipes is read well within it.
 const OUTPUT_DRAIN_MS = 2 * 1000;
 
+/** Tags a spawnTree rejection with whether it failed to launch or failed to confirm termination. */
+function tagTreeError(error, phase) {
+  if (error instanceof Error) {
+    try {
+      error.processTreePhase = phase;
+      return error;
+    } catch {
+      return Object.assign(new Error(error.message, { cause: error }), {
+        code: error.code,
+        path: error.path,
+        processTreePhase: phase,
+      });
+    }
+  }
+  return Object.assign(new Error(String(error)), { processTreePhase: phase });
+}
+
 /** Signals every process of `group`; false when it has none left but zombies. */
 function signalGroup(group, name, deadline) {
   try {
@@ -194,12 +211,15 @@ function spawnWindowsTree(command, args, options) {
   const stop = () => {
     if (root === null || stopping) return;
     stopping = stopWindowsTree(windows, root);
-    stopping.catch(reject);
+    stopping.catch((error) => reject(tagTreeError(error, "stop")));
   };
-  child.on("error", reject);
+  child.on("error", (error) => reject(tagTreeError(error, root === null ? "launch" : "stop")));
   child.on("close", (code, signal) => {
     const stopped = stopping !== null;
-    (stopping ?? Promise.resolve()).then(() => resolve({ code, signal, stopped }), reject);
+    (stopping ?? Promise.resolve()).then(
+      () => resolve({ code, signal, stopped }),
+      (error) => reject(tagTreeError(error, "stop")),
+    );
   });
   return { child, stop, done, group: null };
 }
@@ -251,28 +271,40 @@ function spawnTree(command, args, { stdio, shell = false, ...options } = {}) {
   const end = () => {
     if (ending === null && child.pid !== undefined) {
       ending = endGroup(child.pid);
-      ending.catch(reject);
+      ending.catch((error) => reject(tagTreeError(error, "stop")));
     }
     return ending ?? Promise.resolve();
   };
   child.on("message", (message) => {
     if (message.exit) status = message.exit;
-    if (message.error) failed = Object.assign(new Error(message.error), { code: message.code });
+    if (message.error)
+      failed = tagTreeError(
+        Object.assign(new Error(message.error), {
+          code: message.code,
+          ...(message.path !== undefined ? { path: message.path } : {}),
+        }),
+        "launch",
+      );
     void end();
   });
-  child.on("error", reject);
+  child.on("error", (error) =>
+    reject(tagTreeError(error, child.pid === undefined ? "launch" : "stop")),
+  );
   const closed = new Promise((resolveClose) => child.once("close", resolveClose));
   child.once("exit", () => {
     end()
       .then(() => outputClosed(child, closed))
-      .then(() => {
-        if (failed) reject(failed);
-        else
-          resolve({
-            ...(status ?? { code: null, signal: null }),
-            stopped: stopRequested && !status,
-          });
-      }, reject);
+      .then(
+        () => {
+          if (failed) reject(failed);
+          else
+            resolve({
+              ...(status ?? { code: null, signal: null }),
+              stopped: stopRequested && !status,
+            });
+        },
+        (error) => reject(tagTreeError(error, "stop")),
+      );
   });
   const stop = () => {
     stopRequested = true;
@@ -335,11 +367,19 @@ function anchor(spec) {
     stopper.stdin.on("error", () => {});
     stopper.stdin.end(`${source}\nendGroup(Number(process.argv[2]));\n`);
   });
-  const child = spawn(command, args, { shell, stdio: "inherit" });
   const report = (message) => {
     if (process.connected) process.send(message);
   };
-  child.on("error", (error) => report({ error: error.message, code: error.code }));
+  let child;
+  try {
+    child = spawn(command, args, { shell, stdio: "inherit" });
+  } catch (error) {
+    report({ error: error.message, code: error.code, path: error.path });
+    return;
+  }
+  child.on("error", (error) =>
+    report({ error: error.message, code: error.code, path: error.path }),
+  );
   child.on("exit", (code, signal) => report({ exit: { code, signal } }));
 }
 
