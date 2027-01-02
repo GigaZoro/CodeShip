@@ -4,6 +4,21 @@ A service account lets the CodeShip server read a dedicated vault even when the
 1Password desktop app is locked. Set it up on the **server** that runs the provider.
 A phone or a browser connected to that server needs no token.
 
+## Vault reader
+
+Some servers have a small program that reads one vault and never asks. It runs as
+a system user of its own and is the only program that can use the vault's token, so
+agents and other programs on the server cannot. Where a server has one, a new
+source in **Settings → Secrets** starts with **Vault reader**, and the rest of this
+page does not apply.
+
+A reference for this source uses IDs, because a name can change:
+`op://<vault-id>/<item-id>/<field>`. The dialog shows the vault's ID. CodeShip
+refuses a reference to any other vault. All of a provider's secrets are read with one
+call, and a reference the vault does not have fails alone.
+
+A source you already have keeps its own way to read until you change it.
+
 ## Choose a vault
 
 In 1Password, create a vault for the credentials this machine needs. Under

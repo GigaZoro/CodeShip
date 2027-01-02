@@ -21,14 +21,16 @@ import {
   onePasswordAuth,
   type OnePasswordAuth,
   type OnePasswordSecretProviderConfig,
+  type OnePasswordVaultReaderConfig,
 } from "../shared/definition.ts";
 import {
   cliNotStarted,
   diagnose,
-  emptyField,
+  isFailure,
   noAnswerInTime,
   noToken,
   noTrustedCli,
+  outcomeOf,
   unknownError,
   unsupportedPlatform,
 } from "./failures.ts";
@@ -38,6 +40,7 @@ import {
   runWindowsPowerShell,
   type OnePasswordAccess,
 } from "./op.ts";
+import { readThroughReader } from "./reader.ts";
 
 // Bounds a read long enough to reach for a fingerprint reader, short enough not to wedge a rebuild.
 const READ_TIMEOUT = Duration.seconds(45);
@@ -100,9 +103,9 @@ const localServiceAccount = Effect.fn("OnePasswordDriver.localServiceAccount")(f
   } satisfies OnePasswordAccess;
 });
 
-/** How this server reads for a source, or why it cannot read the way the source asks. */
+/** How this server reads with op for a source, or why it cannot read the way the source asks. */
 const openAccess = Effect.fn("OnePasswordDriver.openAccess")(function* (
-  config: OnePasswordSecretProviderConfig,
+  config: Exclude<OnePasswordSecretProviderConfig, OnePasswordVaultReaderConfig>,
 ) {
   if (config.auth === undefined) {
     return { kind: "desktop", account: config.account } satisfies OnePasswordAccess;
@@ -119,10 +122,6 @@ const openAccess = Effect.fn("OnePasswordDriver.openAccess")(function* (
   return unsupportedPlatform(config.auth);
 });
 
-// A secret is passed on verbatim; surrounding whitespace can be part of it.
-const outcomeOf = (value: string): SecretReadOutcome =>
-  value.trim().length > 0 ? { _tag: "Resolved", value } : emptyField;
-
 const orNotStarted = <A, E extends { readonly _tag: string }, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(
     Effect.catch((error) =>
@@ -131,8 +130,6 @@ const orNotStarted = <A, E extends { readonly _tag: string }, R>(effect: Effect.
       ),
     ),
   );
-
-const isFailure = (result: object): result is SecretReadFailure => "_tag" in result;
 
 /** Keeps what a read has settled so far, so a deadline takes nothing back. */
 type Settle = (references: ReadonlyArray<string>, outcome: SecretReadOutcome) => void;
@@ -239,6 +236,7 @@ export const driver = defineSecretProviderDriver({
   definition,
   unattended: (config) => ONE_PASSWORD_AUTH_MODES[onePasswordAuth(config)].unattended,
   read: Effect.fn("OnePasswordDriver.read")(function* (config, references) {
+    if (config.auth === "vault-reader") return yield* readThroughReader(references);
     const auth = onePasswordAuth(config);
     const mode = ONE_PASSWORD_AUTH_MODES[auth];
     const outcomes = new Map<string, SecretReadOutcome>();

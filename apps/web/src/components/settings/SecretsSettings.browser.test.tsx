@@ -13,6 +13,7 @@ import "~/index.css";
 import { render } from "../../../test/render";
 
 const state = vi.hoisted(() => ({
+  vaultReader: undefined as string | undefined,
   localServiceAccount: false,
   serviceAccountSupported: undefined as boolean | undefined,
   secretProviders: {} as Record<string, SecretProviderConfig>,
@@ -29,6 +30,7 @@ vi.mock(import("./SettingsScopeContext"), () => ({
       serverConfig: {
         secretProviderSettings: true,
         onePasswordLocalServiceAccount: state.localServiceAccount,
+        ...(state.vaultReader === undefined ? {} : { onePasswordVaultReader: state.vaultReader }),
         ...(state.serviceAccountSupported === undefined
           ? {}
           : { onePasswordServiceAccount: state.serviceAccountSupported }),
@@ -87,14 +89,17 @@ const authMethod = () => dialog().getByRole("combobox", { name: /Authentication 
 const linuxOption = () => page.getByRole("option", { name: "Linux service account" });
 
 function setup({
+  vaultReader,
   localServiceAccount = false,
   serviceAccountSupported,
   secretProviders = {},
 }: {
+  vaultReader?: string;
   localServiceAccount?: boolean;
   serviceAccountSupported?: boolean;
   secretProviders?: Record<string, SecretProviderConfig>;
 } = {}) {
+  state.vaultReader = vaultReader;
   state.localServiceAccount = localServiceAccount;
   state.serviceAccountSupported = serviceAccountSupported;
   state.secretProviders = secretProviders;
@@ -151,6 +156,29 @@ describe("1Password service account settings", () => {
           kind: "one_password",
           label: "Build vault",
           config: { auth: "linux-service-account" },
+        },
+      },
+    });
+  });
+
+  it("adds a source that reads through the server's vault reader using the name alone", async () => {
+    const vault = "v".repeat(26);
+    setup({ vaultReader: vault, localServiceAccount: true });
+    await using screen = await render(<SecretsSettingsPanel />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    await expect.element(authMethod()).toHaveTextContent("Vault reader");
+    await expect.element(authMethod()).toHaveAccessibleDescription(new RegExp(`op://${vault}/`));
+    await expect.element(dialog().getByLabelText("Account")).not.toBeInTheDocument();
+    await userEvent.fill(dialog().getByRole("textbox", { name: "Name" }), "Build vault");
+    await userEvent.click(dialog().getByRole("button", { name: "Add provider" }));
+
+    expect(state.updateSettings).toHaveBeenCalledExactlyOnceWith({
+      secretProviders: {
+        "build-vault": {
+          kind: "one_password",
+          label: "Build vault",
+          config: { auth: "vault-reader", vault },
         },
       },
     });

@@ -244,6 +244,7 @@ import * as RelayTracing from "./cloud/relayTracing.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import { findReaderVault } from "@t3tools/secret-provider-onepassword/server/reader";
 import * as ManagedProviders from "./policy/managedProviders.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as SharedSettings from "./sharedSettings/SharedSettings.ts";
@@ -2004,6 +2005,7 @@ export const layerWsRpc = (
         const auth = yield* serverAuth.getDescriptor();
         const scratchWorkspaceRoot = yield* managedFolders.scratchRoot;
         const lastEventLoopStall = yield* eventLoopMonitor.latestNoticeableStall;
+        const onePasswordVaultReader = yield* findReaderVault();
         const discovery = yield* resolveOpenDiscoveryForConfig({
           editors: externalLauncher.resolveAvailableEditors(),
           fileManagerRevealKind: externalLauncher.resolveFileManagerRevealKind(),
@@ -2074,6 +2076,7 @@ export const layerWsRpc = (
           secretProviderSettings: true,
           onePasswordServiceAccount: hostPlatform === "linux",
           onePasswordLocalServiceAccount: hostPlatform === "darwin" || hostPlatform === "win32",
+          ...(onePasswordVaultReader === undefined ? {} : { onePasswordVaultReader }),
           secretReferences: true,
           secretRequestReferences: true,
           mcpBearerTokenVariables: true,

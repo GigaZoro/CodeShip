@@ -21,14 +21,37 @@ export const OnePasswordAccount = Schema.String.check(
 ).pipe(Schema.brand("OnePasswordAccount"));
 export type OnePasswordAccount = typeof OnePasswordAccount.Type;
 
+const hasOnly = <Key extends string>(
+  value: unknown,
+  keys: ReadonlyArray<Key>,
+): value is Readonly<Record<Key, unknown>> =>
+  typeof value === "object" &&
+  value !== null &&
+  Reflect.ownKeys(value).length === keys.length &&
+  keys.every((key) => Object.hasOwn(value, key));
+
 const ServiceAccountConfig = Schema.declare(
   (value): value is { readonly auth: "linux-service-account" | "service-account" } =>
-    typeof value === "object" &&
-    value !== null &&
-    "auth" in value &&
-    Object.hasOwn(value, "auth") &&
-    (value.auth === "linux-service-account" || value.auth === "service-account") &&
-    Reflect.ownKeys(value).length === 1,
+    hasOnly(value, ["auth"]) &&
+    (value.auth === "linux-service-account" || value.auth === "service-account"),
+);
+
+// 1Password writes the ID of a vault or an item this way.
+const ID = "[a-z0-9]{26}";
+const ID_ONLY = new RegExp(`^${ID}$`);
+export const isOnePasswordId = (value: unknown): value is string =>
+  typeof value === "string" && ID_ONLY.test(value);
+
+/** Only the IDs of this vault's items are read, so a source names the vault its server reads. */
+export interface OnePasswordVaultReaderConfig {
+  readonly auth: "vault-reader";
+  readonly vault: string;
+}
+const VaultReaderConfig = Schema.declare(
+  (value): value is OnePasswordVaultReaderConfig =>
+    hasOnly(value, ["auth", "vault"]) &&
+    value.auth === "vault-reader" &&
+    isOnePasswordId(value.vault),
 );
 
 export const OnePasswordSecretProviderConfig = Schema.Union([
@@ -37,8 +60,14 @@ export const OnePasswordSecretProviderConfig = Schema.Union([
     auth: Schema.optionalKey(Schema.Never),
   }),
   ServiceAccountConfig,
+  VaultReaderConfig,
 ]);
 export type OnePasswordSecretProviderConfig = typeof OnePasswordSecretProviderConfig.Type;
+/** Settings of a source that nobody at the server has to approve. */
+export type OnePasswordUnattendedConfig = Exclude<
+  OnePasswordSecretProviderConfig,
+  { readonly account: OnePasswordAccount }
+>;
 
 // 1Password secret reference syntax: names outside this charset must be written as item ids.
 // It also keeps `{{`, `}}`, and line breaks out of the `op inject` template the server builds.
@@ -57,37 +86,28 @@ export interface OnePasswordAuthMode {
   /** One command can read every reference; without it each reference needs its own. */
   readonly supportsInject: boolean;
   readonly supportedPlatforms: ReadonlyArray<"darwin" | "win32" | "linux">;
-  readonly references: SecretReferenceRule;
 }
-
-const ANY_REFERENCE: SecretReferenceRule = {
-  isReference,
-  invalidReferenceMessage: "Use a 1Password reference like op://vault/item/field.",
-};
 
 export const ONE_PASSWORD_AUTH_MODES = {
   desktop: {
     unattended: false,
     supportsInject: true,
     supportedPlatforms: ["darwin", "win32", "linux"],
-    references: ANY_REFERENCE,
   },
   "service-account": {
     unattended: true,
     supportsInject: true,
     supportedPlatforms: ["darwin", "win32"],
-    references: ANY_REFERENCE,
   },
   "linux-service-account": {
     unattended: true,
     supportsInject: false,
     supportedPlatforms: ["linux"],
-    references: {
-      // sudoers matches the joined argument string, so a grant must contain a single literal reference.
-      isReference: (reference) => isReference(reference) && !/[\s?]/.test(reference),
-      invalidReferenceMessage:
-        "Use a 1Password reference without spaces or query parameters. Use IDs for names with spaces.",
-    },
+  },
+  "vault-reader": {
+    unattended: true,
+    supportsInject: true,
+    supportedPlatforms: ["darwin", "linux"],
   },
 } as const satisfies Readonly<Record<string, OnePasswordAuthMode>>;
 export type OnePasswordAuth = keyof typeof ONE_PASSWORD_AUTH_MODES;
@@ -95,10 +115,41 @@ export type OnePasswordAuth = keyof typeof ONE_PASSWORD_AUTH_MODES;
 export const onePasswordAuth = (config: OnePasswordSecretProviderConfig): OnePasswordAuth =>
   config.auth ?? "desktop";
 
+const ANY_REFERENCE: SecretReferenceRule = {
+  isReference,
+  invalidReferenceMessage: "Use a 1Password reference like op://vault/item/field.",
+};
+
+const SUDO_REFERENCE: SecretReferenceRule = {
+  // sudoers matches the joined argument string, so a grant must contain a single literal reference.
+  isReference: (reference) => isReference(reference) && !/[\s?]/.test(reference),
+  invalidReferenceMessage:
+    "Use a 1Password reference without spaces or query parameters. Use IDs for names with spaces.",
+};
+
+// The reader takes an item's ID and refuses a longer name. It reads one vault, so a reference to
+// another one would name a field that it never finds.
+const SHORT_NAME = String.raw`[A-Za-z0-9._-](?:[A-Za-z0-9 ._-]{0,98}[A-Za-z0-9._-])?`;
+const vaultReference = (vault: string): SecretReferenceRule => {
+  const pattern = new RegExp(
+    String.raw`^op://${vault}/${ID}/${SHORT_NAME}(?:/${SHORT_NAME})?(?:\?attribute=otp)?$`,
+  );
+  return {
+    isReference: (reference) => pattern.test(reference),
+    invalidReferenceMessage:
+      "Use a reference with the IDs of an item and of this source's own vault, like op://vault-id/item-id/field.",
+  };
+};
+
+const referenceRule = (config: OnePasswordSecretProviderConfig): SecretReferenceRule => {
+  if (config.auth === "vault-reader") return vaultReference(config.vault);
+  return config.auth === "linux-service-account" ? SUDO_REFERENCE : ANY_REFERENCE;
+};
+
 export const definition = defineSecretProvider({
   kind: SecretProviderKind.make("one_password"),
   label: "1Password",
   configSchema: OnePasswordSecretProviderConfig,
-  referenceRule: (config) => ONE_PASSWORD_AUTH_MODES[onePasswordAuth(config)].references,
+  referenceRule,
   referencePlaceholder: "op://vault/item/field",
 });

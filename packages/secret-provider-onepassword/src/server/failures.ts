@@ -2,12 +2,14 @@ import { DEFAULT_SECRET_READ_HINT } from "@t3tools/contracts/secretReference";
 import type {
   SecretReadFailure,
   SecretReadFailureReason,
+  SecretReadOutcome,
 } from "@t3tools/secret-provider-core/server/driver";
 
 import { ONE_PASSWORD_AUTH_MODES, type OnePasswordAuth } from "../shared/definition.ts";
 
 // op has one exit code for every failure, so its text is all there is to tell them apart. The
-// patterns are the messages of op 2.42.0. Clients and logs get only the reason and the hint.
+// patterns are the messages of op 2.42.0. The vault reader says its reasons itself. Clients and
+// logs get only the reason and the hint.
 
 const failure = (reason: SecretReadFailureReason, hint: string): SecretReadFailure => ({
   _tag: "Failed",
@@ -40,7 +42,13 @@ export const noToken = failure(
   "The server has no readable 1Password service account token. Save it again as the setup guide shows.",
 );
 
-export const emptyField = failure("not_found", "This field is empty in 1Password.");
+const emptyField = failure("not_found", "This field is empty in 1Password.");
+
+// A secret is passed on verbatim; surrounding whitespace can be part of it.
+export const outcomeOf = (value: string): SecretReadOutcome =>
+  value.trim().length > 0 ? { _tag: "Resolved", value } : emptyField;
+
+export const isFailure = (result: object): result is SecretReadFailure => "_tag" in result;
 
 export const unknownError = failure("unknown_error", DEFAULT_SECRET_READ_HINT);
 
@@ -61,6 +69,7 @@ const noAccess: Readonly<Record<OnePasswordAuth, string>> = {
   "service-account": "Give the service account read access to this vault in 1Password.",
   "linux-service-account":
     "Allow this field in the server's sudo policy and give the service account read access to its vault.",
+  "vault-reader": "The vault reader never shows this item. Use another login.",
 };
 
 interface ReferenceParts {
@@ -86,6 +95,21 @@ interface NamedFailure {
 
 const noItem = () =>
   failure("not_found", "1Password has no such item in this vault. Check the reference.");
+
+const rateLimited = failure(
+  "rate_limited",
+  "1Password limits how often this server can read. Try again later.",
+);
+
+const notReached = failure(
+  "provider_unavailable",
+  "The server could not reach 1Password. Check its network connection.",
+);
+
+const tokenRefused = failure(
+  "provider_unavailable",
+  "1Password did not accept the service account token. Renew it on the server.",
+);
 
 // What these say is true of the references they name and of no other.
 const NAMED_FAILURES: ReadonlyArray<NamedFailure> = [
@@ -163,8 +187,7 @@ const OTHER_FAILURES: ReadonlyArray<{
 }> = [
   {
     message: /rate limit exceeded|rate-limited|too many requests/i,
-    failure: () =>
-      failure("rate_limited", "1Password limits how often this server can read. Try again later."),
+    failure: () => rateLimited,
   },
   {
     message: /authorization (?:prompt dismissed|timeout)|is locked/i,
@@ -189,19 +212,11 @@ const OTHER_FAILURES: ReadonlyArray<{
   },
   {
     message: /\bdial tcp\b|no such host|connection refused|network is unreachable/i,
-    failure: () =>
-      failure(
-        "provider_unavailable",
-        "The server could not reach 1Password. Check its network connection.",
-      ),
+    failure: () => notReached,
   },
   {
     message: /error initializing client/i,
-    failure: () =>
-      failure(
-        "provider_unavailable",
-        "1Password did not accept the service account token. Renew it on the server.",
-      ),
+    failure: () => tokenRefused,
   },
   {
     message: /unknown user/i,
@@ -240,3 +255,56 @@ export function diagnose(
   const other = OTHER_FAILURES.find(({ message }) => message.test(text));
   return { failure: other?.failure(auth) ?? unknownError };
 }
+
+const noReader = failure(
+  "provider_unavailable",
+  "This server has no vault reader. Set it up, or choose another sign-in method.",
+);
+
+export const readerNotStarted = failure(
+  "provider_unavailable",
+  "The server could not start the vault reader.",
+);
+
+const readerNotAllowed = failure(
+  "provider_unavailable",
+  "The server's sudo policy does not let CodeShip start the vault reader. Set the reader up again.",
+);
+
+/** Why sudo did not start the reader, which always answers when it runs. */
+export const sudoFailure = (stderr: string): SecretReadFailure => {
+  if (/unknown user|command not found/i.test(stderr)) return noReader;
+  if (/a password is required|not allowed to execute|not in the sudoers file/i.test(stderr)) {
+    return readerNotAllowed;
+  }
+  return readerNotStarted;
+};
+
+/** A reason the reader gave, for one field or for a whole call. */
+export const readerFailure = (reason: string): SecretReadFailure => {
+  switch (reason) {
+    case "missing":
+      return failure(
+        "not_found",
+        "The vault has no such item, or the item has no such field. Check the reference.",
+      );
+    case "empty":
+      return emptyField;
+    case "not_text":
+      return failure("not_found", "This field holds no text, so it cannot be used as a secret.");
+    case "refused":
+    case "denied":
+      return failure("permission_denied", noAccess["vault-reader"]);
+    case "rate_limited":
+    case "reserve":
+      return rateLimited;
+    case "timeout":
+      return noAnswerInTime("vault-reader");
+    case "unreachable":
+      return notReached;
+    case "token":
+      return tokenRefused;
+    default:
+      return unknownError;
+  }
+};

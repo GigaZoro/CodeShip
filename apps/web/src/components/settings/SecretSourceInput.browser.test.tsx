@@ -32,6 +32,11 @@ vi.mock(import("../../state/server"), async () => {
     secretReferences: true,
     onePasswordLocalServiceAccount: true,
   });
+  const reader = Atom.make({
+    secretReferences: true,
+    onePasswordLocalServiceAccount: true,
+    onePasswordVaultReader: "v".repeat(26),
+  });
   const unsupported = Atom.make({
     secretReferences: true,
     onePasswordServiceAccount: false,
@@ -43,13 +48,12 @@ vi.mock(import("../../state/server"), async () => {
   return {
     serverEnvironment: {
       configValueAtom: (environmentId: EnvironmentId) =>
-        environmentId === "remote-local"
-          ? local
-          : environmentId === "remote-supported"
-            ? supported
-            : environmentId === "remote-unsupported"
-              ? unsupported
-              : older,
+        ({
+          "remote-local": local,
+          "remote-reader": reader,
+          "remote-supported": supported,
+          "remote-unsupported": unsupported,
+        })[environmentId as string] ?? older,
     } as never,
   };
 });
@@ -62,6 +66,10 @@ vi.mock(import("../../hooks/useSettings"), () => ({
         [personal]: onePassword("Personal", { account: "personal" }),
         [SecretProviderId.make("machine")]: onePassword("Machine", { auth: "service-account" }),
         [work]: onePassword("Work", { auth: "linux-service-account" }),
+        [SecretProviderId.make("reader")]: onePassword("Agents", {
+          auth: "vault-reader",
+          vault: "v".repeat(26),
+        }),
       },
     })) as never,
 }));
@@ -161,32 +169,31 @@ describe("SecretSourceInput", () => {
   });
 
   it.each([
-    ["remote-older", false],
-    ["remote-unsupported", false],
-    ["remote-supported", true],
-    ["remote-local", false],
-  ] as const)(
-    "sets service account availability for new mappings on %s to %s",
-    async (host, serviceAccountSupported) => {
-      await using screen = await render(
-        <ConfiguredSecretSourceInput
-          environmentId={EnvironmentId.make(host)}
-          value=""
-          onSecretChange={vi.fn()}
-        />,
-      );
+    ["remote-older", ["Personal"]],
+    ["remote-unsupported", ["Personal"]],
+    ["remote-supported", ["Personal", "Work"]],
+    ["remote-local", ["Personal", "Machine"]],
+    ["remote-reader", ["Personal", "Machine", "Agents"]],
+  ] as const)("offers only the sources %s can read for new mappings: %s", async (host, offered) => {
+    await using screen = await render(
+      <ConfiguredSecretSourceInput
+        environmentId={EnvironmentId.make(host)}
+        value=""
+        onSecretChange={vi.fn()}
+      />,
+    );
 
-      await userEvent.click(screen.getByRole("combobox", { name: "API key source" }));
+    await userEvent.click(screen.getByRole("combobox", { name: "API key source" }));
 
-      await expect.element(page.getByRole("option", { name: "Personal" })).toBeVisible();
-      const machine = expect.element(page.getByRole("option", { name: "Machine" }));
-      if (host === "remote-local") await machine.toBeVisible();
-      else await machine.not.toBeInTheDocument();
-      const option = expect.element(page.getByRole("option", { name: "Work" }));
-      if (serviceAccountSupported === true) await option.toBeVisible();
-      else await option.not.toBeInTheDocument();
-    },
-  );
+    await expect
+      .poll(() =>
+        page
+          .getByRole("option")
+          .elements()
+          .map((option) => option.textContent),
+      )
+      .toEqual(["Value", ...offered]);
+  });
 
   it("rejects a reference 1Password cannot read", async () => {
     const onSecretChange = vi.fn();

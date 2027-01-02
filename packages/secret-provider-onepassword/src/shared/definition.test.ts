@@ -63,4 +63,47 @@ describe("1Password definition", () => {
     ).toBe(true);
     expect(definition.referenceRule({ auth: "unknown-mode" })).toBeUndefined();
   });
+
+  describe("with the vault reader", () => {
+    const vault = "v".repeat(26);
+    const item = "i".repeat(26);
+
+    it("accepts the ID of one vault and nothing else", () => {
+      const isConfig = Schema.is(OnePasswordSecretProviderConfig);
+
+      expect(isConfig({ auth: "vault-reader", vault })).toBe(true);
+      for (const config of [
+        { auth: "vault-reader" },
+        { auth: "vault-reader", vault: "Agents" },
+        { auth: "vault-reader", vault, account: "my.1password.com" },
+        { auth: "vault-reader", vault, token: "should-not-be-stored" },
+        { auth: "service-account", vault },
+      ]) {
+        expect(isConfig(config), JSON.stringify(config)).toBe(false);
+      }
+    });
+
+    it("reads by ID, and only from its own vault", () => {
+      const rule = definition.referenceRule({ auth: "vault-reader", vault })!;
+
+      for (const reference of [
+        `op://${vault}/${item}/credential`,
+        `op://${vault}/${item}/Section 1/API key`,
+        `op://${vault}/${item}/one-time password?attribute=otp`,
+      ]) {
+        expect(rule.isReference(reference), reference).toBe(true);
+      }
+      for (const reference of [
+        `op://${"w".repeat(26)}/${item}/credential`,
+        `op://Agents/${item}/credential`,
+        `op://${vault}/OpenAI/credential`,
+        `op://${vault}/${item}/credential?attribute=title`,
+        `op://${vault}/${item}/${"x".repeat(101)}`,
+        `op://${vault}/${item}`,
+        `op://${vault}/${item}/a/b/c`,
+      ]) {
+        expect(rule.isReference(reference), reference).toBe(false);
+      }
+    });
+  });
 });

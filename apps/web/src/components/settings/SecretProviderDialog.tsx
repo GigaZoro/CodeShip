@@ -1,4 +1,8 @@
 import type { EnvironmentId, SecretProviderConfig, SecretProviderId } from "@t3tools/contracts";
+import type {
+  OnePasswordAuth,
+  OnePasswordUnattendedConfig,
+} from "@t3tools/secret-provider-onepassword/shared/definition";
 import * as Result from "effect/Result";
 import { useState } from "react";
 
@@ -21,35 +25,64 @@ import {
   authLabel,
   draftFromSecretProvider,
   secretProviderFromDraft,
-  type SecretProviderAuth,
   type SecretProviderDraft,
 } from "./SecretProviderDialog.logic";
+
+const GUIDES: Partial<Record<OnePasswordAuth, string>> = {
+  "service-account":
+    "https://github.com/GigaZoro/CodeShip/blob/main/docs/user/secrets-1password-service-account.md",
+  "vault-reader":
+    "https://github.com/GigaZoro/CodeShip/blob/main/docs/user/secrets-1password-service-account.md#vault-reader",
+};
+
+function unattendedHelp(config: OnePasswordUnattendedConfig): string {
+  switch (config.auth) {
+    case "vault-reader":
+      return t(
+        "Reads one vault without prompts, through a program that alone can use the vault’s token. Use IDs in references, like {example}.",
+        { example: `op://${config.vault}/item-id/field` },
+      );
+    case "service-account":
+      return t(
+        "For unattended reads, store a read-only service account token in the server’s macOS Keychain or Windows DPAPI store. Use references from its vault.",
+      );
+    case "linux-service-account":
+      return t(
+        "Ask the host administrator to set up a 1Password service account and allow the fields CodeShip may read without prompts.",
+      );
+  }
+}
 
 /** Mounted per open, so each open starts from a fresh draft. */
 export function SecretProviderDialog({
   onClose,
   environmentId,
   environmentLabel,
-  serviceAccount,
+  unattended,
   existingIds,
   existing,
 }: {
   readonly onClose: () => void;
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
-  readonly serviceAccount: Exclude<SecretProviderAuth, "desktop"> | undefined;
+  /** The ways this server can read without a prompt. */
+  readonly unattended: ReadonlyArray<OnePasswordUnattendedConfig>;
   readonly existingIds: ReadonlySet<string>;
   readonly existing?: { readonly id: SecretProviderId; readonly config: SecretProviderConfig };
 }) {
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
-  const initialDraft = draftFromSecretProvider(existing?.config);
+  const initialDraft = draftFromSecretProvider(existing?.config, unattended);
+  const saved = existing && initialDraft.unattended;
   const [draft, setDraft] = useState(initialDraft);
   const [submitted, setSubmitted] = useState(false);
-  const serviceAuth =
-    serviceAccount ??
-    (initialDraft.auth === "service-account" ? "service-account" : "linux-service-account");
-  const authUnavailable =
-    draft.auth !== "desktop" && draft.auth !== serviceAccount && draft.auth !== initialDraft.auth;
+  const auth = draft.unattended?.auth ?? "desktop";
+  const isOffered = (wanted: OnePasswordAuth) => unattended.some((offer) => offer.auth === wanted);
+  // An existing source keeps its own settings, also those this server no longer offers.
+  const choices = [
+    ...unattended.filter((offer) => offer.auth !== saved?.auth),
+    ...(saved === undefined ? [] : [saved]),
+  ];
+  const authUnavailable = auth !== "desktop" && !isOffered(auth) && auth !== saved?.auth;
   const result = secretProviderFromDraft(
     draft,
     existingIds,
@@ -123,10 +156,12 @@ export function SecretProviderDialog({
             </div>
             <div className="grid gap-1.5">
               <Label htmlFor="secret-provider-auth">{t("Authentication method")}</Label>
-              <Select<SecretProviderAuth>
-                value={draft.auth}
-                onValueChange={(auth) => {
-                  if (auth !== null) update({ auth });
+              <Select<OnePasswordAuth>
+                value={auth}
+                onValueChange={(next) => {
+                  if (next !== null) {
+                    update({ unattended: choices.find((choice) => choice.auth === next) });
+                  }
                 }}
               >
                 <SelectTrigger
@@ -134,50 +169,37 @@ export function SecretProviderDialog({
                   aria-invalid={authUnavailable}
                   aria-describedby="secret-provider-auth-help"
                 >
-                  <SelectValue>{authLabel(draft.auth)}</SelectValue>
+                  <SelectValue>{authLabel(auth)}</SelectValue>
                 </SelectTrigger>
                 <SelectPopup>
                   <SelectItem value="desktop">{authLabel("desktop")}</SelectItem>
-                  <SelectItem
-                    value={serviceAuth}
-                    disabled={!serviceAccount && initialDraft.auth !== serviceAuth}
-                  >
-                    {authLabel(serviceAuth)}
-                  </SelectItem>
-                  {initialDraft.auth !== "desktop" && initialDraft.auth !== serviceAuth ? (
-                    <SelectItem value={initialDraft.auth}>
-                      {authLabel(initialDraft.auth)}
+                  {choices.map((choice) => (
+                    <SelectItem key={choice.auth} value={choice.auth}>
+                      {authLabel(choice.auth)}
+                    </SelectItem>
+                  ))}
+                  {choices.length === 0 ? (
+                    <SelectItem value="linux-service-account" disabled>
+                      {authLabel("linux-service-account")}
                     </SelectItem>
                   ) : null}
                 </SelectPopup>
               </Select>
               <p id="secret-provider-auth-help" className="text-xs text-muted-foreground">
-                {draft.auth === "desktop"
-                  ? serviceAccount === undefined
+                {draft.unattended === undefined
+                  ? unattended.length === 0
                     ? t(
                         "This server only supports desktop integration. The 1Password app may ask you to unlock or approve reads.",
                       )
                     : t("The 1Password desktop app may ask you to unlock or approve reads.")
-                  : draft.auth !== serviceAccount
-                    ? t("This server cannot use the saved service account method.")
-                    : draft.auth === "service-account"
-                      ? t(
-                          "For unattended reads, store a read-only service account token in the server’s macOS Keychain or Windows DPAPI store. Use references from its vault.",
-                        )
-                      : t(
-                          "Ask the host administrator to set up a 1Password service account and allow the fields CodeShip may read without prompts.",
-                        )}
-                {draft.auth === "service-account" && draft.auth === serviceAccount ? (
+                  : isOffered(auth)
+                    ? unattendedHelp(draft.unattended)
+                    : t("This server cannot use the saved authentication method.")}
+                {GUIDES[auth] !== undefined && isOffered(auth) ? (
                   <>
                     {" "}
                     <InlineButton
-                      render={
-                        <a
-                          href="https://github.com/GigaZoro/CodeShip/blob/main/docs/user/secrets-1password-service-account.md"
-                          target="_blank"
-                          rel="noreferrer noopener"
-                        />
-                      }
+                      render={<a href={GUIDES[auth]} target="_blank" rel="noreferrer noopener" />}
                     >
                       {t("Read the guide")}
                     </InlineButton>
@@ -185,7 +207,7 @@ export function SecretProviderDialog({
                 ) : null}
               </p>
             </div>
-            {draft.auth === "desktop" ? (
+            {draft.unattended === undefined ? (
               <div className="grid gap-1.5">
                 <Label htmlFor="secret-provider-account">{t("Account")}</Label>
                 <Input

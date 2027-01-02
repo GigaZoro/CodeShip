@@ -194,6 +194,13 @@ function invalidSecretReferenceText(message: string, resolve: typeof t = t): str
           "Use a 1Password reference without spaces or query parameters. Use IDs for names with spaces.",
         ),
       );
+    case "Use a reference with the IDs of an item and of this source's own vault, like op://vault-id/item-id/field.":
+      return resolve(
+        msg(
+          "Use a reference with the IDs of an item and of this source's own vault, like {example}.",
+        ),
+        { example: "op://vault-id/item-id/field" },
+      );
     default:
       return message;
   }

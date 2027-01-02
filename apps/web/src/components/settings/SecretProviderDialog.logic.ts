@@ -8,6 +8,8 @@ import {
 import {
   OnePasswordAccount,
   OnePasswordSecretProviderConfig,
+  type OnePasswordAuth,
+  type OnePasswordUnattendedConfig,
 } from "@t3tools/secret-provider-onepassword/shared/definition";
 import { t } from "~/i18n";
 import * as Option from "effect/Option";
@@ -23,25 +25,34 @@ type ClassifiedOnePasswordProvider =
       readonly auth: "desktop";
       readonly account: OnePasswordAccount;
     }
-  | { readonly kind: "one_password"; readonly auth: "linux-service-account" | "service-account" };
+  | { readonly kind: "one_password"; readonly auth: OnePasswordUnattendedConfig["auth"] };
 
-export type SecretProviderAuth = ClassifiedOnePasswordProvider["auth"];
-
-export function serviceAccountAuth(
+/** The ways this server can read without a prompt, the one to prefer first. */
+export function unattendedConfigs(
   config:
-    | Pick<ServerConfig, "onePasswordServiceAccount" | "onePasswordLocalServiceAccount">
+    | Pick<
+        ServerConfig,
+        "onePasswordVaultReader" | "onePasswordServiceAccount" | "onePasswordLocalServiceAccount"
+      >
     | null
     | undefined,
-) {
-  if (config?.onePasswordLocalServiceAccount) return "service-account";
-  if (config?.onePasswordServiceAccount) return "linux-service-account";
-  return undefined;
+): ReadonlyArray<OnePasswordUnattendedConfig> {
+  return [
+    { auth: "vault-reader", vault: config?.onePasswordVaultReader },
+    config?.onePasswordLocalServiceAccount === true && { auth: "service-account" },
+    config?.onePasswordServiceAccount === true && { auth: "linux-service-account" },
+  ].flatMap((offer) => {
+    const decoded = decodeOnePasswordConfig(offer);
+    return Option.isSome(decoded) && decoded.value.auth !== undefined ? [decoded.value] : [];
+  });
 }
 
-export function authLabel(auth: SecretProviderAuth) {
+export function authLabel(auth: OnePasswordAuth) {
   switch (auth) {
     case "desktop":
       return t("Desktop integration");
+    case "vault-reader":
+      return t("Vault reader");
     case "service-account":
       return t("Service account");
     case "linux-service-account":
@@ -56,7 +67,7 @@ export function classifySecretProvider(
   if (provider.kind !== "one_password") return { kind: "unsupported" };
   const decoded = decodeOnePasswordConfig(provider.config);
   if (Option.isNone(decoded)) return { kind: "unsupported" };
-  return "account" in decoded.value
+  return decoded.value.auth === undefined
     ? { kind: "one_password", auth: "desktop", account: decoded.value.account }
     : { kind: "one_password", auth: decoded.value.auth };
 }
@@ -74,19 +85,28 @@ function secretProviderIdFromName(name: string): SecretProviderId | null {
 
 export interface SecretProviderDraft {
   readonly name: string;
-  readonly auth: SecretProviderAuth;
+  /** Undefined reads through the desktop app, with `account`. */
+  readonly unattended: OnePasswordUnattendedConfig | undefined;
   readonly account: string;
 }
 
-export function draftFromSecretProvider(provider?: SecretProviderConfig): SecretProviderDraft {
-  const classified = provider === undefined ? undefined : classifySecretProvider(provider);
+/** A new source starts with the vault reader where the server has one. */
+export function draftFromSecretProvider(
+  provider: SecretProviderConfig | undefined,
+  offered: ReadonlyArray<OnePasswordUnattendedConfig>,
+): SecretProviderDraft {
+  if (provider === undefined) {
+    return {
+      name: "",
+      unattended: offered.find(({ auth }) => auth === "vault-reader"),
+      account: "",
+    };
+  }
+  const config = Option.getOrUndefined(decodeOnePasswordConfig(provider.config));
   return {
-    name: provider?.label ?? "",
-    auth: classified?.kind === "one_password" ? classified.auth : "desktop",
-    account:
-      classified?.kind === "one_password" && classified.auth === "desktop"
-        ? classified.account
-        : "",
+    name: provider.label,
+    unattended: config?.auth === undefined ? undefined : config,
+    account: config !== undefined && config.auth === undefined ? config.account : "",
   };
 }
 
@@ -120,8 +140,8 @@ export function secretProviderFromDraft(
 > {
   const label = decodeField(SecretProviderLabel, draft.name, t("Enter a name."));
   const config: Result.Result<OnePasswordSecretProviderConfig, string> =
-    draft.auth !== "desktop"
-      ? Result.succeed({ auth: draft.auth })
+    draft.unattended !== undefined
+      ? Result.succeed(draft.unattended)
       : Result.map(
           decodeField(OnePasswordAccount, draft.account, t("Enter the 1Password account.")),
           (account) => ({ account }),

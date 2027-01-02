@@ -847,6 +847,8 @@ export const ServerConfig = Schema.Struct({
   onePasswordServiceAccount: Schema.optionalKey(Schema.Boolean),
   /** This host reads its 1Password service token from Keychain or Windows DPAPI. */
   onePasswordLocalServiceAccount: Schema.optionalKey(Schema.Boolean),
+  /** The ID of the one vault that this host's vault reader reads. Absent without a reader. */
+  onePasswordVaultReader: Schema.optionalKey(TrimmedNonEmptyString),
   /** Secret settings may point at a secret provider; older servers drop the reference. */
   secretReferences: Schema.optionalKey(Schema.Boolean),
   /** A secret request card may be answered with a secret provider reference. */

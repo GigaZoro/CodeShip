@@ -13322,6 +13322,8 @@ const catalog: MessageCatalog = {
   "Reading thread transfers": "Читання даних про передавання чатів",
   "Reading was {duration} old at selection": "На момент вибору даним було {duration}",
   "Reading…": "Читання…",
+  "Reads one vault without prompts, through a program that alone can use the vault’s token. Use IDs in references, like {example}.":
+    "Читає одне сховище без підтверджень через програму, яка єдина може використовувати токен цього сховища. У посиланнях використовуйте ідентифікатори, наприклад {example}.",
   "Reads ThreadPage again.": "Знову читає ThreadPage.",
   Ready: "Готово",
   "Ready for review": "Готово до рев’ю",
@@ -18588,8 +18590,8 @@ const catalog: MessageCatalog = {
   "This saved view was removed": "Це збережене подання видалено",
   "This scheduled task no longer exists.": "Цього запланованого завдання більше не існує.",
   "This screen couldn't be displayed": "Не вдалося відобразити цей екран",
-  "This server cannot use the saved service account method.":
-    "Цей сервер не підтримує збережений спосіб входу через службовий обліковий запис.",
+  "This server cannot use the saved authentication method.":
+    "Цей сервер не може використовувати збережений спосіб автентифікації.",
   "This server does not accept file attachments right now. Remove the files to send.":
     "Цей сервер зараз не приймає вкладення файлів. Видаліть файли, щоб надіслати.",
   "This server does not support file attachments.": "Цей сервер не підтримує вкладення файлів.",
@@ -20450,6 +20452,8 @@ const catalog: MessageCatalog = {
     "Використайте теку конфігурації Claude, у якій на цьому сервері вже виконано вхід.",
   "Use a different account": "Використати інший обліковий запис",
   "Use a pull request URL, 123, or #123.": "Використайте URL пул-реквесту, 123 або #123.",
+  "Use a reference with the IDs of an item and of this source's own vault, like {example}.":
+    "Введіть посилання з ідентифікаторами запису та сховища цього джерела, наприклад {example}.",
   "Use a reset credit?": "Використати кредит скидання?",
   "Use a separate cleanup model": "Окрема модель очищення",
   "Use a sign-in code instead": "Використати натомість код входу",
@@ -20660,6 +20664,7 @@ const catalog: MessageCatalog = {
   Value: "Значення",
   "Values, comma-separated": "Значення, через кому",
   Variables: "Змінні",
+  "Vault reader": "Програма читання сховища",
   "Verify Google account": "Підтвердити обліковий запис Google",
   "Verify the backend is reachable from this browser, supports CORS for hosted clients, and is served over HTTPS when opening this page from HTTPS.":
     "Переконайтеся, що бекенд доступний із цього браузера, підтримує CORS для розміщених клієнтів і працює через HTTPS, коли ви відкриваєте цю сторінку через HTTPS.",

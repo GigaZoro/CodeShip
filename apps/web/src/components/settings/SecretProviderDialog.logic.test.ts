@@ -2,7 +2,11 @@ import { SecretProviderId, SecretProviderKind, SecretProviderLabel } from "@t3to
 import * as Result from "effect/Result";
 import { describe, expect, it } from "vite-plus/test";
 
-import { draftFromSecretProvider, secretProviderFromDraft } from "./SecretProviderDialog.logic";
+import {
+  draftFromSecretProvider,
+  secretProviderFromDraft,
+  unattendedConfigs,
+} from "./SecretProviderDialog.logic";
 
 const personalId = SecretProviderId.make("personal");
 const serviceAccountConfig = {
@@ -15,7 +19,7 @@ describe("secretProviderFromDraft", () => {
   it("adds a provider keyed by its name and reports every field that blocks it", () => {
     expect(
       secretProviderFromDraft(
-        { ...draftFromSecretProvider(), name: "  1Password!  ", account: "my.1password.com" },
+        { name: "  1Password!  ", unattended: undefined, account: "my.1password.com" },
         new Set(),
         { mode: "add" },
       ),
@@ -31,7 +35,7 @@ describe("secretProviderFromDraft", () => {
     );
 
     const blocked = secretProviderFromDraft(
-      { ...draftFromSecretProvider(), name: "1Password", account: "--help" },
+      { name: "1Password", unattended: undefined, account: "--help" },
       new Set(["1password"]),
       { mode: "add" },
     );
@@ -43,7 +47,7 @@ describe("secretProviderFromDraft", () => {
 
   it("keeps the id when an edit renames the provider", () => {
     const result = secretProviderFromDraft(
-      { name: "Personal (team)", auth: "desktop", account: "team.1password.com" },
+      { name: "Personal (team)", unattended: undefined, account: "team.1password.com" },
       new Set(["personal"]),
       { mode: "edit", id: personalId },
     );
@@ -58,7 +62,11 @@ describe("secretProviderFromDraft", () => {
   });
 
   it("adds a Linux service account without validating or saving the desktop account field", () => {
-    const draft = { name: "Personal", auth: "linux-service-account", account: "--help" } as const;
+    const draft = {
+      name: "Personal",
+      unattended: { auth: "linux-service-account" },
+      account: "--help",
+    } as const;
 
     const result = secretProviderFromDraft(draft, new Set(), { mode: "add" });
 
@@ -66,7 +74,7 @@ describe("secretProviderFromDraft", () => {
   });
 
   it("preserves the stored Linux service account when editing the provider", () => {
-    const draft = draftFromSecretProvider(serviceAccountConfig);
+    const draft = draftFromSecretProvider(serviceAccountConfig, []);
 
     const result = secretProviderFromDraft(draft, new Set([personalId]), {
       mode: "edit",
@@ -77,10 +85,10 @@ describe("secretProviderFromDraft", () => {
   });
 
   it("converts a Linux service account to desktop integration under the same ID", () => {
-    const draft = draftFromSecretProvider(serviceAccountConfig);
+    const draft = draftFromSecretProvider(serviceAccountConfig, []);
 
     const result = secretProviderFromDraft(
-      { ...draft, auth: "desktop", account: "my.1password.com" },
+      { ...draft, unattended: undefined, account: "my.1password.com" },
       new Set([personalId]),
       { mode: "edit", id: personalId },
     );
@@ -91,5 +99,43 @@ describe("secretProviderFromDraft", () => {
         config: { ...serviceAccountConfig, config: { account: "my.1password.com" } },
       }),
     );
+  });
+});
+
+describe("unattended reads", () => {
+  const vault = "v".repeat(26);
+  const reader = { auth: "vault-reader", vault } as const;
+
+  it("prefers the vault reader and keeps the older ways a server still offers", () => {
+    expect(
+      unattendedConfigs({ onePasswordVaultReader: vault, onePasswordLocalServiceAccount: true }),
+    ).toEqual([reader, { auth: "service-account" }]);
+    expect(
+      unattendedConfigs({
+        onePasswordVaultReader: "Agents",
+        onePasswordLocalServiceAccount: false,
+        onePasswordServiceAccount: true,
+      }),
+    ).toEqual([{ auth: "linux-service-account" }]);
+    expect(unattendedConfigs(undefined)).toEqual([]);
+  });
+
+  it("starts a new source with the reader alone, never with another way", () => {
+    expect(draftFromSecretProvider(undefined, [reader]).unattended).toEqual(reader);
+    expect(
+      draftFromSecretProvider(undefined, [{ auth: "service-account" }]).unattended,
+    ).toBeUndefined();
+  });
+
+  it("keeps the vault a source was saved with", () => {
+    const saved = { auth: "vault-reader", vault: "s".repeat(26) } as const;
+    const provider = { ...serviceAccountConfig, config: saved };
+    const result = secretProviderFromDraft(
+      draftFromSecretProvider(provider, [reader]),
+      new Set([personalId]),
+      { mode: "edit", id: personalId },
+    );
+
+    expect(result).toEqual(Result.succeed({ id: personalId, config: provider }));
   });
 });

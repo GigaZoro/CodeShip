@@ -99,7 +99,8 @@ the environment's host for that provider instance. The provider process receives
 the resolved value.
 
 For unattended access on macOS and Windows, follow the
-[service account setup guide](./secrets-1password-service-account.md).
+[service account setup guide](./secrets-1password-service-account.md). On a server with a
+[vault reader](./secrets-1password-service-account.md#vault-reader), select that instead.
 
 ### Mac desktop integration
 

@@ -197,6 +197,7 @@ describe("secretRequestSources", () => {
           { account: "my" },
           { auth: "service-account" },
           { auth: "linux-service-account" },
+          { auth: "vault-reader", vault: "v".repeat(26) },
           { auth: "from_a_newer_build" },
         ].map((config, index) => [
           SecretProviderId.make(`source-${index}`),
@@ -208,6 +209,7 @@ describe("secretRequestSources", () => {
     expect(sources.map((source) => source.isReference("op://vault/my item/field"))).toEqual([
       true,
       true,
+      false,
       false,
     ]);
     expect(sources.map((source) => source.invalidReferenceMessage)).toEqual(

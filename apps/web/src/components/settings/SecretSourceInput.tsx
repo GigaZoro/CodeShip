@@ -20,7 +20,7 @@ import { DraftInput } from "../ui/draft-input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Spinner } from "../ui/spinner";
 import { SecretInput } from "./SecretInput";
-import { classifySecretProvider, serviceAccountAuth } from "./SecretProviderDialog.logic";
+import { classifySecretProvider, unattendedConfigs } from "./SecretProviderDialog.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 const NO_SECRET_SOURCES: ReadonlyArray<SecretRequestSource> = [];
@@ -35,14 +35,14 @@ export function useSecretSources(environmentId: EnvironmentId): ReadonlyArray<Se
     configAtom,
     (config) => isSecretsFeatureEnabled && config?.secretReferences === true,
   );
-  const supportedAuth = useAtomValue(configAtom, serviceAccountAuth);
+  const unattended = useAtomValue(configAtom, unattendedConfigs);
   if (!supported) return NO_SECRET_SOURCES;
   return configuredSecretSources(providers, t).filter(({ id }) => {
     const provider = providers[id];
     const classified = provider && classifySecretProvider(provider);
     return (
       classified?.kind === "one_password" &&
-      (classified.auth === "desktop" || classified.auth === supportedAuth)
+      (classified.auth === "desktop" || unattended.some(({ auth }) => auth === classified.auth))
     );
   });
 }

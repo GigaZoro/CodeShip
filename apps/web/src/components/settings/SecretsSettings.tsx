@@ -18,11 +18,7 @@ import {
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
 import { SecretProviderDialog } from "./SecretProviderDialog";
-import {
-  authLabel,
-  classifySecretProvider,
-  serviceAccountAuth,
-} from "./SecretProviderDialog.logic";
+import { authLabel, classifySecretProvider, unattendedConfigs } from "./SecretProviderDialog.logic";
 import { secretProviderUses } from "./SecretsSettings.logic";
 import {
   classifyProviderEnvironmentAccess,
@@ -198,7 +194,7 @@ function EnvironmentSecretProviders({
           onClose={() => setDialog(null)}
           environmentId={environmentId}
           environmentLabel={environment.label}
-          serviceAccount={serviceAccountAuth(environment.serverConfig)}
+          unattended={unattendedConfigs(environment.serverConfig)}
           existingIds={new Set(Object.keys(providers))}
           {...(editing === undefined ? {} : { existing: editing })}
         />
