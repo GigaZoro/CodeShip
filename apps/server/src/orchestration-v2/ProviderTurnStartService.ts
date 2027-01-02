@@ -3254,10 +3254,6 @@ export const layer: Layer.Layer<
                   adapters: providerAdapters.value,
                   sink: eventSink,
                   ids: idAllocator,
-                  providers: Option.match(providerRegistry, {
-                    onNone: () => Effect.succeed([]),
-                    onSome: (registry) => registry.getProviders,
-                  }),
                 });
               },
               Effect.catchCause((cause) =>

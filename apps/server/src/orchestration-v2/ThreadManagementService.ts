@@ -13,6 +13,7 @@ import {
   modelSelectionsEqual,
   pickedModelOptions,
   pinnedModelSelection,
+  withModelSelectionOptions,
 } from "@t3tools/shared/model";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
@@ -1795,19 +1796,28 @@ const make = Effect.gen(function* () {
           // Not the run the thread shows: a silent compaction or background wake can differ from it.
           const owner = pinnedModelSelection(thread.modelSelection);
           const proven = yield* provenAutoRoute(orchestrator, thread);
+          // Auto moves the chat on the effort it chose. The chat is raised again where it lands.
+          const saved = proven?.raisedFrom ?? owner;
+          const withoutRaise = (target: ModelSelection) =>
+            modelSelectionsEqual(
+              { ...target, instanceId: owner.instanceId, model: owner.model },
+              owner,
+            )
+              ? withModelSelectionOptions(target, saved.options)
+              : target;
           const autoRequest: ModelSelection = { ...selection, quotaAwareAuto: true };
-          const stayOn = (kept: ModelSelection) => ({
+          const stay = {
             ...command,
-            modelSelection: pinnedModelSelection(kept),
+            modelSelection: owner,
             requestedModelSelection: autoRequest,
-          });
+          };
           // Admission refuses an Auto message with neither a matching route nor a new decision.
-          if (proven && (yield* waitsForLimitedTurn(command, thread))) return stayOn(owner);
+          if (proven && (yield* waitsForLimitedTurn(command, thread))) return stay;
           const recoveryTarget =
             command.type === "message.dispatch" &&
             command.automaticContinuationOfRunId !== undefined &&
             !modelSelectionsEqual(selection, owner)
-              ? pinnedModelSelection(selection)
+              ? withoutRaise(pinnedModelSelection(selection))
               : undefined;
           const acceptsRecovery =
             command.type === "message.dispatch" && !recoveryTarget
@@ -1848,7 +1858,7 @@ const make = Effect.gen(function* () {
             Object.hasOwn(routing, "routeStartedAuto") &&
             routing.routeStartedAuto !== undefined
               ? yield* routing.routeStartedAuto({
-                  selection: owner,
+                  selection: saved,
                   planOnly: destination.planOnly,
                   projectId,
                   ...(cwd === null ? {} : { cwd }),
@@ -1864,7 +1874,7 @@ const make = Effect.gen(function* () {
           if (checked.kind === "unavailable") return yield* routingUnavailable(command.commandId);
           // A route proves one model, so the next version of a dropped one needs its own.
           if (checked.kind === "stay" && proven && checked.selection.model === owner.model)
-            return stayOn(checked.selection);
+            return stay;
           const routingConstraints =
             input.routingConstraints ??
             (checked.kind === "reroute" && !recoveryTarget
@@ -1876,8 +1886,8 @@ const make = Effect.gen(function* () {
             (checked.kind === "reroute"
               ? undefined
               : checked.kind === "same_provider"
-                ? { ...owner, instanceId: checked.selection.instanceId }
-                : owner);
+                ? { ...saved, instanceId: checked.selection.instanceId }
+                : saved);
           const continuationAsk = { ...ask, routingConstraints };
           const judge =
             proposed &&

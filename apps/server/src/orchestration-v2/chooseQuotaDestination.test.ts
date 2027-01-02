@@ -690,6 +690,11 @@ it.effect.each([
       decision: { selection: { model, options } },
       requiredOptions: kept,
     });
+    // An effort someone picked is not Auto's to raise.
+    const hardWork = { option: effort("high"), effort: "high" };
+    expect(result.kind === "selected" && result.decision.hardWork).toEqual(
+      kept ? undefined : hardWork,
+    );
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
@@ -1318,6 +1323,7 @@ const selectAccount = (
   verify: NonNullable<ProviderRegistry["Service"]["fundingForWorkspace"]> = ({ model, cwd }) =>
     Effect.succeed(cwd === "/project" && model !== "paid" ? "included" : "metered"),
   routingConstraints?: AutoRouteConstraints,
+  modelsInFolder = account.models,
 ) => {
   const seat: ProviderWorkflowParticipant = {
     id: "worker",
@@ -1345,7 +1351,7 @@ const selectAccount = (
     Layer.mock(ProviderRegistry)({
       getProviders: Effect.succeed([account]),
       refreshUsageIfStale: () => Effect.succeed([account]),
-      autoWorkspaceModels: ({ provider }) => Effect.succeed(provider.models),
+      autoWorkspaceModels: () => Effect.succeed(modelsInFolder),
       fundingForWorkspace: verify,
       observedWorkspaceFunding: () => Effect.succeed("unknown"),
       streamChanges: Stream.empty,
@@ -1371,6 +1377,69 @@ const selectAccount = (
     return yield* chooseQuotaDestination(candidates, "interactive", destination);
   }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(dependencies))));
 };
+
+it.effect("reads the effort for hard work from the folder's catalog the route was chosen on", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    yield* runMigrations();
+    const account = claudeAccount("owner", { "claude-opus-5-5": ["high"] });
+    const choose = (inFolder: Parameters<typeof claudeAccount>[1]) =>
+      selectAccount(
+        account,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        claudeAccount("owner", inFolder).models,
+      );
+    const xhigh = { option: effort("xhigh"), effort: "xhigh" };
+    expect(yield* choose({ "claude-opus-5-5": ["high", "xhigh"] })).toMatchObject({
+      decision: { selection: { model: "claude-opus-5-5" }, hardWork: xhigh },
+    });
+    expect(yield* choose({ "claude-opus-5-6": ["high", "xhigh"] })).toMatchObject({
+      decision: { selection: { model: "claude-opus-5-6" }, hardWork: xhigh },
+    });
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("leaves an effort that a tier, a linked seat or a parent's record names", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const model = "claude-opus-5-6";
+    const account = claudeAccount("owner", { [model]: ["high", "xhigh"] });
+    type Choose = Parameters<typeof chooseQuotaDestination>;
+    const choose = (workClass: Choose[1], options: Choose[2]) =>
+      chooseQuotaDestination(
+        {
+          ...configuredContext([account]),
+          selections: [{ instanceId: account.instanceId, model, options: [effort("high")] }],
+        },
+        workClass,
+        options,
+      ).pipe(
+        Effect.map((choice) => (choice.kind === "selected" ? choice.decision.hardWork : choice)),
+      );
+    const raised = { option: effort("xhigh"), effort: "xhigh" };
+    expect(yield* choose("interactive", {})).toEqual(raised);
+    expect(yield* choose("scheduled", {})).toEqual(raised);
+    expect(
+      yield* choose("interactive", { routingConstraints: { excludeVendorFamily: "xai" } }),
+    ).toEqual(raised);
+    for (const routingConstraints of [
+      { capabilityTier: "standard" },
+      { minTier: "deep" },
+    ] as const) {
+      expect(yield* choose("interactive", { routingConstraints })).toBeUndefined();
+    }
+    const linkedSeat = {
+      participant: { id: "delegate" },
+      assignments: [],
+      excludedDrivers: [],
+    };
+    expect(yield* choose("interactive", { linkedSeat })).toBeUndefined();
+    expect(yield* choose("delegated", {})).toBeUndefined();
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
 
 it.effect("respects explicit native effort and uses the funded catalog model that can run", () =>
   Effect.gen(function* () {

@@ -1177,6 +1177,16 @@ export const AutoRouteDecision = Schema.Struct({
   selection: ModelSelection,
   /** What Auto chose before the turn raised its effort for hard work, on the same account and model. */
   raisedFrom: Schema.optional(ModelSelection),
+  /**
+   * The effort a turn here takes when it asks for hard work, from the catalog this route was chosen
+   * on. Without an `option` the model has no efforts. Absent when the effort is not Auto's to raise.
+   */
+  hardWork: Schema.optional(
+    Schema.Struct({
+      option: Schema.optional(ProviderOptionSelection),
+      effort: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
+    }),
+  ),
   entitlement: Schema.NullOr(Schema.String),
   /** Private execution identity. Earlier decisions omitted it; anonymous routes explicitly store null. */
   accountBinding: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -1352,6 +1362,8 @@ export const OrchestrationV2Run = Schema.Struct({
   ),
   /** This queued selection needs a matching Auto decision before it can start. */
   queueNeedsAutoRoute: Schema.optional(Schema.Literal(true)),
+  /** Someone picked this queued message's model in an Auto chat, which can be the one Auto runs. */
+  queuePickedModel: Schema.optional(Schema.Literal(true)),
   /** A changed account invalidates the decision, but the task's routing requirements still apply. */
   queueRoutingConstraints: ForwardCompatibleOptional(AutoRouteConstraints),
   /** The options someone picked on `driver`, for the next decision to keep where a model has them. */

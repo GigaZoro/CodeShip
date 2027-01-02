@@ -2,9 +2,9 @@ import { describe, expect, it } from "@effect/vitest";
 import { GuestMessageId, RunId } from "@t3tools/contracts/baseSchemas";
 import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ServerProviderModel } from "@t3tools/contracts/provider";
 
-import { asksForHardWork, followsRaise, needsRaise, raisedRoute } from "./autoEffortRaise.ts";
+import { asksForHardWork, followsRaise, hardWorkEffort, raisedRoute } from "./autoEffortRaise.ts";
 
 const typed = { createdBy: "user", creationSource: "web" } as const;
 const hard = { ...typed, text: "Find the root cause of the login loop" };
@@ -26,37 +26,23 @@ const decision: AutoRouteDecision = {
   observedAt: null,
   inventory: "measured",
 };
-const offering = (...efforts: readonly string[]): ServerProvider => ({
-  instanceId,
-  driver,
-  enabled: true,
-  installed: true,
-  version: null,
-  status: "ready",
-  auth: { status: "authenticated" },
-  checkedAt: "2027-01-01T10:00:00.000Z",
-  models: [
-    {
-      slug: selection.model,
-      name: "GPT Astra",
-      isCustom: false,
-      capabilities: {
-        optionDescriptors: [
-          {
-            id: "reasoningEffort",
-            label: "Effort",
-            type: "select",
-            options: efforts.map((id) => ({ id, label: `The ${id} level` })),
-          },
-          { id: "fastMode", label: "Fast", type: "boolean" },
-        ],
+const hardWork = { option: effort("xhigh"), effort: "The xhigh level" };
+const offering = (...efforts: readonly string[]): ServerProviderModel => ({
+  slug: selection.model,
+  name: "GPT Astra",
+  isCustom: false,
+  capabilities: {
+    optionDescriptors: [
+      {
+        id: "reasoningEffort",
+        label: "Effort",
+        type: "select",
+        options: efforts.map((id) => ({ id, label: `The ${id} level` })),
       },
-    },
-  ],
-  slashCommands: [],
-  skills: [],
+      { id: "fastMode", label: "Fast", type: "boolean" },
+    ],
+  },
 });
-const account = offering("low", "medium", "high", "xhigh");
 
 describe("asksForHardWork", () => {
   it.each([
@@ -105,55 +91,22 @@ describe("asksForHardWork", () => {
   });
 });
 
-describe("needsRaise", () => {
-  const plain = { ...typed, text: "Rename the Save button to Done" };
-  const raised = { ...decision, raisedFrom: selection };
+describe("hardWorkEffort", () => {
+  it("names the model's effort for hard work", () => {
+    expect(hardWorkEffort(offering("low", "medium", "high", "xhigh", "max"), undefined)).toEqual({
+      hardWork,
+    });
+    expect(hardWorkEffort(offering("low", "high"), [{ id: "fastMode", value: true }])).toEqual({
+      hardWork: { option: effort("high"), effort: "The high level" },
+    });
+  });
 
-  it.each<{
-    readonly name: string;
-    readonly expected: boolean;
-    readonly decision?: Partial<AutoRouteDecision>;
-    readonly chat?: AutoRouteDecision;
-    readonly message?: typeof plain | undefined;
-  }>([
-    { name: "a message that asks for hard work", message: hard, expected: true },
-    { name: "any other message", message: plain, expected: false },
-    { name: "a route for a raised chat", chat: raised, message: plain, expected: true },
-    { name: "a turn that joins a raised chat", chat: raised, expected: true },
-    { name: "a turn that joins another chat", chat: decision, expected: false },
-    { name: "a route already raised", decision: raised, message: hard, expected: false },
-    {
-      name: "a stated tier",
-      decision: { routingConstraints: { capabilityTier: "standard" } },
-      message: hard,
-      expected: false,
-    },
-    {
-      name: "a stated floor",
-      decision: { routingConstraints: { minTier: "deep" } },
-      message: hard,
-      expected: false,
-    },
-    {
-      name: "a vendor left out, which states no tier",
-      decision: { routingConstraints: { excludeVendorFamily: "xai" } },
-      message: hard,
-      expected: true,
-    },
-    {
-      name: "a linked seat",
-      decision: { linkedBinding: { driver, proof: "0123456789abcdef" } },
-      message: hard,
-      expected: false,
-    },
-    {
-      name: "a delegated task",
-      decision: { workClass: "delegated" },
-      message: hard,
-      expected: false,
-    },
-  ])("$name: $expected", ({ decision: fields, chat, message, expected }) => {
-    expect(needsRaise({ ...decision, ...fields }, chat, message)).toBe(expected);
+  it("names none for a model without efforts, which can still be raised", () => {
+    expect(hardWorkEffort(offering(), undefined)).toEqual({ hardWork: {} });
+  });
+
+  it("leaves an effort someone picked", () => {
+    expect(hardWorkEffort(offering("high", "xhigh"), [effort("high")])).toEqual({});
   });
 });
 
@@ -162,7 +115,7 @@ describe("raisedRoute", () => {
     const fast = { id: "fastMode", value: true };
     const from = { ...selection, options: [effort("high"), fast] };
     expect(
-      raisedRoute({ ...decision, selection: from, requiredOptions: [fast] }, [account]),
+      raisedRoute({ ...decision, hardWork, selection: from, requiredOptions: [fast] }),
     ).toEqual({
       ...decision,
       requiredOptions: [fast],
@@ -172,32 +125,22 @@ describe("raisedRoute", () => {
     });
   });
 
-  it("marks the chat as raised when its model has no higher effort", () => {
-    const top = { ...decision, selection: { ...selection, options: [effort("high")] } };
-    expect(raisedRoute(top, [offering("low", "high")])).toMatchObject({
-      selection: top.selection,
-      raisedFrom: top.selection,
-    });
-    expect(raisedRoute(decision, [offering()])).toMatchObject({
-      selection,
+  it("marks the chat as raised when its model has no efforts", () => {
+    expect(raisedRoute({ ...decision, hardWork: {} })).toEqual({
+      ...decision,
       raisedFrom: selection,
     });
   });
 
-  it("keeps an effort someone picked", () => {
-    const picked = { ...decision, requiredOptions: [effort("high")] };
-    expect(raisedRoute(picked, [account])).toBeUndefined();
-  });
-
-  it("keeps the route when the account no longer lists its model", () => {
-    expect(raisedRoute(decision, [])).toBeUndefined();
-    expect(raisedRoute(decision, [{ ...account, models: [] }])).toBeUndefined();
+  it("keeps a route whose effort is not Auto's to raise, and one already raised", () => {
+    expect(raisedRoute(decision)).toBeUndefined();
+    expect(raisedRoute(raisedRoute({ ...decision, hardWork })!)).toBeUndefined();
   });
 });
 
 describe("followsRaise", () => {
   const ownerId = RunId.make("run:owner");
-  const raised = raisedRoute(decision, [account])!;
+  const raised = raisedRoute({ ...decision, hardWork })!;
   const runs = [{ id: ownerId, autoRoute: raised }];
 
   it("moves what ran on the route before the raise to the raised one", () => {
