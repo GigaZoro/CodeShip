@@ -511,13 +511,14 @@ const holderScript = (
   const setup: Array<string> = [];
   if ("fifo" in options) {
     const fifo = quote(options.fifo);
-    // Opened before the command starts, and for writing too, so the holder never reads EOF. It looks
-    // now and then whether its FIFO is still there: without it, no process can reach this holder.
-    // When no FIFO can be made, the holder reads `fd` as the caller gave it, if it gave one, and the
+    // Opened before the command starts, and for writing too, so the holder never reads EOF. When no
+    // FIFO can be made, the holder reads `fd` as the caller gave it, if it gave one, and the
     // command's stderr gets no word of it.
     setup.push(
       `if { [ -p ${fifo} ] || command -p mkfifo -m 600 ${fifo} 2>/dev/null; } && exec ${fd}<>${fifo}`,
-      `then next() { until read -r -t ${options.lookSeconds ?? FIFO_HOLDER_LOOK_SECONDS} -u ${fd} m; do [ -p ${fifo} ] || exit; done; }`,
+      // Without its FIFO no process can reach this holder. An order can come before the look finds it
+      // gone, so one more read follows: for a second, as bash 3.2 reads nothing in none.
+      `then next() { until read -r -t ${options.lookSeconds ?? FIFO_HOLDER_LOOK_SECONDS} -u ${fd} m; do [ -p ${fifo} ] || { read -r -t 1 -u ${fd} m && return; exit; }; done; }`,
       `else next() { read -r -u ${fd} m; }; fi`,
     );
     // Checked after the open: a `stopFifoHolderGroup` sent after the claim went reaches this
@@ -610,7 +611,8 @@ const tellFifoHolder = (fifo: string, line: string) => {
   const fd = openHolderFifo(fifo);
   if (fd === undefined) return false;
   try {
-    NodeFS.writeSync(fd, line);
+    // Twice: a holder whose wait ends within a line drops what it read of it. It obeys only one.
+    NodeFS.writeSync(fd, line.repeat(2));
     return true;
   } catch (cause) {
     // It quit between the open and the write.
