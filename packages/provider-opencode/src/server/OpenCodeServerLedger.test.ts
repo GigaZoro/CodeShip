@@ -228,9 +228,10 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
       Effect.provide(layerNodeServices),
     );
 
+  // The leader waits on: one that ends with its `sleep` can exit before the signal reaches it too.
   it.live.each([
-    ["SIGTERM", "sleep 600 & wait"],
-    ["SIGKILL", "trap '' TERM; sleep 600 & wait"],
+    ["SIGTERM", "sleep 600 & while wait; do :; done"],
+    ["SIGKILL", "trap '' TERM; sleep 600 & while wait; do :; done"],
   ] as const)(
     "stops with %s an OpenCode server group left by a server that died, and no group after it",
     ([signal, script]) =>

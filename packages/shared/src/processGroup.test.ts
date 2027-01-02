@@ -39,6 +39,10 @@ import {
   signalSpawnedGroup,
 } from "./processGroup.ts";
 
+// One process: a shell that waits for its `sleep` can exit once that got the group's signal, before
+// it gets the signal itself.
+const RUNS_ON = "exec sleep 600";
+
 const errorCode = (run: () => void) => {
   try {
     run();
@@ -210,7 +214,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("signalProcessG
 
   it.live("signals a spawned process group", () =>
     Effect.gen(function* () {
-      const child = NodeChildProcess.spawn("/bin/sh", ["-c", "sleep 600 & wait"], {
+      const child = NodeChildProcess.spawn("/bin/sh", ["-c", RUNS_ON], {
         detached: true,
         stdio: "ignore",
       });
@@ -697,7 +701,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32" || !holds)(
         const moved = NodePath.join(dir, "moved");
         NodeFS.mkdirSync(live);
         const kept = NodePath.join(dir, "kept");
-        const running = { command: "sh", args: ["-c", "echo ready; sleep 600 & wait"] };
+        const running = { command: "sh", args: ["-c", `echo ready; ${RUNS_ON}`] };
         const named = holdLooking(
           { ...running, env: { ...process.env, m: HOLDER_LINES.stop.trim() } },
           { fifo: kept },
@@ -723,14 +727,14 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32" || !holds)(
             releaseFifoHolder(NodePath.join(moved, "holder"));
           }),
         );
-        yield* Effect.all(all.map(({ ready }) => ready));
+        yield* Effect.forEach(all, ({ ready }) => ready);
 
         NodeFS.renameSync(live, moved);
         yield* left.gone;
         yield* lookForMovedFifo(dir, "first");
         yield* lookForMovedFifo(dir, "second");
         kill();
-        expect(yield* Effect.all(all.map(({ exit }) => exit))).toEqual([
+        expect(yield* Effect.forEach(all, ({ exit }) => exit)).toEqual([
           "SIGKILL",
           "SIGKILL",
           "SIGKILL",
@@ -749,7 +753,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32" || !holds)(
         const claim = NodePath.join(dir, "launch");
         writeFile(claim, "", 0o600);
         const held = holdProcessGroup(
-          { command: "sh", args: ["-c", "sleep 600 & wait"] },
+          { command: "sh", args: ["-c", RUNS_ON] },
           { fd: 3, beacon: 4, fifo: NodePath.join(dir, "missing", "holder"), claim },
         )!;
         const child = NodeChildProcess.spawn(held.command, held.args, {
@@ -779,7 +783,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32" || !holds)(
     ])("a holder $case", ({ spare, ended }) =>
       Effect.gen(function* () {
         const held = holdProcessGroup(
-          { command: "sh", args: ["-c", "sleep 600 & wait"] },
+          { command: "sh", args: ["-c", RUNS_ON] },
           { fd: 3, endGroupAfterSeconds: 0 },
         )!;
         const child = NodeChildProcess.spawn(held.command, held.args, {
