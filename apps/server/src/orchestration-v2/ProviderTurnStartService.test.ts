@@ -15,7 +15,10 @@ import { autoQuotaAccountBinding, autoQuotaEntitlementKey } from "./autoQuotaCap
 import { AutoQuotaFundingUnverified } from "./autoQuotaRetry.ts";
 import { limitRecoveryCommand } from "./LimitRecoveryDecision.ts";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
-import { AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE } from "@t3tools/shared/usageLimits";
+import {
+  AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+  AUTO_MODEL_HIDDEN_FAILURE_CODE,
+} from "@t3tools/shared/usageLimits";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
@@ -7448,6 +7451,7 @@ const START_FAILURE_MESSAGE =
   "The provider could not start this turn. Retry the turn; if it keeps failing, check the provider setup and server logs.";
 const AUTO_LIMITED_MESSAGE = "The account Auto chose for this chat has reached its usage limit.";
 const AUTO_LIMIT_RESET_AT = "2026-12-15T04:00:00.000Z";
+const AUTO_HIDDEN_MESSAGE = "The model Auto chose for this chat is now hidden in Settings.";
 
 effectIt.effect.each([
   {
@@ -7604,6 +7608,15 @@ effectIt.effect.each([
     code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
   },
   {
+    case: "30 seconds after a wake, for a model hidden after Auto chose it (AB#22246)",
+    cause: "Auto model hidden",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: 30_000,
+    class: "validation_error",
+    code: AUTO_MODEL_HIDDEN_FAILURE_CODE,
+  },
+  {
     case: "for Claude settings the account worker failed to read",
     cause: "settings read failed",
     beforePrompt: true,
@@ -7685,6 +7698,15 @@ effectIt.effect.each([
           resetAt: AUTO_LIMIT_RESET_AT,
         },
       }),
+      "Auto model hidden": new AutoQuotaFundingUnverified({
+        message: AUTO_HIDDEN_MESSAGE,
+        failure: {
+          class: "validation_error",
+          message: AUTO_HIDDEN_MESSAGE,
+          code: AUTO_MODEL_HIDDEN_FAILURE_CODE,
+          retryable: true,
+        },
+      }),
     } as const;
     const cause = Object.hasOwn(causes, row.cause)
       ? causes[row.cause as keyof typeof causes]
@@ -7732,6 +7754,7 @@ effectIt.effect.each([
         retryable: true,
         resetAt: AUTO_LIMIT_RESET_AT,
       },
+      "Auto model hidden": { message: AUTO_HIDDEN_MESSAGE, retryable: true },
     } as const;
     expect(failures).toEqual([
       expect.objectContaining({

@@ -3848,6 +3848,7 @@ export const layer = Layer.effect(
             );
 
         const target = automaticTarget ?? (yield* selectTarget);
+        const seenChanges = yield* Ref.get(availabilityChanges);
         // Capture defects and interrupts too so dispatch failures still reach markCompleted.
         const result = Result.isFailure(prompt)
           ? Exit.fail(prompt.failure)
@@ -3949,9 +3950,12 @@ export const layer = Layer.effect(
                 error: routeFailure.detail,
                 threadId: null,
               });
+              // A refused Run now leaves the row as it was, so the change that ends a one-time
+              // task's wait still finds it waiting.
               yield* sql`
               UPDATE scheduled_tasks
-              SET updated_at = ${iso(completedAt)},
+              SET updated_at = CASE WHEN ${trigger === "manual"} AND updated_at = ${startedAtIso}
+                    THEN ${active.updatedAt} ELSE ${iso(completedAt)} END,
                   next_run_at = CASE WHEN ${trigger !== "manual"} AND next_run_at IS ${active.nextRunAt}
                     THEN ${nextRunAt(active, completedAt)} ELSE next_run_at END,
                   last_run_id = ${previous.lastRunId},
@@ -3970,6 +3974,7 @@ export const layer = Layer.effect(
           );
           yield* milestone("skipped", "auto_route_unavailable");
           yield* notifyChanged;
+          yield* readmitIfChangedSince(seenChanges);
           return {
             task: (yield* findTask(task.id)) ?? active,
             threadId: null,
@@ -4869,6 +4874,69 @@ export const layer = Layer.effect(
       return block && exclusions !== undefined ? { ...block, exclusions } : block;
     });
 
+    // A one-time task's occurrence is used up once a run started at or after its time; one started
+    // by hand before then leaves it open.
+    const occurrenceOpen = sql`(t.last_run_at IS NULL
+      OR julianday(t.last_run_at) < julianday(json_extract(t.schedule_json, '$.runAt')))`;
+    /** Starts the one-time tasks that waited for an account or a visible model, once one is there. */
+    const readmitUsageWaits = Effect.fn("ScheduledTaskService.readmitUsageWaits")(
+      function* () {
+        if (Option.isNone(accountRouting)) return;
+        let cursor = "";
+        while (true) {
+          const rows = yield* sql<{
+            task_id: ScheduledTaskId;
+            updated_at: string;
+            next_run_at: string | null;
+          }>`
+            SELECT t.task_id, t.updated_at, t.next_run_at FROM scheduled_tasks t
+            WHERE t.task_id > ${cursor} AND t.enabled = 1
+              AND ${occurrenceOpen} AND t.last_run_status <> 'running'
+              AND json_extract(t.schedule_json, '$.type') = 'once'
+              AND EXISTS (
+                SELECT 1 FROM scheduled_task_runs r WHERE r.task_id = t.task_id
+                  AND r.completed_at = t.updated_at
+                  AND (
+                    (r.skip_reason = 'usage_limited'
+                      AND json_extract(r.usage_limit_json, '$.until') IS t.next_run_at)
+                    OR (r.skip_reason = 'auto_route_unavailable' AND t.next_run_at IS NULL
+                      AND r.trigger IN ('scheduled', 'catch_up'))
+                  )
+              )
+            ORDER BY t.task_id LIMIT 100
+          `;
+          for (const row of rows) {
+            const task = yield* findTask(row.task_id);
+            if (task === null || task.updatedAt !== row.updated_at) continue;
+            if ((yield* usageBlockFor(task, { cachedOnly: true })) !== null) continue;
+            const now = iso(yield* localNow);
+            const moved = yield* sql`
+              UPDATE scheduled_tasks AS t SET next_run_at = ${now}, updated_at = ${now}
+              WHERE task_id = ${task.id} AND updated_at = ${row.updated_at}
+                AND enabled = 1 AND next_run_at IS ${row.next_run_at} AND ${occurrenceOpen}
+                AND last_run_status <> 'running'
+              RETURNING task_id
+            `;
+            if (moved.length > 0) yield* notifyChanged;
+          }
+          if (rows.length < 100) return;
+          cursor = rows[rows.length - 1]!.task_id;
+        }
+      },
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Could not readmit schedule tasks waiting for usage", { cause }),
+      ),
+    );
+    const availabilityChanges = yield* Ref.make(0);
+    const availabilityChanged = Ref.update(availabilityChanges, (count) => count + 1).pipe(
+      Effect.andThen(readmitUsageWaits()),
+    );
+    /** For a wait saved only after the change that ends it, which found nothing to start. */
+    const readmitIfChangedSince = (seen: number) =>
+      Ref.get(availabilityChanges).pipe(
+        Effect.flatMap((count) => (count === seen ? Effect.void : readmitUsageWaits())),
+      );
+
     /**
      * Skips an occurrence while every account it could start on, or of a delegate provider it
      * needs, is out of usage; nothing ran, so the run columns stay. A one-time task waits for room,
@@ -4881,6 +4949,7 @@ export const layer = Layer.effect(
         const current = yield* findTask(task.id);
         if (current === null) return false;
         if (checked === undefined && current.runCondition != null) return false;
+        const seenChanges = yield* Ref.get(availabilityChanges);
         const block = yield* usageBlockFor(current, { cachedOnly: false });
         if (block === null) return false;
         const now = yield* localNow;
@@ -4899,7 +4968,10 @@ export const layer = Layer.effect(
             now,
             ...gate.details,
           });
-          if (skipped) yield* notifyChanged;
+          if (skipped) {
+            yield* notifyChanged;
+            yield* readmitIfChangedSince(seenChanges);
+          }
           return true;
         }
         // A daily task would lose its whole day to a limit that lifts within it, so a fixed-time
@@ -4956,6 +5028,7 @@ export const layer = Layer.effect(
             },
           );
           yield* notifyChanged;
+          yield* readmitIfChangedSince(seenChanges);
         }
         // A moved occurrence is someone else's now; the next poll judges it afresh.
         return true;
@@ -9479,49 +9552,6 @@ export const layer = Layer.effect(
     });
     yield* scheduler.register("webhook-coalescing", dispatchPending());
 
-    const readmitUsageWaits = Effect.fn("ScheduledTaskService.readmitUsageWaits")(function* () {
-      if (Option.isNone(accountRouting)) return;
-      let cursor = "";
-      while (true) {
-        const rows = yield* sql<{
-          task_id: ScheduledTaskId;
-          updated_at: string;
-          next_run_at: string | null;
-        }>`
-          SELECT t.task_id, t.updated_at, t.next_run_at FROM scheduled_tasks t
-          WHERE t.task_id > ${cursor} AND t.enabled = 1
-            AND t.last_run_at IS NULL AND t.last_run_status <> 'running'
-            AND json_extract(t.schedule_json, '$.type') = 'once'
-            AND EXISTS (
-              SELECT 1 FROM scheduled_task_runs r WHERE r.task_id = t.task_id
-                AND r.completed_at = t.updated_at
-                AND (
-                  (r.skip_reason = 'usage_limited'
-                    AND json_extract(r.usage_limit_json, '$.until') IS t.next_run_at)
-                  OR (r.skip_reason = 'auto_route_unavailable' AND t.next_run_at IS NULL
-                    AND r.trigger IN ('scheduled', 'catch_up'))
-                )
-            )
-          ORDER BY t.task_id LIMIT 100
-        `;
-        for (const row of rows) {
-          const task = yield* findTask(row.task_id);
-          if (task === null || task.updatedAt !== row.updated_at) continue;
-          if ((yield* usageBlockFor(task, { cachedOnly: true })) !== null) continue;
-          const now = iso(yield* localNow);
-          const moved = yield* sql`
-            UPDATE scheduled_tasks SET next_run_at = ${now}, updated_at = ${now}
-            WHERE task_id = ${task.id} AND updated_at = ${row.updated_at}
-              AND enabled = 1 AND next_run_at IS ${row.next_run_at} AND last_run_at IS NULL
-              AND last_run_status <> 'running'
-            RETURNING task_id
-          `;
-          if (moved.length > 0) yield* notifyChanged;
-        }
-        if (rows.length < 100) return;
-        cursor = rows[rows.length - 1]!.task_id;
-      }
-    });
     const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
     if (Option.isSome(registry)) {
       yield* Stream.merge(
@@ -9557,13 +9587,7 @@ export const layer = Layer.effect(
           ),
         ),
         Stream.changes,
-        Stream.runForEach(() =>
-          readmitUsageWaits().pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Could not readmit schedule tasks waiting for usage", { cause }),
-            ),
-          ),
-        ),
+        Stream.runForEach(() => availabilityChanged),
         Effect.forkIn(serviceScope),
       );
     }
@@ -9572,15 +9596,7 @@ export const layer = Layer.effect(
     yield* serverSettings.streamChanges.pipe(
       Stream.map((settings) => JSON.stringify(settings.providerModelPreferences)),
       Stream.changes,
-      Stream.runForEach(() =>
-        readmitUsageWaits().pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Could not readmit schedule tasks after model preference change", {
-              cause,
-            }),
-          ),
-        ),
-      ),
+      Stream.runForEach(() => availabilityChanged),
       Effect.forkIn(serviceScope),
     );
 

@@ -28,7 +28,11 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import type { IdAllocatorV2 } from "@t3tools/provider-core/server/IdAllocator";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
-import { AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE } from "@t3tools/shared/usageLimits";
+import { isModelHiddenForProvider } from "@t3tools/shared/serverSettings";
+import {
+  AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+  AUTO_MODEL_HIDDEN_FAILURE_CODE,
+} from "@t3tools/shared/usageLimits";
 import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -37,7 +41,7 @@ import * as Option from "effect/Option";
 import type { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import { unansweredAutoProbe } from "../provider/autoProbe.ts";
 import type { ProviderRegistry } from "../provider/ProviderRegistry.ts";
-import type { AccountRouting } from "./AccountRouting.ts";
+import { type AccountRouting, listedModel } from "./AccountRouting.ts";
 import {
   autoQuotaAccountBinding,
   autoQuotaCapacities,
@@ -47,7 +51,8 @@ import { assignmentQuotaRequirements, type AutoQuotaRouting } from "./AutoQuotaR
 import type { EventSinkV2 } from "./EventSink.ts";
 import { NetworkProbe } from "./NetworkProbe.ts";
 
-/** `failure` is the usage limit of the chosen account, which settles the run as one. */
+/** `failure` is the reason the user can act on: the chosen account's usage limit, which settles the
+ * run as one, or a model hidden since Auto chose it. */
 export class AutoQuotaFundingUnverified extends Schema.TaggedError<AutoQuotaFundingUnverified>()(
   "AutoQuotaFundingUnverified",
   { message: Schema.String, failure: Schema.optional(OrchestrationV2ProviderFailure) },
@@ -116,6 +121,19 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
     ) {
       return yield* new AutoQuotaFundingUnverified({
         message: "The selected account is no longer available.",
+      });
+    }
+    if (isModelHiddenForProvider(context.settings, instanceId, listedModel(current, model))) {
+      const message =
+        "The model Auto chose for this chat is now hidden in Settings. Retry to let Auto choose again.";
+      return yield* new AutoQuotaFundingUnverified({
+        message,
+        failure: makeProviderFailure({
+          class: "validation_error",
+          message,
+          code: AUTO_MODEL_HIDDEN_FAILURE_CODE,
+          retryable: true,
+        }),
       });
     }
     const peers = context.providers.filter(

@@ -2740,6 +2740,267 @@ for (const scenario of [
   });
 }
 
+const visibleUpgrade = { ...modelSelection, model: "gpt-5.5" };
+for (const scenario of [
+  "a visible upgrade",
+  "every model hidden",
+  "every model hidden and no room",
+  "a linked seat",
+  "only another model hidden",
+  "a model the person named",
+  "a named model and no room",
+] as const) {
+  const threadId = ThreadId.make(`queued-hidden-${scenario.replaceAll(" ", "-")}`);
+  const projectId = ProjectId.make(`${threadId}:project`);
+  const named = scenario.includes("named");
+  const linked = scenario === "a linked seat";
+  const noRoom = scenario.endsWith("no room");
+  const recordedLimits = new Map<ProviderInstanceId, ProjectionStore.RecordedUsageLimit[]>();
+  const settingsWith = (hiddenModels: ReadonlyArray<string>) => ({
+    autoResumeLimitedThreads: noRoom,
+    failoverLimitedThreads: noRoom,
+    providerInstances: { [alternateInstanceId]: { driver, enabled: true } },
+    providerModelPreferences: Object.fromEntries(
+      [modelSelection.instanceId, alternateInstanceId].map((id) => [
+        id,
+        { hiddenModels: [...hiddenModels], modelOrder: [] },
+      ]),
+    ),
+  });
+  const everyModel = [modelSelection.model, visibleUpgrade.model];
+  const queueRouting = accountRoutingLayer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ServerSettings.layerTest(settingsWith(noRoom ? everyModel : [])).pipe(Layer.orDie),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.map(DateTime.now, (now) =>
+            recoveryProviders(now).map((provider) => ({
+              ...provider,
+              models: [modelSelection, visibleUpgrade].map(({ model }) => ({
+                slug: model,
+                name: model,
+                isCustom: false,
+                capabilities: null,
+              })),
+            })),
+          ),
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getUsageLimitedProviderInstances: () => Effect.succeed(recordedLimits),
+          getAutoRoutingConstraints: () => Effect.undefined,
+        }),
+        Layer.mock(ProviderMcp.ProviderMcp)({
+          listLoaded: () => Effect.succeedNone,
+          discover: () => Effect.succeedNone,
+        }),
+      ),
+    ),
+  );
+  it.layer(layerTest.pipe(Layer.provide(queueRouting)))("queued Auto, hidden model", (it) => {
+    it.effect(`AB#22246 queued Auto, ${scenario}`, () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const hide = (...hiddenModels: ReadonlyArray<string>) =>
+          settings.updateSettings(settingsWith(hiddenModels));
+        const runs = Effect.map(
+          orchestrator.getThreadProjection(threadId),
+          (projection) => projection.runs,
+        );
+        yield* hide();
+        yield* seedProject({
+          projectId,
+          title: "Checkout",
+          workspaceRoot: `${process.cwd()}/src`,
+          defaultModelSelection: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          createdBy: "user",
+          creationSource: "web",
+          projectId,
+          title: "Queued Auto",
+          modelSelection: named ? modelSelection : { ...modelSelection, quotaAwareAuto: true },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        for (const index of [0, 1]) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:${index}`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:${index}`),
+            text: `Prompt ${index}`,
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            modelSelection,
+            ...(named
+              ? {}
+              : {
+                  requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+                  autoRoute: autoDecision,
+                }),
+            dispatchMode: { type: index === 0 ? "start_immediately" : "queue_after_active" },
+          });
+        }
+        const [active, queued] = yield* runs;
+        assert.isDefined(active);
+        assert.isDefined(queued);
+        const now = yield* DateTime.now;
+        const allowance = { ...autoDecision, entitlement: "codex-plan" };
+        const linkedBinding = {
+          driver,
+          proof: AutoQuotaRouting.linkedQuotaProof(projectId, threadId, allowance),
+        };
+        // The person hides the model after Auto chose it and before its message starts,
+        // which the end of the running turn sets off.
+        yield* scenario === "a visible upgrade"
+          ? hide(modelSelection.model)
+          : scenario === "only another model hidden"
+            ? hide(visibleUpgrade.model)
+            : hide(...everyModel);
+        if (noRoom)
+          for (const id of [modelSelection.instanceId, alternateInstanceId])
+            recordedLimits.set(id, [
+              {
+                refusedAt: DateTime.formatIso(now),
+                resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })),
+              },
+            ]);
+        yield* eventSink.write({
+          events: [
+            ...(linked
+              ? [
+                  {
+                    id: EventId.make(`${threadId}:linked`),
+                    type: "run.updated",
+                    threadId,
+                    runId: queued.id,
+                    occurredAt: now,
+                    payload: { ...queued, autoRoute: { ...allowance, linkedBinding } },
+                  } as const,
+                ]
+              : []),
+            {
+              id: EventId.make(`${threadId}:end`),
+              type: "run.updated",
+              threadId,
+              runId: active.id,
+              occurredAt: now,
+              payload: { ...active, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        yield* orchestrator.resumeQueuedRuns;
+        const released = (yield* runs).find((run) => run.id === queued.id)!;
+        if (named || scenario === "only another model hidden") {
+          assert.equal(released.status, noRoom ? "queued" : "starting");
+          assert.equal(released.queueWaitingForQuota, noRoom ? true : undefined);
+          assert.deepEqual(released.modelSelection, modelSelection);
+          assert.isUndefined(released.queueNeedsAutoRoute);
+          return;
+        }
+        assert.equal(released.status, "queued", "a hidden model must not start");
+        assert.isTrue(released.queueHeld);
+        assert.isTrue(released.queueNeedsAutoRoute);
+        assert.isUndefined(released.autoRoute);
+        // Waiting for room would end on the same hidden model.
+        assert.isNotTrue(released.queueWaitingForQuota);
+
+        const asked: Array<AutoQuotaRouting.QuotaDestinationRequest> = [];
+        const routed = ThreadManagementService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              CommandReceiptStore.layer,
+              Layer.mock(AccountRouting)({
+                route: (input) => Effect.succeed(input.selection),
+                getAutoRoutingConstraints: () => Effect.undefined,
+              }),
+              Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+                withAdmission: (effect) => effect,
+                select: (input) =>
+                  Effect.gen(function* () {
+                    asked.push(input);
+                    const { providerModelPreferences } = yield* settings.getSettings.pipe(
+                      Effect.orDie,
+                    );
+                    const hidden =
+                      providerModelPreferences?.[modelSelection.instanceId]?.hiddenModels ?? [];
+                    const model = everyModel.find((slug) => !hidden.includes(slug));
+                    if (model === undefined)
+                      return yield* new AutoQuotaRouting.QuotaRouteUnavailable({
+                        message: "All eligible models are hidden in Settings.",
+                        hiddenModelsBlocked: true,
+                      });
+                    return { ...allowance, selection: { ...modelSelection, model } };
+                  }),
+              }),
+              ServerSettings.layerTest({
+                providerInstances: { [alternateInstanceId]: { driver, enabled: true } },
+              }),
+            ),
+          ),
+        );
+        const resume = (attempt: string) =>
+          Effect.gen(function* () {
+            const threads = yield* ThreadManagementService.ThreadManagementService;
+            return yield* threads
+              .dispatch({
+                type: "queue.resume",
+                commandId: CommandId.make(`${threadId}:resume:${attempt}`),
+                threadId,
+              })
+              .pipe(Effect.result);
+          }).pipe(Effect.provide(routed));
+        recordedLimits.clear();
+        if (scenario !== "a visible upgrade") {
+          const refused = yield* resume("hidden");
+          assert.equal(
+            refused._tag === "Failure" ? refused.failure._tag : refused._tag,
+            "OrchestratorAutoRouteUnavailableError",
+          );
+          assert.include(String(refused._tag === "Failure" && refused.failure.message), "hidden");
+          const kept = (yield* runs).find((run) => run.id === queued.id)!;
+          assert.equal(kept.status, "queued", "the message waits for a visible model");
+          assert.isTrue(kept.queueNeedsAutoRoute);
+          yield* hide();
+        }
+        const accepted = yield* resume("shown");
+        assert.equal(accepted._tag, "Success");
+        const started = (yield* runs).find((run) => run.id === queued.id)!;
+        assert.equal(started.status, "starting");
+        assert.isUndefined(started.queueNeedsAutoRoute);
+        assert.deepEqual(
+          started.modelSelection,
+          scenario === "a visible upgrade" ? visibleUpgrade : modelSelection,
+        );
+        // Another machine accepted this exact profile, so Auto may not move the seat elsewhere.
+        assert.deepEqual(
+          asked.at(-1)?.linkedSeat?.participant.targets,
+          linked
+            ? [
+                {
+                  driverKind: driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  model: modelSelection.model,
+                  options: undefined,
+                },
+              ]
+            : undefined,
+        );
+        assert.deepEqual(started.autoRoute?.linkedBinding, linked ? linkedBinding : undefined);
+      }),
+    );
+  });
+}
+
 const sonnet = { instanceId: claudeInstanceId, model: "claude-sonnet-5-5" };
 const queueReachInstances = {
   [claudeInstanceId]: { driver: claudeDriver, enabled: true },

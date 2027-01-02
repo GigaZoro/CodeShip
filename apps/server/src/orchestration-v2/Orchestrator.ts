@@ -1287,6 +1287,24 @@ function pendingAutoRoute(
   };
 }
 
+/** `run` as it waits for Auto to choose again, without the decision that no longer stands. */
+function withoutAutoDecision(
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+  { autoRoute, ...run }: OrchestrationV2Run,
+): OrchestrationV2Run {
+  const binding = autoRoute?.linkedBinding;
+  return {
+    ...run,
+    ...pendingAutoRoute(projection, { ...run, autoRoute }),
+    // Another machine accepted this exact profile, so the next choice may only confirm it.
+    ...(binding === undefined
+      ? {}
+      : {
+          modelSelection: { ...run.modelSelection, quotaAwareAuto: true, quotaBinding: binding },
+        }),
+  };
+}
+
 function matchesQueuedConstraints(
   run: OrchestrationV2Run,
   decision: NonNullable<OrchestrationV2Run["autoRoute"]>,
@@ -5123,7 +5141,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // A queued turn can inherit the thread's decision. Check that before a move changes
         // the selection and drops the previous account's decision.
         const originalAuto = queuedRunKeepsAuto(projection.thread, originalRun, storedMessage);
-        let nextRun = originalRun;
+        // Hiding a model ends Auto's decision for it, whether or not its account has room. A wake
+        // shows a turn that already runs, and a model a person named stays their choice.
+        const modelHidden =
+          !wake &&
+          originalAuto &&
+          !isBufferedWake(projection, originalRun) &&
+          Option.isSome(accountRouting) &&
+          (yield* accountRouting.value.autoModelHidden(settings, originalRun.modelSelection));
+        let nextRun = modelHidden ? withoutAutoDecision(projection, originalRun) : originalRun;
         // Buffered notifications and linked seats belong to their original provider.
         const staysOnAccount =
           storedMessage === undefined ||
@@ -5132,6 +5158,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // Both ordinary starts and repo-cap admissions reach this point under the thread lock.
         const accountChecked =
           !wake &&
+          !modelHidden &&
           Option.isSome(accountRouting) &&
           (threadLimited ? settings.autoResumeLimitedThreads : switching && !staysOnAccount);
         if (accountChecked) {
@@ -5168,10 +5195,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // RepoCapWakeQueue owns its own retry and its slot. Ordinary queues have no such wake.
           if (route.queueBlocked) return yield* quotaWait;
           if (route.failover?.reason === "usageLimit") {
-            const { autoRoute: _superseded, ...run } = originalRun;
             nextRun = {
-              ...run,
-              ...(originalAuto ? pendingAutoRoute(projection, originalRun) : {}),
+              ...(originalAuto ? withoutAutoDecision(projection, originalRun) : originalRun),
               ...(route.failover.crossProviderFrom === undefined
                 ? {}
                 : { crossProviderFailoverFrom: route.failover.crossProviderFrom }),
@@ -5182,7 +5207,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         // A fresh route accounts for later successes and model-specific limits. An old
         // error on the destination thread cannot tell whether that account recovered.
-        if (!wake && threadLimited && !accountChecked)
+        if (!wake && !modelHidden && threadLimited && !accountChecked)
           return settings.autoResumeLimitedThreads ? yield* quotaWait : undefined;
         const launched = withPendingWorkspacePreparation(
           projection.runs,
@@ -5213,8 +5238,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage)
           : originalAuto;
         const bufferedWake = isBufferedWake(projection, queuedRun);
-        // A queued edit or a change of owner can invalidate an earlier decision. Keep
-        // the message intact. No registry lookup or provider call belongs in this lock.
+        // A queued edit, a change of owner or a hidden model can invalidate an earlier decision.
+        // Keep the message intact. No provider call belongs in this lock.
         // A wake's turn is already under way on its account, so there is nothing to route.
         if (
           queuedKeepAuto &&

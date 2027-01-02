@@ -908,6 +908,8 @@ export const CHATGPT_USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceed
 export const CHATGPT_APP_CAP_CODE = "chatgpt_app_cap";
 /** CodeShip stopped an Auto turn itself, on a limit it already knew, without asking the provider. */
 export const AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE = "auto_account_usage_limited";
+/** The user hid the model after Auto chose it and before the turn started. */
+export const AUTO_MODEL_HIDDEN_FAILURE_CODE = "auto_model_hidden";
 /**
  * Short cooldown after an OAuth token-refresh failure during session open (timeout or exchange
  * error) so consecutive launches fail over instead of repeating the outage without signing out.

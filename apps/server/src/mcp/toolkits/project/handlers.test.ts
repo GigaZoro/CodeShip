@@ -854,8 +854,14 @@ it.effect(
       const codexWithHidden: ServerProvider = {
         ...codexWithEffort,
         models: [
-          ...codexWithEffort.models,
-          { slug: "custom-terra", name: "Custom Terra", isCustom: true, capabilities: null },
+          ...codexWithEffort.models.map((model) => ({ ...model, aliases: ["short"] })),
+          {
+            slug: "custom-terra",
+            name: "Custom Terra",
+            aliases: ["mine"],
+            isCustom: true,
+            capabilities: null,
+          },
         ],
       };
       const { projectId, dependencies } = clientLaunchHarness({
@@ -894,6 +900,31 @@ it.effect(
       expect(hiddenResult).toMatchObject({ code: "model_unavailable" });
       expect((hiddenResult as { message?: string }).message).toContain("Settings");
       expect(launched).toHaveLength(0);
+
+      const launchByName = (model: string) =>
+        toolkit
+          .handle("t3_thread_launch", {
+            title: "Remote delegate named by alias",
+            projectId,
+            message: "Run by alias",
+            modelSelection: { instanceId: codexId, model },
+            delegatedFrom: laptopParent,
+            clientRequestId: `ab22246-remote-alias-${model}`,
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((result) => result.at(-1)?.result),
+            Effect.provide(dependencies),
+          );
+      for (const alias of ["short", "SHORT"]) {
+        expect(yield* launchByName(alias)).toMatchObject({ code: "model_unavailable" });
+      }
+      expect(launched).toHaveLength(0);
+      expect(yield* launchByName("mine")).toMatchObject({
+        modelSelection: { instanceId: codexId },
+      });
+      expect(launched.splice(0)).toHaveLength(1);
 
       // Custom models remain eligible on destination even when listed in hiddenModels.
       const customResult = yield* toolkit

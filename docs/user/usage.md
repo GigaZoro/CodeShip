@@ -270,7 +270,8 @@ means the provider did not supply enough current information to measure all its 
 Built-in models you hide under **Settings → Providers & models → Available models** are
 also excluded from Auto routing, usage-limit failovers, and new delegation targets (custom
 models stay eligible). If every eligible model is hidden, Auto waits and explains that in
-its status message instead of picking a hidden model.
+its status message instead of picking a hidden model. If you hide the model Auto chose for a
+queued message, that message pauses when its turn comes; press **Resume** and Auto chooses again.
 
 The low-balance warning at 10% still lets you use your subscription. In the last 24 hours
 before a weekly reset, Auto and account switching favor eligible work on that allowance,

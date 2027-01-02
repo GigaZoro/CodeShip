@@ -3930,6 +3930,21 @@ it.effect(
       if (expiredResult.kind === "unavailable") {
         expect(expiredResult.hiddenModelsBlocked).toBeUndefined();
       }
+      // With its models hidden too, showing them would not help: the login still cannot run.
+      const allHidden = {
+        [codexHiddenId]: {
+          hiddenModels: expiredCodex.models.map(({ slug }) => slug),
+          modelOrder: [],
+        },
+      };
+      const hiddenModelsBlockedFor = (account: ServerProvider) =>
+        runWith([account], allHidden).pipe(
+          Effect.map((result) =>
+            result.kind === "unavailable" ? (result.hiddenModelsBlocked ?? false) : result.kind,
+          ),
+        );
+      expect(yield* hiddenModelsBlockedFor(expiredCodex)).toBe(false);
+      expect(yield* hiddenModelsBlockedFor(codexHidden)).toBe(true);
 
       // F5b: A workspace-funded account whose only models are hidden (and therefore unprobed) MUST report hiddenModelsBlocked.
       const workspaceOnlyHidden: ServerProvider = {

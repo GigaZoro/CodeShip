@@ -250,6 +250,7 @@ describe("autoQuotaCapacities", () => {
     const verify = (
       registry: Parameters<typeof verifyInitializedAutoRoute>[0]["registry"],
       online = true,
+      hiddenModels: ReadonlyArray<string> = [],
     ) =>
       verifyInitializedAutoRoute({
         projectId,
@@ -261,7 +262,15 @@ describe("autoQuotaCapacities", () => {
         accounts: {
           quotaCandidateContext: (request) => {
             expect(request.cwd).toBe("/selected/worktree");
-            return Effect.succeed(candidates);
+            return Effect.succeed({
+              ...candidates,
+              settings: {
+                ...candidates.settings,
+                providerModelPreferences: {
+                  [account.instanceId]: { hiddenModels: [...hiddenModels], modelOrder: [] },
+                },
+              },
+            });
           },
         },
       }).pipe(Effect.provideService(NetworkProbe, Effect.succeed(online)));
@@ -293,6 +302,41 @@ describe("autoQuotaCapacities", () => {
         const { usageLimits: _unidentified, ...withoutLoginEvidence } = account;
         expect(yield* evaluate(withoutLoginEvidence, "included")).toBe(false);
         expect(yield* evaluate(null, "included")).toBe(false);
+      }),
+  );
+
+  effectIt.effect(
+    "refuses a model hidden after Auto chose it without asking the provider about it (AB#22246)",
+    () =>
+      Effect.gen(function* () {
+        const { verify } = workspaceFundedStart();
+        const asked: string[] = [];
+        const check = (hiddenModels: ReadonlyArray<string>) =>
+          verify(
+            {
+              confirmAutoCredentialOwner: () =>
+                Effect.sync(() => {
+                  asked.push("owner");
+                  return true;
+                }),
+              observeAutoStartFunding: () =>
+                Effect.sync(() => {
+                  asked.push("funding");
+                  return "included" as const;
+                }),
+            },
+            true,
+            hiddenModels,
+          );
+        const refused = yield* Effect.flip(check(["beta"]));
+        expect(refused).toMatchObject({
+          _tag: "AutoQuotaFundingUnverified",
+          message: expect.stringContaining("hidden in Settings"),
+          failure: { class: "validation_error", code: "auto_model_hidden", retryable: true },
+        });
+        expect(asked).toEqual([]);
+        yield* check(["alpha"]);
+        expect(asked).toEqual(["owner", "funding"]);
       }),
   );
 
@@ -921,6 +965,22 @@ describe("autoQuotaCapacities", () => {
     ]);
     expect(accounts[0]?.routes.every(({ recovery }) => recovery.kind === "measured")).toBe(true);
     expect(earliestAutoQuotaRecovery(accounts)).toMatchObject({ atMs: nowMs + minutes(40) });
+
+    const hiddenOnFirst = autoQuotaCapacities({
+      ...input,
+      settings: {
+        ...input.settings,
+        providerModelPreferences: {
+          [first.instanceId]: { hiddenModels: ["alpha"], modelOrder: [] },
+        },
+      },
+    });
+    expect(hiddenOnFirst.flatMap(({ routes }) => routes)).toMatchObject([
+      {
+        selection: { instanceId: alias.instanceId },
+        recovery: { kind: "measured", atMs: nowMs + minutes(40) },
+      },
+    ]);
   });
 
   it.each([false, true])(

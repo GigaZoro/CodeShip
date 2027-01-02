@@ -1970,6 +1970,18 @@ function planIncludesModel(provider: ServerProvider): (slug: string) => boolean 
 export const listedModel = (provider: ServerProvider | undefined, slug: string) =>
   (provider && modelsBySlug(provider.models).get(slug)) ?? { slug };
 
+/** Whether Settings hides the model a chat was saved on, also under an older name for it. */
+const savedModelHidden = (
+  settings: Pick<ServerSettingsValue, "providerModelPreferences">,
+  provider: ServerProvider | undefined,
+  { instanceId, model }: ModelSelection,
+) =>
+  isModelHiddenForProvider(
+    settings,
+    instanceId,
+    listedModel(provider, provider ? canonicalModel(provider, model) : model),
+  );
+
 const modelFamily = (provider: ServerProvider, slug: string) =>
   quotaAwareAutoModelVersion(listedModel(provider, slug))?.family;
 
@@ -2946,29 +2958,30 @@ function startedThreadWait(
   return own === null ? null : waitForRoom(own.driver, own.accounts);
 }
 
-/** Delegation can use any account of the provider that can run in the project. */
+/** Delegation can use any account of the provider that can run in the project. Auto never picks a
+ * hidden model, so a pool only hidden models draw on neither opens the account nor closes it. */
 function delegateWait(
   input: AccountRoutingContext & { readonly projectId: ProjectId },
   driver: ProviderDriverKind,
 ): UsageWait | null {
   return waitForRoom(
     driver,
-    input.providers.flatMap((provider) =>
-      provider.driver === driver &&
-      !isPayPerUseAccount(provider) &&
-      canAccountRun(provider, input.settings, input.projectId, { background: true }) &&
-      (provider.models.length === 0 ||
-        provider.models.some(
-          (model) => !isModelHiddenForProvider(input.settings, provider.instanceId, model),
-        ))
+    input.providers.flatMap((provider) => {
+      const models = provider.models.filter(
+        (model) => !isModelHiddenForProvider(input.settings, provider.instanceId, model),
+      );
+      return provider.driver === driver &&
+        !isPayPerUseAccount(provider) &&
+        canAccountRun(provider, input.settings, input.projectId, { background: true }) &&
+        (provider.models.length === 0 || models.length > 0)
         ? [
             {
               instanceId: provider.instanceId,
-              end: accountLimitEnd(provider, input),
+              end: accountLimitEnd({ ...provider, models }, input),
             },
           ]
-        : [],
-    ),
+        : [];
+    }),
   );
 }
 
@@ -3561,6 +3574,14 @@ export class AccountRouting extends Context.Service<
     ) => Effect.Effect<
       (AccountRoutingContext & McpSignIns & { readonly settings: ServerSettingsValue }) | null
     >;
+    /**
+     * Whether Settings now hides the model Auto chose for a message that has yet to start. It reads
+     * only the cached catalog, so queue admission can ask it under the thread lock.
+     */
+    readonly autoModelHidden: (
+      settings: ServerSettingsValue,
+      selection: ModelSelection,
+    ) => Effect.Effect<boolean>;
     /**
      * Proves the workspace funding that queued work behind a usage limit could move on, and says
      * whether any account answered. It can start providers, so call it before taking the lock.
@@ -5256,15 +5277,12 @@ export const layer = Layer.effect(
               ? { route, accepted: acceptsRecovery?.(launch, own.instanceId, model) ?? true }
               : null;
           });
-          const isSavedHidden = (provider: ServerProvider) =>
-            isModelHiddenForProvider(
-              settings,
-              provider.instanceId,
-              listedModel(provider, canonicalModel(provider, saved.model)),
-            );
           const proven = unproven !== true;
           const listsSaved =
-            owner !== undefined && proven && !droppedModel(owner, saved) && !isSavedHidden(owner);
+            owner !== undefined &&
+            proven &&
+            !droppedModel(owner, saved) &&
+            !savedModelHidden(settings, owner, saved);
           const kept = listsSaved ? yield* staysOn(owner, saved.model) : null;
           if (kept?.accepted) return kept.route;
           const routingConstraints =
@@ -5295,7 +5313,8 @@ export const layer = Layer.effect(
             canAccountRun(provider, settings, input.projectId, { background });
           const read = canRun(owner, isBackgroundContext(input)) ? yield* inFolder(owner) : owner;
           const own = read ?? owner;
-          const keepsSaved = proven && !droppedModel(own, saved) && !isSavedHidden(own);
+          const keepsSaved =
+            proven && !droppedModel(own, saved) && !savedModelHidden(settings, own, saved);
           const ownModel = keepsSaved ? saved.model : continuationProfile(own, saved, ask)?.slug;
           const stays =
             listsSaved && own === owner
@@ -5526,6 +5545,14 @@ export const layer = Layer.effect(
             ),
           ),
       ),
+      autoModelHidden: Effect.fn("AccountRouting.autoModelHidden")(function* (settings, selection) {
+        const providers = yield* providerRegistry.getProviders;
+        return savedModelHidden(
+          settings,
+          providers.find((provider) => provider.instanceId === selection.instanceId),
+          selection,
+        );
+      }),
       proveQueuedFunding: Effect.fn("AccountRouting.proveQueuedFunding")(
         function* (threadId) {
           const settings = yield* serverSettings.getSettings;

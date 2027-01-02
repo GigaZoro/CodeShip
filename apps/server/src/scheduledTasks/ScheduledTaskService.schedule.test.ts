@@ -4484,6 +4484,10 @@ it.effect.each([
     name: "AB#22246 preserves and readmits a one-time task when all models are hidden",
     scenario: "hidden_once",
   },
+  { name: "AB#22246 readmits after an early Run now", scenario: "hidden_after_manual" },
+  { name: "AB#22246 readmits past a refused Run now", scenario: "manual_while_hidden" },
+  { name: "AB#22246 readmits if shown mid-check", scenario: "shown_during_check" },
+  { name: "AB#22246 readmits if shown mid-launch", scenario: "shown_during_launch" },
   { name: "AB#12057 checks the bound owner", scenario: "bound" },
   { name: "keeps the assignment of a bound research thread", scenario: "research" },
   { name: "AB#21592 checks a waiting task without starting a provider", scenario: "recheck" },
@@ -4992,6 +4996,136 @@ it.effect.each([
           ]);
           expect(yield* Ref.get(pickedRoutes)).toMatchObject([
             { instanceId: claudeB, model: "claude-opus-5-5" },
+          ]);
+          return;
+        }
+
+        if (scenario === "hidden_after_manual" || scenario === "manual_while_hidden") {
+          yield* Ref.set(providersRef, [makeClaude(claudeB)]);
+          const settingsSvc = yield* ServerSettings.ServerSettingsService;
+          const hide = (hiddenModels: ReadonlyArray<string>) =>
+            settingsSvc.updateSettings({
+              providerModelPreferences: {
+                [claudeB]: { hiddenModels: [...hiddenModels], modelOrder: [] },
+              },
+            });
+          const { task } = yield* service.upsert(
+            yield* historyTask("One-time Auto that is also run by hand", {
+              schedule: { type: "once", runAt: "2026-11-10T12:10:00.000Z" },
+              modelSelection: autoSelection,
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const outcomes = service
+            .listRuns({ id: task.id })
+            .pipe(
+              Effect.map(({ runs }) =>
+                runs.map(({ trigger, outcome }) => `${trigger} ${outcome}`).toReversed(),
+              ),
+            );
+          const runs: Array<string> = [];
+          yield* TestClock.adjust("1 minute");
+          if (scenario === "hidden_after_manual") {
+            yield* service.runNow({ id: task.id });
+            runs.push("manual succeeded");
+          }
+          yield* hide(["claude-opus-5-5"]);
+          runs.push("scheduled skipped");
+          const waiting = yield* waitRuns(task.id, runs.length);
+          yield* TestClock.adjust("9 minutes");
+          yield* Fiber.join(waiting);
+          if (scenario === "manual_while_hidden") {
+            yield* TestClock.adjust("1 minute");
+            yield* service.runNow({ id: task.id });
+            runs.push("manual skipped");
+          }
+          expect(yield* outcomes).toEqual(runs);
+
+          yield* hide([]);
+          runs.push("scheduled succeeded");
+          const readmitted = yield* waitRuns(task.id, runs.length);
+          yield* TestClock.adjust("1 minute");
+          yield* Fiber.join(readmitted);
+          // The occurrence ran, so later changes never start it again.
+          yield* hide(["claude-sonnet-5-5"]);
+          yield* PubSub.publish(snapshots, [makeClaude(claudeA), makeClaude(claudeB)]);
+          yield* TestClock.adjust("2 minutes");
+          expect(yield* outcomes).toEqual(runs);
+          return;
+        }
+
+        if (scenario === "shown_during_check" || scenario === "shown_during_launch") {
+          const terra = "gpt-6.1-terra";
+          const opus = "claude-opus-5-5";
+          yield* Ref.set(providersRef, [makeClaude(claudeB), makeCodex(codex, terra)]);
+          const settingsSvc = yield* ServerSettings.ServerSettingsService;
+          const hide = (hidden: {
+            readonly claude: ReadonlyArray<string>;
+            readonly codex: ReadonlyArray<string>;
+          }) =>
+            settingsSvc.updateSettings({
+              providerModelPreferences: {
+                [claudeB]: { hiddenModels: [...hidden.claude], modelOrder: [] },
+                [codex]: { hiddenModels: [...hidden.codex], modelOrder: [] },
+              },
+            });
+          const onceWithout = Effect.fn(function* (
+            name: string,
+            runAt: string,
+            excludeVendorFamily: "anthropic" | "openai",
+          ) {
+            const { task } = yield* service.upsert(
+              yield* historyTask(name, {
+                schedule: { type: "once", runAt },
+                modelSelection: autoSelection,
+                routingConstraints: { capabilityTier: "standard", excludeVendorFamily },
+              }),
+              ScheduledTaskService.CHANGED_IN_APP,
+            );
+            return task;
+          });
+          yield* hide({ claude: [], codex: [terra] });
+          // Its readmission shows that the scheduler is done with the settings change.
+          const marker = yield* onceWithout("Marker", "2026-11-10T12:05:00.000Z", "anthropic");
+          const task = yield* onceWithout("Raced", "2026-11-10T12:10:00.000Z", "openai");
+          const markerWaits = yield* waitRuns(marker.id, 1);
+          yield* TestClock.adjust("5 minutes");
+          yield* Fiber.join(markerWaits);
+
+          const showAll = hide({ claude: [], codex: [] }).pipe(
+            Effect.andThen(
+              service.subscribeList().pipe(
+                Stream.filter(({ tasks }) =>
+                  tasks.some(({ id, nextRunAt }) => id === marker.id && nextRunAt !== null),
+                ),
+                Stream.runHead,
+              ),
+            ),
+          );
+          const routing = yield* AutoQuotaRouting;
+          const { availability, select } = routing;
+          using checks = vi.spyOn(routing, "availability");
+          using launches = vi.spyOn(routing, "select");
+          if (scenario === "shown_during_check") {
+            yield* hide({ claude: [opus], codex: [terra] });
+            checks.mockImplementationOnce((request) =>
+              availability(request).pipe(Effect.tap(() => Effect.orDie(showAll))),
+            );
+          } else {
+            launches.mockImplementationOnce((request) =>
+              Effect.orDie(hide({ claude: [opus], codex: [terra] })).pipe(
+                Effect.andThen(select(request)),
+                Effect.tapError(() => Effect.orDie(showAll)),
+              ),
+            );
+          }
+          const readmitted = yield* waitRuns(task.id, 2);
+          yield* TestClock.adjust("5 minutes");
+          yield* TestClock.adjust("1 minute");
+          yield* Fiber.join(readmitted);
+          expect((yield* service.listRuns({ id: task.id })).runs).toMatchObject([
+            { trigger: "scheduled", outcome: "succeeded" },
+            { trigger: "scheduled", outcome: "skipped", skipReason: "auto_route_unavailable" },
           ]);
           return;
         }

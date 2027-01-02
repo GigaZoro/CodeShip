@@ -292,6 +292,7 @@ function curatedCauseMessages(cause: unknown): {
       if (typeof cause !== "object") break;
       const tag = (cause as Record<string, unknown>)._tag;
       switch (tag) {
+        case "AutoQuotaFundingUnverified":
         case "ProviderAdapterOpenSessionError": {
           const failure = (cause as Record<string, unknown>).failure;
           if (isProviderFailure(failure))

@@ -76,6 +76,7 @@ import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import {
   advertisedSlug,
+  findAdvertisedModel,
   providerOptionDescriptors,
   refuseAgentModePick,
   resolveRuntimeMode,
@@ -844,7 +845,7 @@ const launchThread =
             isModelHiddenForProvider(
               rawSettings,
               validated.instanceId,
-              provider?.models.find((candidate) => candidate.slug === validated.model) ?? {
+              (provider && findAdvertisedModel(provider, validated.model)) ?? {
                 slug: validated.model,
               },
             )

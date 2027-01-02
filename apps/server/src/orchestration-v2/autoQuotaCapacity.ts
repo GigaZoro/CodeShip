@@ -272,7 +272,9 @@ function allowanceEvidence(
   const compatible = members.filter((peer) => {
     if (peer.usageLimits?.plan !== provider.usageLimits?.plan) return false;
     if (counts(peer)) return true;
-    const admission = automaticAccountEligibility(peer, { ...input, model });
+    // Hiding a model on one account stops Auto starting it there; what that account saw of the
+    // allowance they share still holds for the others.
+    const admission = automaticAccountEligibility(peer, { ...input, model, allowHidden: true });
     return admission.kind === "eligible" || admission.kind === "usage_limited";
   });
   return {

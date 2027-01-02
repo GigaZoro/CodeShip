@@ -9471,6 +9471,62 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       );
     });
 
+    it.each([
+      { pool: "free", usedPercent: 0 },
+      { pool: "used up until an earlier reset", usedPercent: 100 },
+    ])(
+      "waits for the pool of a visible model while the pool of the hidden one is $pool (AB#22246)",
+      ({ usedPercent }) => {
+        const geminiReset = "2026-11-03T15:00:00.000Z";
+        const thirdPartyReset = "2026-11-03T13:00:00.000Z";
+        const account = planAccount(antigravityId, {
+          driver: antigravity,
+          models: listed("gemini-4-neon", "claude-opus-5-5"),
+          usageLimits: {
+            checkedAt: healthyReading.checkedAt,
+            source: "antigravity-acp",
+            windows: [
+              {
+                id: "gemini-weekly",
+                kind: "weekly",
+                scope: "gemini-default",
+                label: "Gemini · Weekly",
+                usedPercent: 100,
+                resetsAt: geminiReset,
+                windowDurationMins: 10_080,
+              },
+              {
+                id: "3p-weekly",
+                kind: "weekly",
+                scope: "third-party",
+                label: "Claude & GPT · Weekly",
+                usedPercent,
+                resetsAt: thirdPartyReset,
+                windowDurationMins: 10_080,
+              },
+            ],
+          },
+        });
+        const base = {
+          ...chat([account], "gemini-4-neon"),
+          selection: null,
+          delegates: [antigravity],
+        };
+        const blockWith = (hiddenModels: ReadonlyArray<string>) =>
+          usageBlock({
+            ...base,
+            settings: {
+              ...base.settings,
+              providerModelPreferences: {
+                [antigravityId]: { hiddenModels: [...hiddenModels], modelOrder: [] },
+              },
+            },
+          })?.until;
+        assert.equal(blockWith([]), usedPercent === 0 ? undefined : thirdPartyReset);
+        assert.equal(blockWith(["claude-opus-5-5"]), geminiReset);
+      },
+    );
+
     describe("an Antigravity account whose default is an orchestrator model", () => {
       const spareId = ProviderInstanceId.make("antigravity_spare");
       const byDefault = (slug: string, name = slug) => ({
