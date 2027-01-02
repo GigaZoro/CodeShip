@@ -81,6 +81,15 @@ const killGroup = (group: { readonly pid: number; readonly owned: () => boolean 
 // with 97 before starting anything if it does not.
 const groupLeaderGuard = `pgid="$(ps -o pgid= -p $$ 2>&1 | tr -d ' ')"; [ "$pgid" = "$$" ] || { echo "ungrouped:$pgid"; exit 97; }; echo grouped; `;
 
+// macOS signals a group's members one by one, newest first: a shell on a bare `wait` can see its
+// child die and end before its own signal. This waits on for it, or until the shell's parent is gone.
+const WAIT_FOR_SIGNAL = "while wait && kill -0 $PPID; do :; done";
+
+// On SIGTERM it starts a process that ignores it and exits, so no member seen before the signal is
+// left. Only a SIGKILL to the group ends that process, which keeps the output open. The trap is set
+// after the fork: a child forked with it can swallow the signal before it execs.
+const LEAVES_A_PROCESS_ON_SIGTERM = `sleep 600 & trap '(trap "" TERM; sleep 600) & exit 0' TERM; echo ready; ${WAIT_FOR_SIGNAL}`;
+
 // Yields the group, or a description of why this shell cannot be used as one. With `hold`, a FIFO
 // hold keeps its number, as a T3 server that crashed leaves it. A `gated` one waits for `resume`
 // before its launch starts, so it leads its group before it opens its FIFO.
@@ -228,10 +237,9 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
       Effect.provide(layerNodeServices),
     );
 
-  // The leader waits on: one that ends with its `sleep` can exit before the signal reaches it too.
   it.live.each([
-    ["SIGTERM", "sleep 600 & while wait; do :; done"],
-    ["SIGKILL", "trap '' TERM; sleep 600 & while wait; do :; done"],
+    ["SIGTERM", `sleep 600 & ${WAIT_FOR_SIGNAL}`],
+    ["SIGKILL", `trap '' TERM; sleep 600 & ${WAIT_FOR_SIGNAL}`],
   ] as const)(
     "stops with %s an OpenCode server group left by a server that died, and no group after it",
     ([signal, script]) =>
@@ -270,13 +278,7 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
       yield* fs.makeDirectory(directory);
       const holder = path.join(directory, "server.hold");
       yield* Effect.addFinalizer(() => Effect.sync(() => releaseFifoHolder(holder)));
-      // On SIGTERM it starts a process that ignores it and exits, so no member seen before the
-      // signal is left. Only a SIGKILL to the group ends that process, which keeps the output open.
-      const orphan = yield* spawnGroup(
-        SERVE_ARGS,
-        `trap '(trap "" TERM; sleep 600) & exit 0' TERM; echo ready; sleep 600 & while wait; do :; done`,
-        { fifo: holder },
-      );
+      const orphan = yield* spawnGroup(SERVE_ARGS, LEAVES_A_PROCESS_ON_SIGTERM, { fifo: holder });
       yield* orphan.printed;
       yield* recordFromDeadServer(stateDir, orphan, holder);
 
@@ -315,11 +317,7 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
         );
         if (holder === undefined) return yield* Effect.die("the ledger made no holder FIFO");
         yield* Effect.addFinalizer(() => Effect.sync(() => releaseFifoHolder(holder.fifo)));
-        const orphan = yield* spawnGroup(
-          SERVE_ARGS,
-          `trap '(trap "" TERM; sleep 600) & exit 0' TERM; echo ready; sleep 600 & while wait; do :; done`,
-          holder,
-        );
+        const orphan = yield* spawnGroup(SERVE_ARGS, LEAVES_A_PROCESS_ON_SIGTERM, holder);
         yield* orphan.printed;
         yield* killGroup(previousServer);
         yield* previousServer.exited;
@@ -408,13 +406,7 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
         const removing = yield* Deferred.make<void>();
         const running = yield* Deferred.make<void>();
         const launching = yield* Deferred.await(removing).pipe(
-          Effect.andThen(
-            spawnGroup(
-              SERVE_ARGS,
-              `trap '(trap "" TERM; sleep 600) & exit 0' TERM; echo ready; sleep 600 & while wait; do :; done`,
-              holder,
-            ),
-          ),
+          Effect.andThen(spawnGroup(SERVE_ARGS, LEAVES_A_PROCESS_ON_SIGTERM, holder)),
           Effect.tap((orphan) => orphan.printed),
           Effect.tap(() => Deferred.succeed(running, undefined)),
           Effect.forkScoped,
