@@ -1251,6 +1251,16 @@ it.layer(layerTest, perTest)("a command run apart from its agent", (it) => {
         }),
     });
 
+    const endOf = Effect.fn("endOf")(function* (command: string, agentScope: AgentScopeShape) {
+      const chat = yield* liveChat("login-session");
+      const started = yield* withServer((runner) =>
+        runner
+          .run(callerOf(chat.threadId), keyed({ command }))
+          .pipe(Effect.tap(() => nextWake(chat.threadId))),
+      ).pipe(Effect.provideService(AgentScope, agentScope));
+      return yield* taskOf(chat.threadId, started.taskId);
+    });
+
     it.effect.each([
       ["a failed account lookup", "ended", LOOKUP, "interrupted", "uv_os_get_passwd"],
       ["a success", "ended", "echo built", "completed", "built"],
@@ -1258,22 +1268,46 @@ it.layer(layerTest, perTest)("a command run apart from its agent", (it) => {
       ["a lookup in a live session", "live", LOOKUP, "completed", "No output."],
     ] as const)("reports %s", ([, session, command, status, output]) =>
       Effect.gen(function* () {
-        const chat = yield* liveChat("login-session");
         const agentScope = yield* AgentScope;
-        const started = yield* withServer((runner) =>
-          runner
-            .run(callerOf(chat.threadId), keyed({ command }))
-            .pipe(Effect.tap(() => nextWake(chat.threadId))),
-        ).pipe(
-          Effect.provideService(
-            AgentScope,
-            session === "live" ? agentScope : inEndedSession(agentScope),
-          ),
+        const task = yield* endOf(
+          command,
+          session === "live" ? agentScope : inEndedSession(agentScope),
         );
-        const task = yield* taskOf(chat.threadId, started.taskId);
         assert.equal(task?.status, status, task?.result ?? "");
         assert.include(task?.result ?? "", output);
         assert.equal(task?.result?.includes(SESSION_ENDED), status === "interrupted");
+      }),
+    );
+
+    it.effect("keeps the exit code when the note about the session cannot be written", () =>
+      Effect.gen(function* () {
+        const ended = inEndedSession(yield* AgentScope);
+        const task = yield* endOf("exit 3", {
+          ...ended,
+          wrap: (input) => {
+            const pidFile = input.args.find((arg) => NodePath.basename(arg) === "pid") ?? "";
+            NodeFS.symlinkSync(
+              "/nonexistent/note",
+              NodePath.join(NodePath.dirname(pidFile), "session-ended"),
+            );
+            return ended.wrap(input);
+          },
+        });
+        assert.equal(task?.status, "failed", task?.result ?? "");
+        assert.include(task?.result ?? "", "Exited with code 3");
+      }),
+    );
+
+    it.effect("names the ended session whatever Perl settings the command has", () =>
+      Effect.gen(function* () {
+        const task = yield* endOf("exit 3", inEndedSession(yield* AgentScope)).pipe(
+          Effect.provideService(HostProcess.Environment, {
+            ...process.env,
+            PERL5OPT: "-Mno_such_module",
+          }),
+        );
+        assert.equal(task?.status, "interrupted", task?.result ?? "");
+        assert.include(task?.result ?? "", SESSION_ENDED);
       }),
     );
 

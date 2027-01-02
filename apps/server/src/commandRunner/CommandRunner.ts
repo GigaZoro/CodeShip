@@ -246,12 +246,14 @@ const POSIX_WRAPPER = [
   "code=$?",
   // When a macOS login session ends, launchctl answers 153 in what still runs of it. That is also its
   // general error, so it is asked twice, and within a limit, since the exit status waits for it.
+  // Without the command's environment, whose PERL5OPT could stop perl first.
   "session_ended() {",
-  "  /usr/bin/perl -e 'alarm shift; exec @ARGV' 5 /bin/launchctl managername >/dev/null 2>&1",
+  "  /usr/bin/env -i /usr/bin/perl -e 'alarm shift; exec @ARGV' 5 /bin/launchctl managername >/dev/null 2>&1",
   '  [ "$?" -eq 153 ]',
   "}",
   'if [ "$code" -ne 0 ] && [ -x /bin/launchctl ] && session_ended && session_ended; then',
-  `  : >"\${3%/*}/${SESSION_ENDED_FILE}"`,
+  // Not `:`, a special builtin: sh exits when its redirection fails, before the exit status is written.
+  `  true >"\${3%/*}/${SESSION_ENDED_FILE}"`,
   "fi",
   'printf "%s\\n" "$code" >"$2.tmp" && mv -f "$2.tmp" "$2"',
 ].join("\n");
@@ -1806,7 +1808,7 @@ const make = Effect.gen(function* () {
 
   /** Whether its login session's end may be why it failed; a declared assertion proved its own reason. */
   const failedInEndedSession = (row: CommandRunRow) =>
-    row.status !== "exited" || row.assertion_outcome === "matched"
+    row.status !== "exited" || row.exit_code === 0 || row.assertion_outcome === "matched"
       ? Effect.succeed(false)
       : fs.exists(path.join(row.directory, SESSION_ENDED_FILE)).pipe(
           Effect.catch((cause) =>
