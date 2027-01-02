@@ -232,7 +232,7 @@ describe("the PC decides whether these run", () => {
   });
 
   it("one that joins an order nobody meant it for", () => {
-    const stored = { order: [VPS, VPS2, MAC], witness: null };
+    const stored = { order: [VPS, VPS2, MAC] };
     const roster = (here: EnvironmentId) =>
       claimRoster({ here, linked: FLEET.filter((id) => id !== here), stored, excluded: [MAC2] });
     // Linked but not in the order, it may run the task and has no vote.
@@ -266,7 +266,7 @@ describe("claimRoster", () => {
     const roster = claimRoster({
       here: MAC,
       linked: [VPS, PC],
-      stored: { order: [VPS, PC, MAC], witness: VPS },
+      stored: { order: [VPS, PC, MAC], witnessEnvironmentId: VPS },
       excluded: [VPS],
     });
     expect(roster).toEqual({
@@ -282,21 +282,34 @@ describe("claimRoster", () => {
     { name: "keeps the witness when only this machine joins", linked: [VPS, PC], witness: VPS },
     { name: "drops it when other machines join too", linked: [VPS, PC, VPS2], witness: null },
   ])("$name", ({ linked, witness }) => {
-    const stored = { order: [VPS, PC], witness: VPS };
+    const stored = { order: [VPS, PC], witnessEnvironmentId: VPS };
     expect(claimRoster({ here: MAC, linked, stored, excluded: [] })).toMatchObject({
       witness,
       joinedOrder: [VPS, PC, MAC, ...linked.filter((id) => id === VPS2)],
     });
   });
 
+  it("counts no witness its order does not name", () => {
+    const stored = { order: [VPS, MAC], witnessEnvironmentId: PC };
+    expect(claimRoster({ here: MAC, linked: [VPS, PC], stored, excluded: [] }).witness).toBeNull();
+  });
+
   it("starts an order no machine has stored from the linked machines", () => {
-    const stored = { order: [], witness: null };
-    expect(claimRoster({ here: VPS, linked: [PC, MAC], stored, excluded: [] })).toEqual({
+    expect(claimRoster({ here: VPS, linked: [PC, MAC], stored: null, excluded: [] })).toEqual({
       order: [MAC, PC, VPS],
       members: [MAC, PC, VPS],
       witness: null,
       joinedOrder: [MAC, PC, VPS],
     });
+  });
+});
+
+it("needs no machine in particular when nothing can run it at all", () => {
+  const stored = { order: [VPS, MAC], witnessEnvironmentId: VPS };
+  const roster = claimRoster({ here: MAC, linked: [VPS], stored, excluded: [VPS, MAC] });
+  expect(claimDependence(roster)).toEqual({
+    cases: 1,
+    machines: [{ environmentId: VPS, runs: false, votes: 2, required: false, decides: 0 }],
   });
 });
 

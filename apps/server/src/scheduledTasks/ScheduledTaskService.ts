@@ -5439,14 +5439,10 @@ export const layer = Layer.effect(
       const linked = yield* peerCheck.linkedEnvironmentIds;
       const roster = yield* sql.withTransaction(
         Effect.gen(function* () {
-          const stored = yield* readMachineOrder(key);
           const roster = claimRoster({
             here: hereEnvironmentId,
             linked,
-            stored: {
-              order: stored?.order ?? [],
-              witness: scheduledTaskMachineOrderWitness(stored),
-            },
+            stored: yield* readMachineOrder(key),
             excluded: sharing.excludedEnvironmentIds,
           });
           if (roster.joinedOrder !== null) {

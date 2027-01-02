@@ -2,7 +2,6 @@ import { AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { PeerLinkName } from "@t3tools/contracts/peerLink";
 import {
-  scheduledTaskMachineOrderWitness,
   scheduledTaskSharedProjectKey,
   type ScheduledTask,
   type ScheduledTaskListResult,
@@ -36,11 +35,10 @@ export const machineDependence = (
     tasks: list.tasks.flatMap((task) => {
       const { shared } = task;
       if (shared?.runOn !== "one") return [];
-      const stored = orders.get(scheduledTaskSharedProjectKey(shared.project));
       const roster = claimRoster({
         here: here.environmentId,
         linked: list.peerLinks?.links.map((link) => link.environmentId) ?? [],
-        stored: { order: stored?.order ?? [], witness: scheduledTaskMachineOrderWitness(stored) },
+        stored: orders.get(scheduledTaskSharedProjectKey(shared.project)),
         excluded: shared.excludedEnvironmentIds,
       });
       const { cases, machines } = claimDependence(roster);

@@ -70,6 +70,7 @@ const report = ScheduleMachines.machineDependence(MAC, [VPS, PC], {
   tasks: [
     task("Doctor", { runOn: "one" }),
     task("Cleanup", { runOn: "one", excludedEnvironmentIds: [VPS.environmentId] }),
+    task("Backup", { runOn: "one", excludedEnvironmentIds: [PC.environmentId] }),
     task("On every machine", {}),
     task("Only here", null),
   ],
@@ -125,7 +126,7 @@ it.layer(services, { buildPerTest: true })("t3 schedule machines", (it) => {
       expect(request.mock.calls).toEqual([["http://127.0.0.1:3773"]]);
       const output = (yield* TestConsole.logLines).join("\n");
       expect(output).toContain(
-        "Tasks that run on one machine at a time: 2. Votes are as MacBook counts them.",
+        "Tasks that run on one machine at a time: 3. Votes are as MacBook counts them.",
       );
       expect(output.slice(output.indexOf("\nDoctor"))).toBe(`
 Doctor
@@ -136,7 +137,13 @@ Doctor
 Cleanup  [paused]
   MacBook  runs it, 1 vote, decides 1 of 4 cases
   PC       runs it, 1 vote, decides 1 of 4 cases
-  VPS      only votes, 2 votes as witness, decides 3 of 4 cases, nothing runs without it`);
+  VPS      only votes, 2 votes as witness, decides 3 of 4 cases, nothing runs without it
+  Left out of this task: VPS
+
+Backup
+  VPS      runs it, 2 votes as witness, decides 2 of 2 cases, nothing runs without it
+  MacBook  runs it, 1 vote, decides 0 of 2 cases
+  Left out of this task: PC`);
 
       yield* run("--json");
       expect(JSON.parse(String((yield* TestConsole.logLines).at(-1)))).toEqual(report);

@@ -51,6 +51,11 @@ const machinesCommand = Command.make("machines", { ...projectLocationFlags, json
           ];
           yield* Console.log(`  ${name.padEnd(width)}  ${facts.join(", ")}`);
         }
+        if (task.excluded.length > 0) {
+          yield* Console.log(
+            `  Left out of this task: ${task.excluded.map(({ name }) => name).join(", ")}`,
+          );
+        }
       }
     }).pipe(reportThreadErrors),
   ),

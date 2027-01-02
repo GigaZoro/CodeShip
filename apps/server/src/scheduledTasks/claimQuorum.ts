@@ -1,5 +1,9 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { defaultScheduledTaskMachineOrder } from "@t3tools/contracts/scheduledTask";
+import {
+  defaultScheduledTaskMachineOrder,
+  type ScheduledTaskProjectMachineOrder,
+  scheduledTaskMachineOrderWitness,
+} from "@t3tools/contracts/scheduledTask";
 
 /** Who may run a one-machine task's occurrences, and who keeps the claims that decide it. */
 export interface ClaimRoster {
@@ -22,22 +26,30 @@ export interface ClaimRoster {
 export const claimRoster = (input: {
   readonly here: EnvironmentId;
   readonly linked: ReadonlyArray<EnvironmentId>;
-  readonly stored: Pick<ClaimRoster, "order" | "witness">;
+  /** The project's stored order; null or undefined: none yet. */
+  readonly stored:
+    | Pick<ScheduledTaskProjectMachineOrder, "order" | "witnessEnvironmentId">
+    | null
+    | undefined;
   readonly excluded: ReadonlyArray<EnvironmentId>;
 }): ClaimRoster & { readonly joinedOrder: ReadonlyArray<EnvironmentId> | null } => {
-  const { here, stored } = input;
+  const { here } = input;
+  const storedOrder = input.stored?.order ?? [];
   const added = defaultScheduledTaskMachineOrder([here, ...input.linked]).filter(
-    (id) => !stored.order.includes(id),
+    (id) => !storedOrder.includes(id),
   );
-  const order = [...stored.order, ...added];
+  const order = [...storedOrder, ...added];
   const joinedOrder = added.includes(here) ? order : null;
   // Other machines appended unasked have not confirmed the witness, and joining can't wait on them.
-  const witness = joinedOrder !== null && added.length > 1 ? null : stored.witness;
+  const witness =
+    joinedOrder !== null && added.length > 1
+      ? null
+      : scheduledTaskMachineOrderWitness(input.stored);
   const excluded = new Set(input.excluded);
   return {
     order: order.filter((id) => !excluded.has(id)),
     // A witness the task excludes keeps no copy and never runs it, but still answers claims.
-    members: (joinedOrder ?? stored.order).filter((id) => !excluded.has(id) || id === witness),
+    members: (joinedOrder ?? storedOrder).filter((id) => !excluded.has(id) || id === witness),
     witness,
     joinedOrder,
   };
@@ -81,7 +93,7 @@ export interface MachineDependence {
   readonly runs: boolean;
   /** 0: it keeps no claims, so it only runs the task. */
   readonly votes: number;
-  /** With this machine off and every other one on, the task cannot run. */
+  /** The task can run with every machine on, and not with only this one off. */
   readonly required: boolean;
   /** In how many of the roster's cases the task runs only while this machine is on. */
   readonly decides: number | null;
@@ -101,6 +113,7 @@ export const claimDependence = (
   const ids = [...new Set([...roster.order, ...roster.members])];
   const votes = claimVotes(roster);
   const runs = new Set(roster.order);
+  const canRun = canRunWith(roster, new Set(ids));
   const counted = ids.length <= MAX_COUNTED_MACHINES;
   // Bit i of a case: machine i is on.
   const runsIn = counted
@@ -114,7 +127,7 @@ export const claimDependence = (
       environmentId,
       runs: runs.has(environmentId),
       votes: votes.get(environmentId) ?? 0,
-      required: !canRunWith(roster, new Set(ids.filter((id) => id !== environmentId))),
+      required: canRun && !canRunWith(roster, new Set(ids.filter((id) => id !== environmentId))),
       decides: counted
         ? runsIn.filter((runsOn, on) => on & (1 << index) && runsOn && !runsIn[on ^ (1 << index)])
             .length
