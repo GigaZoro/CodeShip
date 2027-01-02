@@ -18,7 +18,7 @@ import type { ShellEnvironmentPatch } from "@t3tools/contracts/resourceTelemetry
 import * as HostProcess from "./HostProcess.ts";
 import * as Context from "effect/Context";
 import { routineSpan } from "./observability.ts";
-import { windowsSystem32Path } from "./windowsSystem.ts";
+import { windowsSystem32Path, windowsVariable } from "./windowsSystem.ts";
 const SHELL_ENV_NAME_PATTERN = /^[A-Z0-9_]+$/;
 const WINDOWS_PATH_DELIMITER = ";";
 const POSIX_PATH_DELIMITER = ":";
@@ -1909,9 +1909,8 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
 
   // cmd expands %NAME% even in quotes, but only once. Clear the variable after expansion
   // so the batch file and its descendants do not inherit a copy of the arguments.
-  const comSpec = Object.keys(env).find((key) => key.toUpperCase() === "COMSPEC");
   return {
-    command: (comSpec && env[comSpec]) || windowsSystem32Path(env, "cmd.exe"),
+    command: windowsVariable(env, "ComSpec") ?? windowsSystem32Path(env, "cmd.exe"),
     args: ["/d", "/v:off", "/c", "set", "T3CODE_BATCH=&", "%T3CODE_BATCH%"],
     batchEnv: { T3CODE_BATCH: [resolvedCommand, ...args].map(escapeWindowsShellArg).join(" ") },
   };

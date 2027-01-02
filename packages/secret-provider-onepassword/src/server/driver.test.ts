@@ -13,6 +13,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -38,11 +39,56 @@ type OpResult = {
   readonly delay?: Duration.Input;
 };
 
+type Installed = Readonly<Record<string, { readonly uid?: number; readonly mode?: number }>>;
+
+const INSTALL_PATH = /[\\/]op(?:\.exe)?$/;
+
+// Every path named like op answers from `installed`, so the host's own copy never decides a test.
+const hostWith = (installed: Installed) =>
+  Layer.effect(
+    FileSystem.FileSystem,
+    Effect.map(FileSystem.FileSystem, (fs) => ({
+      ...fs,
+      exists: (path: string) =>
+        INSTALL_PATH.test(path) ? Effect.succeed(path in installed) : fs.exists(path),
+      stat: (path: string) =>
+        INSTALL_PATH.test(path)
+          ? Effect.map(fs.stat("/"), (info) => ({
+              ...info,
+              uid: Option.some(installed[path]?.uid ?? 0),
+              mode: installed[path]?.mode ?? 0o755,
+            }))
+          : fs.stat(path),
+    })),
+  ).pipe(Layer.provide(NodeFileSystem.layer));
+
+const DEFAULT_INSTALL: Installed = {
+  "/usr/local/bin/op": {},
+  "/usr/bin/op": {},
+  "C:\\Program Files\\1Password CLI\\op.exe": {},
+};
+
+// The signature checks are the host's own programs; each test says which copies they accept.
+const isSignatureCheck = (command: ChildProcess.StandardCommand) =>
+  command.command === "/usr/bin/codesign" || "CODESHIP_OP" in (command.options.env ?? {});
+
+// op starts no daemon, which would keep the token, when a folder is where it writes the pid file.
+const isDaemonBlocked = ({ options }: ChildProcess.StandardCommand) =>
+  options.cwd !== undefined &&
+  NodeFS.statSync(
+    NodePath.join(options.cwd, `com.agilebits.op.${process.getuid?.()}`, "op-daemon.pid"),
+    { throwIfNoEntry: false },
+  )?.isDirectory() === true;
+
 function fakeOp(
   answer: (args: ReadonlyArray<string>, command: ChildProcess.StandardCommand) => OpResult,
+  installed: Installed = DEFAULT_INSTALL,
+  isSigned: (binary: string) => boolean = () => true,
 ) {
+  const signatureChecks: Array<ChildProcess.StandardCommand> = [];
   const invocations: Array<ReadonlyArray<string>> = [];
   const commands: Array<ChildProcess.StandardCommand> = [];
+  const daemonBlocked: Array<boolean> = [];
   const spawned = Deferred.makeUnsafe<void>();
   const layer = Layer.mergeAll(
     Layer.succeed(
@@ -51,10 +97,18 @@ function fakeOp(
         Effect.sync(() => {
           if (!ChildProcess.isStandardCommand(command)) throw new Error("Unexpected pipeline");
           const args = command.args.map(String);
-          invocations.push(args);
-          commands.push(command);
-          Deferred.doneUnsafe(spawned, Effect.void);
-          const result = answer(args, command);
+          let result: OpResult;
+          if (isSignatureCheck(command)) {
+            signatureChecks.push(command);
+            const signed = isSigned(String(command.options.env?.CODESHIP_OP ?? args.at(-1)));
+            result = { code: signed ? 0 : 1, stdout: signed ? "accepted" : "refused" };
+          } else {
+            invocations.push(args);
+            commands.push(command);
+            daemonBlocked.push(isDaemonBlocked(command));
+            Deferred.doneUnsafe(spawned, Effect.void);
+            result = answer(args, command);
+          }
           return ChildProcessSpawner.makeHandle({
             pid: ChildProcessSpawner.ProcessId(1),
             exitCode: result.hang
@@ -75,10 +129,34 @@ function fakeOp(
         }),
       ),
     ),
-    NodeFileSystem.layer,
+    hostWith(installed),
     NodeCrypto.layer,
   );
-  return { layer, invocations, commands, spawned };
+  return { layer, invocations, commands, daemonBlocked, signatureChecks, spawned };
+}
+
+// op gets the token and folders of its own, and nothing it wrote there stays.
+function assertOwnFolders(
+  command: ChildProcess.StandardCommand,
+  platform: "darwin" | "win32",
+  token: string,
+) {
+  const directory = command.options.cwd!;
+  assert.deepStrictEqual(command.options.env, {
+    ...(platform === "win32"
+      ? {
+          SystemRoot: "C:\\Windows",
+          USERPROFILE: directory,
+          APPDATA: directory,
+          LOCALAPPDATA: directory,
+          TEMP: directory,
+          TMP: directory,
+        }
+      : { HOME: directory, TMPDIR: directory }),
+    OP_SERVICE_ACCOUNT_TOKEN: token,
+  });
+  assert.equal(command.args[command.args.indexOf("--config") + 1], directory);
+  assert.isFalse(NodeFS.existsSync(directory));
 }
 
 // Answers `op inject` by substituting each `{{ reference }}` in the template file it was handed.
@@ -194,7 +272,7 @@ describe("1Password driver", () => {
         .read(localServiceAccount, ["op://Vault/Item/key"])
         .pipe(Effect.provide(op.layer), Effect.provideService(HostProcess.Environment, env));
       assert.deepStrictEqual(yield* read, ["value"]);
-      assert.deepStrictEqual(op.commands[1]?.options.env, { OP_SERVICE_ACCOUNT_TOKEN: token });
+      assertOwnFolders(op.commands[1]!, "win32", token);
       yield* fs.writeFileString(file, encrypted.slice(0, -2));
       assert.deepStrictEqual(yield* read, [undefined]);
       assert.lengthOf(op.commands, 3);
@@ -348,7 +426,8 @@ describe("1Password driver", () => {
         }
         assert.isFalse(read!.options.extendEnv);
         assert.isFalse(read!.options.shell);
-        assert.deepStrictEqual(read!.options.env, { OP_SERVICE_ACCOUNT_TOKEN: token });
+        assertOwnFolders(read!, platform, token);
+        assert.deepStrictEqual(op.daemonBlocked, [false, platform === "darwin"]);
         assert.include(read!.args, "--cache=false");
         assert.equal(read!.args.at(-1), reference);
         assert.notInclude(JSON.stringify(op.invocations), token);
@@ -388,9 +467,10 @@ describe("1Password driver", () => {
         ]);
         assert.lengthOf(op.commands, 4);
         for (const child of op.commands.slice(1)) {
-          assert.deepStrictEqual(child.options.env, { OP_SERVICE_ACCOUNT_TOKEN: token });
+          assertOwnFolders(child, "darwin", token);
           assert.isFalse(child.options.extendEnv);
         }
+        assert.deepStrictEqual(op.daemonBlocked, [false, true, true, true]);
         assert.notInclude(JSON.stringify(messages), token);
         assert.notInclude(JSON.stringify(messages), "op://");
       }).pipe(
@@ -414,6 +494,125 @@ describe("1Password driver", () => {
       assert.strictEqual(op.commands[0]?.command, "/usr/bin/security");
     }).pipe(Effect.provide(op.layer), Effect.provideService(HostProcess.Platform, "darwin"));
   });
+
+  const home = { darwin: "/Users/person", win32: "C:\\Users\\person", linux: "/home/person" };
+  const onHost =
+    (platform: keyof typeof home) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.provideService(HostProcess.Platform, platform),
+        Effect.provideService(HostProcess.HomeDirectory, home[platform]),
+        Effect.provideService(HostProcess.Environment, {
+          SystemRoot: "C:\\Windows",
+          ProgramFiles: "C:\\Program Files",
+          LOCALAPPDATA: "C:\\Users\\person\\AppData\\Local",
+        }),
+      );
+  const tokenThenValue = (args: ReadonlyArray<string>) =>
+    args.includes("read") ? { stdout: "value" } : { stdout: "ops_test-token" };
+
+  const wingetPackage = "AgileBits.1Password.CLI_Microsoft.Winget.Source_8wekyb3d8bbwe";
+  it.effect.each([
+    ["darwin", "/usr/local/bin/op"],
+    ["darwin", "/opt/homebrew/bin/op"],
+    ["darwin", "/Users/person/.local/bin/op"],
+    ["win32", "C:\\Program Files\\1Password CLI\\op.exe"],
+    ["win32", `C:\\Program Files\\WinGet\\Packages\\${wingetPackage}\\op.exe`],
+    [
+      "win32",
+      `C:\\Users\\person\\AppData\\Local\\Microsoft\\WinGet\\Packages\\${wingetPackage}\\op.exe`,
+    ],
+    ["win32", "C:\\Users\\person\\scoop\\apps\\1password-cli\\current\\op.exe"],
+  ] as const)("finds the 1Password CLI on %s in %s", ([platform, binary]) => {
+    const op = fakeOp(tokenThenValue, { [binary]: {} });
+    return Effect.gen(function* () {
+      assert.deepStrictEqual(yield* driver.read(localServiceAccount, ["op://V/Item/key"]), [
+        "value",
+      ]);
+      assert.equal(op.commands.at(-1)?.command, binary);
+      assert.lengthOf(op.signatureChecks, 1);
+    }).pipe(Effect.provide(op.layer), onHost(platform));
+  });
+
+  // Git Bash, for one, starts programs with the names of these variables in capitals.
+  it.effect.each([
+    "D:\\Programs\\1Password CLI\\op.exe",
+    `D:\\Local\\Microsoft\\WinGet\\Packages\\${wingetPackage}\\op.exe`,
+  ])("finds the 1Password CLI however Windows spells its variables: %s", (binary) => {
+    const op = fakeOp(tokenThenValue, { [binary]: {} });
+    return Effect.gen(function* () {
+      assert.deepStrictEqual(yield* read(localServiceAccount, ["op://V/Item/key"]), ["value"]);
+      const [tokenRead, batch] = op.commands;
+      assert.equal(batch?.command, binary);
+      assert.deepInclude(tokenRead?.options.env, {
+        SystemRoot: "D:\\Windows",
+        LOCALAPPDATA: "D:\\Local",
+      });
+    }).pipe(
+      Effect.provide(op.layer),
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provideService(HostProcess.HomeDirectory, home.win32),
+      Effect.provideService(HostProcess.Environment, {
+        WINDIR: "D:\\Windows",
+        PROGRAMFILES: "D:\\Programs",
+        LocalAppData: "D:\\Local",
+      }),
+    );
+  });
+
+  it.effect("gives the token to the first copy that 1Password signed", () => {
+    const op = fakeOp(
+      tokenThenValue,
+      { "/usr/local/bin/op": {}, "/Users/person/.local/bin/op": {} },
+      (binary) => binary !== "/usr/local/bin/op",
+    );
+    return Effect.gen(function* () {
+      yield* driver.read(localServiceAccount, ["op://V/Item/key"]);
+      assert.deepStrictEqual(
+        op.commands.map(({ command }) => command),
+        ["/usr/bin/security", "/Users/person/.local/bin/op"],
+      );
+      assert.lengthOf(op.signatureChecks, 2);
+    }).pipe(Effect.provide(op.layer), onHost("darwin"));
+  });
+
+  it.effect.each([
+    ["darwin", {}],
+    ["darwin", { "/Users/person/.local/bin/op": {} }],
+    ["win32", {}],
+    ["win32", { "C:\\Users\\person\\scoop\\apps\\1password-cli\\current\\op.exe": {} }],
+  ] as const)("reads no token on %s without a copy that 1Password signed: %j", (host) => {
+    const [platform, installed] = host;
+    const op = fakeOp(tokenThenValue, installed, () => false);
+    const messages: unknown[] = [];
+    const logger = Logger.make(({ message }) => messages.push(message));
+    return Effect.gen(function* () {
+      assert.deepStrictEqual(yield* driver.read(localServiceAccount, ["op://V/Item/key"]), [
+        undefined,
+      ]);
+      assert.isEmpty(op.commands);
+      const logged = JSON.stringify(messages);
+      assert.include(logged, platform === "darwin" ? "~/.local/bin/op" : "%USERPROFILE%");
+      assert.notInclude(logged, "person");
+      assert.notInclude(logged, "op://");
+    }).pipe(
+      Effect.provide(Layer.merge(op.layer, Logger.layer([logger], { mergeWithExisting: false }))),
+      onHost(platform),
+    );
+  });
+
+  it.effect.each([{}, { "/usr/bin/op": { uid: 1000 } }, { "/usr/bin/op": { mode: 0o775 } }])(
+    "asks sudo for no copy that is missing or that others can change: %j",
+    (installed) => {
+      const op = fakeOp(() => ({ stdout: "unexpected" }), installed);
+      return Effect.gen(function* () {
+        assert.deepStrictEqual(yield* driver.read(serviceAccount, ["op://V/Item/key"]), [
+          undefined,
+        ]);
+        assert.isEmpty(op.commands);
+      }).pipe(Effect.provide(op.layer), onHost("linux"));
+    },
+  );
 
   it.effect("reads each Linux service account reference with an isolated sudo invocation", () => {
     const references = ["op://CodeShip/OpenAI/key", "op://CodeShip/Anthropic/key"];
