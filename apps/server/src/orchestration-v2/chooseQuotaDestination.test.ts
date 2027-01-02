@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import { NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   AutoCapabilityTier,
@@ -3798,17 +3798,17 @@ it.effect(
           },
         );
 
-      // With gpt-6.1-terra hidden on Codex and gemini-4-carbon hidden on Antigravity, standard+standard
-      // picks visible frontier/standard models rather than the hidden standard models.
+      // Hides whichever model Auto picks here, so a change to Auto's ranking cannot empty this case.
+      const unhiddenPick = yield* runWith([codexHidden], {}, { routingConstraints: standardFloor });
+      assert(unhiddenPick.kind === "selected");
+      const preferred = unhiddenPick.decision.selection.model;
       const codexPick = yield* runWith(
         [codexHidden],
-        { [codexHiddenId]: { hiddenModels: ["gpt-6.1-terra"], modelOrder: [] } },
+        { [codexHiddenId]: { hiddenModels: [preferred], modelOrder: [] } },
         { routingConstraints: standardFloor },
       );
-      expect(codexPick.kind).toBe("selected");
-      if (codexPick.kind === "selected") {
-        expect(codexPick.decision.selection.model).toBe("gpt-6.3-astra");
-      }
+      assert(codexPick.kind === "selected");
+      expect(codexPick.decision.selection.model).not.toBe(preferred);
 
       const agPick = yield* runWith(
         [agHidden],
@@ -3836,13 +3836,13 @@ it.effect(
       // The same slug stays eligible on a different account where it is not hidden.
       const splitPick = yield* runWith(
         [codexHidden, codexVisible],
-        { [codexHiddenId]: { hiddenModels: ["gpt-6.1-terra"], modelOrder: [] } },
+        { [codexHiddenId]: { hiddenModels: ["gpt-6.3-astra"], modelOrder: [] } },
         { routingConstraints: standardFloor },
       );
       expect(splitPick.kind).toBe("selected");
       if (splitPick.kind === "selected") {
         expect(splitPick.decision.selection.instanceId).toBe(codexVisibleId);
-        expect(splitPick.decision.selection.model).toBe("gpt-6.1-terra");
+        expect(splitPick.decision.selection.model).toBe("gpt-6.3-astra");
       }
 
       // When every eligible model is hidden (even if usage-limited with a known reset), Auto waits

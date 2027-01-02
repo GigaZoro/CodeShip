@@ -9388,16 +9388,36 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         usageLimits: limitedReading,
       });
       const base = chat([limitedClaude, codexWithTerra], "claude-sonnet-5-5");
-      const withTerraHidden = {
+      const withAstraHidden = {
         ...base,
         settings: {
           ...base.settings,
           providerModelPreferences: {
-            [codexId]: { hiddenModels: ["gpt-6.1-terra"], modelOrder: [] },
+            [codexId]: { hiddenModels: ["gpt-6.3-astra"], modelOrder: [] },
           },
         },
       };
-      assert.deepEqual(moved(withTerraHidden, standard), [codexId, "gpt-6.3-astra"]);
+      assert.deepEqual(moved(base, standard), [codexId, "gpt-6.3-astra"]);
+      assert.deepEqual(moved(withAstraHidden, standard), [codexId, "gpt-6.1-terra"]);
+
+      // An older visible version takes the place of a hidden newest one.
+      const [opus] = autoOpusModels;
+      const twoOpus = planAccount(primary, {
+        models: [{ ...opus!, slug: "claude-opus-5-6", name: "Claude Opus 5.6" }, ...claudeModels],
+        usageLimits: healthyReading,
+      });
+      const fromCodex = chat([limitedCodex, twoOpus], "gpt-6.2-astra");
+      const withNewestOpusHidden = {
+        ...fromCodex,
+        settings: {
+          ...fromCodex.settings,
+          providerModelPreferences: {
+            [primary]: { hiddenModels: ["claude-opus-5-6"], modelOrder: [] },
+          },
+        },
+      };
+      assert.deepEqual(moved(fromCodex, undefined), [primary, "claude-opus-5-6"]);
+      assert.deepEqual(moved(withNewestOpusHidden, undefined), [primary, "claude-opus-5-5"]);
 
       const claudeOnlySonnet = planAccount(primary, {
         models: listed("claude-sonnet-5-5"),
@@ -9426,6 +9446,29 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         },
       };
       assert.isNull(nextAutoFailoverRoomAt({ ...hiddenWaiting, routingConstraints: standard }));
+    });
+
+    it("holds a delegate's start when its only free account hides every model (AB#22246)", () => {
+      const limitedClaude = planAccount(second, {
+        models: claudeModels,
+        usageLimits: limitedReading,
+      });
+      const base = chat([claudeAccount, limitedClaude], "claude-opus-5-5");
+      const delegates = { selection: null, delegates: [claudeAccount.driver] };
+      assert.isNull(usageBlock({ ...base, ...delegates }));
+      assert.deepEqual(
+        usageBlock({
+          ...base,
+          settings: {
+            ...base.settings,
+            providerModelPreferences: {
+              [primary]: { hiddenModels: claudeModels.map(({ slug }) => slug), modelOrder: [] },
+            },
+          },
+          ...delegates,
+        }),
+        { driver: claudeAccount.driver, until: limitedUntil, accounts: [second] },
+      );
     });
 
     describe("an Antigravity account whose default is an orchestrator model", () => {
