@@ -3,6 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { fileSystemFailure } from "@t3tools/shared/systemErrorTag";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
@@ -10,7 +11,6 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { acquireFileLock } from "../FileLock.ts";
-import { fileSystemFailure } from "../fileSystemFailure.ts";
 
 /** An added Claude account keeps its own login here; T3.CodeShip creates the folder and links the rest. */
 export const claudeAccountHomePath = (

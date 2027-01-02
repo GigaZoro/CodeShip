@@ -7,7 +7,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 
-import { systemErrorTag } from "@t3tools/shared/systemErrorTag";
+import { fileSystemFailure } from "@t3tools/shared/systemErrorTag";
 
 const MAX_SYMLINK_HOPS = 40;
 
@@ -27,15 +27,7 @@ export const realPath = (filePath: string) =>
     NodeFS.realpath.native(filePath, (cause, resolved) => {
       resume(
         cause
-          ? Effect.fail(
-              PlatformError.systemError({
-                _tag: systemErrorTag(cause.code),
-                module: "FileSystem",
-                method: "realPath",
-                pathOrDescriptor: filePath,
-                cause,
-              }),
-            )
+          ? Effect.fail(fileSystemFailure("realPath", filePath)(cause))
           : Effect.succeed(resolved),
       );
     });
