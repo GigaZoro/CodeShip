@@ -22,11 +22,16 @@ to authorize individual fields under a separate OS user. On macOS or Windows,
 install the [1Password CLI](https://developer.1password.com/docs/cli/get-started/)
 and save the token once as the user running CodeShip.
 
+CodeShip looks for the CLI in the folders named below and uses the first copy
+that 1Password signed. It skips a script or another program named `op`. Changing
+`PATH` has no effect. If no copy passes, the server log names the folders it searched.
+
 ## macOS
 
-Install the CLI at `/usr/local/bin/op` or `/opt/homebrew/bin/op`. In Terminal
-using zsh, paste the whole block, then enter the token at the hidden prompt.
-The built-in Keychain password prompt cuts long tokens off at 128 characters.
+Install the CLI at `/usr/local/bin/op`, `/opt/homebrew/bin/op` or
+`~/.local/bin/op`. In Terminal using zsh, paste the whole block, then enter the
+token at the hidden prompt. The built-in Keychain password prompt cuts long
+tokens off at 128 characters.
 This block sends the token over standard input and checks every character
 after saving it. To check the original length without displaying the token,
 copy it on the Mac and run `/usr/bin/pbpaste | /usr/bin/wc -c`. Compare the
@@ -62,10 +67,11 @@ Keep the login keychain available while the server runs.
 
 ## Windows
 
-Install the CLI at `%ProgramFiles%\1Password CLI\op.exe`. In PowerShell, store
-the token with Windows Data Protection (DPAPI). Use the same Windows account
-and computer that will read it. These commands prompt for the token and
-refuse to overwrite an existing file.
+Install the CLI with winget or Scoop, or put it at
+`%ProgramFiles%\1Password CLI\op.exe`. In PowerShell, store the token with
+Windows Data Protection (DPAPI). Use the same Windows account and computer that
+will read it. These commands prompt for the token and refuse to overwrite an
+existing file.
 
 ```powershell
 $folder = Join-Path $env:LOCALAPPDATA 'codeship-1password'

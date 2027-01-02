@@ -33,6 +33,7 @@ import noLayoutCommandApprovalWrites from "./rules/no-layout-command-approval-wr
 import noControlOnlyShortcut from "./rules/no-control-only-shortcut.ts";
 import noRawDisabledState from "./rules/no-raw-disabled-state.ts";
 import noRawMcpRegistration from "./rules/no-raw-mcp-registration.ts";
+import noRawOnePassword from "./rules/no-raw-onepassword.ts";
 import noRawProcessGroupSignal from "./rules/no-raw-process-group-signal.ts";
 import noRawPowerShellScriptWrite from "./rules/no-raw-powershell-script-write.ts";
 import noRawProcessProbe from "./rules/no-raw-process-probe.ts";
@@ -107,6 +108,7 @@ export default definePlugin({
     "no-control-only-shortcut": noControlOnlyShortcut,
     "no-raw-disabled-state": noRawDisabledState,
     "no-raw-mcp-registration": noRawMcpRegistration,
+    "no-raw-onepassword": noRawOnePassword,
     "no-raw-process-group-signal": noRawProcessGroupSignal,
     "no-raw-powershell-script-write": noRawPowerShellScriptWrite,
     "no-raw-process-probe": noRawProcessProbe,

@@ -1,8 +1,7 @@
 import { spawnAndCollect, type CommandResult } from "@t3tools/provider-core/server/snapshotProbe";
 import { defineSecretProviderDriver } from "@t3tools/secret-provider-core/server/driver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
-import { windowsPowerShellPath, windowsSystem32Path } from "@t3tools/shared/windowsSystem";
+import { windowsVariable } from "@t3tools/shared/windowsSystem";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -14,21 +13,17 @@ import { ChildProcess } from "effect/process";
 import {
   definition,
   isOnePasswordLinuxServiceAccountReference,
-  type OnePasswordAccount,
+  type OnePasswordSecretProviderConfig,
 } from "../shared/definition.ts";
+import {
+  findOnePassword,
+  runOnePassword,
+  runWindowsPowerShell,
+  type OnePasswordAccess,
+} from "./op.ts";
 
-const ONE_PASSWORD_BINARY = "op";
-const SUDO_BINARY = "/usr/bin/sudo";
 // Bounds a read long enough to reach for a fingerprint reader, short enough not to wedge a rebuild.
 const READ_TIMEOUT = Duration.seconds(45);
-
-type OpAuth =
-  | OnePasswordAccount
-  | {
-      readonly binary: string;
-      readonly directory: string;
-      readonly token: Redacted.Redacted<string>;
-    };
 
 // ConvertFrom-SecureString writes hex-encoded CurrentUser DPAPI bytes on Windows.
 // Read them without depending on Microsoft.PowerShell.Security module autoloading.
@@ -46,36 +41,26 @@ const WINDOWS_TOKEN_READ = [
 ].join("; ");
 
 // Keep the host credential out of settings, the server environment and all provider processes.
-// Only invoke known executables, never an op wrapper found on the project's PATH.
 const localServiceAccount = Effect.fn("OnePasswordDriver.localServiceAccount")(function* (
   platform: "darwin" | "win32",
 ) {
-  const fs = yield* FileSystem.FileSystem;
+  const binary = yield* findOnePassword(platform);
+  if (binary === undefined) return;
   const env = yield* HostProcess.Environment;
-  const systemRoot = env.SystemRoot || env.SYSTEMROOT || env.windir || "C:\\Windows";
-  const store =
+  const security = "/usr/bin/security";
+  const result =
     platform === "darwin"
-      ? ChildProcess.make(
-          "/usr/bin/security",
-          ["find-generic-password", "-s", "codeship-1password", "-a", "service-account", "-w"],
-          { cwd: "/", env: {}, extendEnv: false, shell: false },
+      ? yield* spawnAndCollect(
+          security,
+          ChildProcess.make(
+            security,
+            ["find-generic-password", "-s", "codeship-1password", "-a", "service-account", "-w"],
+            { cwd: "/", env: {}, extendEnv: false, shell: false },
+          ),
         )
-      : ChildProcess.make(
-          windowsPowerShellPath(env),
-          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_TOKEN_READ],
-          {
-            cwd: systemRoot,
-            stdin: "ignore",
-            env: {
-              SystemRoot: systemRoot,
-              LOCALAPPDATA: env.LOCALAPPDATA,
-              PSModulePath: windowsSystem32Path(env, String.raw`WindowsPowerShell\v1.0\Modules`),
-            },
-            extendEnv: false,
-            shell: false,
-          },
-        );
-  const result = yield* spawnAndCollect(store.command, store);
+      : yield* runWindowsPowerShell(WINDOWS_TOKEN_READ, {
+          LOCALAPPDATA: windowsVariable(env, "LOCALAPPDATA"),
+        });
   const token = result.stdout.trim();
   if (result.code !== 0 || !/^ops_\S+$/.test(token)) {
     yield* Effect.logWarning("Could not read the 1Password service account token from the host", {
@@ -83,44 +68,33 @@ const localServiceAccount = Effect.fn("OnePasswordDriver.localServiceAccount")(f
     });
     return;
   }
-  const binary =
-    platform === "darwin"
-      ? (yield* fs.exists("/usr/local/bin/op"))
-        ? "/usr/local/bin/op"
-        : "/opt/homebrew/bin/op"
-      : `${env.ProgramFiles ?? "C:\\Program Files"}\\1Password CLI\\op.exe`;
-  const directory = yield* fs.makeTempDirectoryScoped({ prefix: "cs-op-" });
-  return { binary, directory, token: Redacted.make(token) };
+  return {
+    kind: "service-account",
+    binary,
+    token: Redacted.make(token),
+  } satisfies OnePasswordAccess;
 });
 
-// Isolate service reads from desktop sign-in state and the long-lived op cache.
-const runOnePassword = Effect.fn("OnePasswordDriver.runOnePassword")(function* (
-  auth: OpAuth,
-  command: "read" | "inject",
-  args: ReadonlyArray<string>,
+/** How this server reads for a source, or undefined when it cannot read the way the source asks. */
+const openAccess = Effect.fn("OnePasswordDriver.openAccess")(function* (
+  config: OnePasswordSecretProviderConfig,
 ) {
-  if (typeof auth !== "string") {
-    return yield* spawnAndCollect(
-      auth.binary,
-      ChildProcess.make(
-        auth.binary,
-        ["--cache=false", "--config", auth.directory, command, ...args],
-        {
-          cwd: auth.directory,
-          env: { OP_SERVICE_ACCOUNT_TOKEN: Redacted.value(auth.token) },
-          extendEnv: false,
-          shell: false,
-        },
-      ),
-    );
+  if ("account" in config) {
+    return { kind: "desktop", account: config.account } satisfies OnePasswordAccess;
   }
-  const spawnCommand = yield* resolveSpawnCommand(ONE_PASSWORD_BINARY, [
-    "--cache=false",
-    command,
-    `--account=${auth}`,
-    ...args,
-  ]);
-  return yield* spawnAndCollect(ONE_PASSWORD_BINARY, makeResolvedCommand(spawnCommand));
+  const platform = yield* HostProcess.Platform;
+  if (config.auth === "service-account" && (platform === "darwin" || platform === "win32")) {
+    return yield* localServiceAccount(platform);
+  }
+  if (config.auth === "linux-service-account" && platform === "linux") {
+    if ((yield* findOnePassword(platform)) === undefined) return undefined;
+    return { kind: "linux-service-account" } satisfies OnePasswordAccess;
+  }
+  yield* Effect.logWarning("Unsupported 1Password authentication method on this server", {
+    auth: config.auth,
+    platform,
+  });
+  return undefined;
 });
 
 // A secret is passed on verbatim; surrounding whitespace can be part of it.
@@ -137,41 +111,24 @@ const readValue = Effect.fn("OnePasswordDriver.readValue")(function* (result: Co
   return nonEmpty(result.stdout);
 });
 
-const readOne = Effect.fn("OnePasswordDriver.readOne")(function* (auth: OpAuth, reference: string) {
-  return yield* readValue(yield* runOnePassword(auth, "read", ["--no-newline", reference]));
+const readOne = Effect.fn("OnePasswordDriver.readOne")(function* (
+  access: OnePasswordAccess,
+  reference: string,
+) {
+  if (
+    access.kind === "linux-service-account" &&
+    !isOnePasswordLinuxServiceAccountReference(reference)
+  ) {
+    return undefined;
+  }
+  return yield* readValue(yield* runOnePassword(access, "read", ["--no-newline", reference]));
 });
-
-const readWithLinuxServiceAccount = Effect.fn("OnePasswordDriver.readWithLinuxServiceAccount")(
-  function* (reference: string) {
-    if (!isOnePasswordLinuxServiceAccountReference(reference)) return;
-    // Only the exact per-field command may receive the credential from sudo policy.
-    const result = yield* spawnAndCollect(
-      SUDO_BINARY,
-      ChildProcess.make(
-        SUDO_BINARY,
-        [
-          "-n",
-          "-u",
-          "codeship-op",
-          "--",
-          "/usr/bin/op",
-          "--cache=false",
-          "read",
-          "--no-newline",
-          reference,
-        ],
-        { cwd: "/", env: {}, extendEnv: false, shell: false },
-      ),
-    );
-    return yield* readValue(result);
-  },
-);
 
 // One `op inject` costs one unlock for every reference in the template. `op` ignores piped stdin
 // from Node, so the template goes through a temp file. A random separator after every reference
 // keeps one secret from shifting the others, and leaves any trailing newline outside the values.
 const readTogether = Effect.fn("OnePasswordDriver.readTogether")(function* (
-  auth: OpAuth,
+  access: OnePasswordAccess,
   references: ReadonlyArray<string>,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -181,7 +138,7 @@ const readTogether = Effect.fn("OnePasswordDriver.readTogether")(function* (
     templatePath,
     references.map((reference) => `{{ ${reference} }}${separator}`).join(""),
   );
-  const result = yield* runOnePassword(auth, "inject", ["-i", templatePath]);
+  const result = yield* runOnePassword(access, "inject", ["-i", templatePath]);
   const values = result.stdout.split(separator);
   const trailing = values.pop();
   if (
@@ -201,7 +158,7 @@ const readTogether = Effect.fn("OnePasswordDriver.readTogether")(function* (
 }, Effect.scoped);
 
 const recover = <A, E extends { readonly _tag: string }, R>(
-  stage: "read" | "inject" | "host-token",
+  stage: "access" | "read" | "inject",
   effect: Effect.Effect<A | undefined, E, R>,
 ) =>
   effect.pipe(
@@ -231,33 +188,17 @@ export const driver = defineSecretProviderDriver({
     // One deadline covers the batch and the fallback; a reference not read by then is unreadable.
     const values: Array<string | undefined> = references.map(() => undefined);
     const outcome = yield* Effect.gen(function* () {
-      let auth: OpAuth | undefined;
-      if ("account" in config) {
-        auth = config.account;
-      } else {
-        const platform = yield* HostProcess.Platform;
-        if (config.auth === "service-account" && (platform === "darwin" || platform === "win32")) {
-          auth = yield* recover("host-token", localServiceAccount(platform));
-          if (auth === undefined) return values;
-        } else if (config.auth !== "linux-service-account" || platform !== "linux") {
-          yield* Effect.logWarning("Unsupported 1Password authentication method on this server", {
-            auth: config.auth,
-            platform,
-          });
-          return values;
-        }
-      }
-      if (auth !== undefined && references.length > 1) {
-        const together = yield* recover("inject", readTogether(auth, references));
+      const access = yield* recover("access", openAccess(config));
+      if (access === undefined) return values;
+      // The sudo policy of a Linux host lets through one reference at a time.
+      if (access.kind !== "linux-service-account" && references.length > 1) {
+        const together = yield* recover("inject", readTogether(access, references));
         if (together !== undefined) return together;
       }
       yield* Effect.forEach(
         references,
         (reference, index) =>
-          (auth === undefined
-            ? recover("read", readWithLinuxServiceAccount(reference))
-            : recover("read", readOne(auth, reference))
-          ).pipe(
+          recover("read", readOne(access, reference)).pipe(
             Effect.map((value) => {
               values[index] = value;
             }),
