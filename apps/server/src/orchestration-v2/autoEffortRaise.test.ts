@@ -4,7 +4,13 @@ import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProviderModel } from "@t3tools/contracts/provider";
 
-import { asksForHardWork, followsRaise, hardWorkEffort, raisedRoute } from "./autoEffortRaise.ts";
+import {
+  asksForHardWork,
+  followsRaise,
+  hardWorkEffort,
+  raisedRoute,
+  withoutRaise,
+} from "./autoEffortRaise.ts";
 
 const typed = { createdBy: "user", creationSource: "web" } as const;
 const hard = { ...typed, text: "Find the root cause of the login loop" };
@@ -141,20 +147,39 @@ describe("raisedRoute", () => {
 describe("followsRaise", () => {
   const ownerId = RunId.make("run:owner");
   const raised = raisedRoute({ ...decision, hardWork })!;
-  const runs = [{ id: ownerId, autoRoute: raised }];
+  const thread = { autoRouteOwnerRunId: ownerId };
+  const chat = { thread, runs: [{ id: ownerId, autoRoute: raised }] };
 
   it("moves what ran on the route before the raise to the raised one", () => {
-    expect(followsRaise(ownerId, selection, runs)).toEqual(raised.selection);
+    expect(followsRaise(chat, selection)).toEqual(raised.selection);
   });
 
   it("leaves any other selection alone", () => {
     const other = { ...selection, options: [effort("low")] };
-    expect(followsRaise(ownerId, other, runs)).toBe(other);
+    expect(followsRaise(chat, other)).toBe(other);
     const unrouted = { ...selection, quotaAwareAuto: true };
-    expect(followsRaise(ownerId, unrouted, runs)).toBe(unrouted);
-    expect(followsRaise(ownerId, selection, [{ id: ownerId, autoRoute: decision }])).toBe(
-      selection,
-    );
-    expect(followsRaise(undefined, selection, runs)).toBe(selection);
+    expect(followsRaise(chat, unrouted)).toBe(unrouted);
+    const usual = { thread, runs: [{ id: ownerId, autoRoute: decision }] };
+    expect(followsRaise(usual, selection)).toBe(selection);
+    expect(followsRaise({ ...chat, thread: {} }, selection)).toBe(selection);
+  });
+});
+
+describe("withoutRaise", () => {
+  const raised = raisedRoute({ ...decision, hardWork })!;
+  const elsewhere = { instanceId: ProviderInstanceId.make("other"), model: "other-model" };
+
+  it("gives back the effort Auto chose, also for another account or model", () => {
+    expect(withoutRaise(raised.selection, raised)).toEqual(selection);
+    expect(
+      withoutRaise({ ...raised.selection, ...elsewhere, quotaAwareAuto: true }, raised),
+    ).toEqual({ ...selection, ...elsewhere, quotaAwareAuto: true });
+  });
+
+  it("leaves any other effort alone", () => {
+    const other = { ...selection, options: [effort("low")] };
+    expect(withoutRaise(other, raised)).toBe(other);
+    expect(withoutRaise(raised.selection, decision)).toBe(raised.selection);
+    expect(withoutRaise(raised.selection, undefined)).toBe(raised.selection);
   });
 });

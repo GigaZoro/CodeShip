@@ -2071,6 +2071,49 @@ const attachRunningTurn = (
     return { now, providerSession, providerThread, providerTurn, steerTurn };
   });
 
+/** The usage limit a turn stopped at, or is held at until the reset. */
+const usageLimitError = ({
+  threadId,
+  run,
+  now,
+  held,
+}: {
+  readonly threadId: ThreadId;
+  readonly run: OrchestrationV2Run;
+  readonly now: DateTime.Utc;
+  readonly held: boolean;
+}) =>
+  ({
+    id: EventId.make(`${threadId}:usage-limit`),
+    type: "turn-item.updated",
+    threadId,
+    occurredAt: now,
+    payload: {
+      id: TurnItemId.make(`${threadId}:usage-limit`),
+      type: "error",
+      threadId,
+      runId: run.id,
+      nodeId: run.rootNodeId,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      status: held ? "running" : "failed",
+      title: "Usage limit reached",
+      startedAt: now,
+      completedAt: held ? null : now,
+      updatedAt: now,
+      failure: {
+        class: "usage_limit",
+        message: "Plan limit reached.",
+        code: "usageLimitExceeded",
+        retryable: null,
+        resetAt: DateTime.formatIso(DateTime.add(now, { days: held ? 2 : 1 })),
+      },
+    },
+  }) as const;
+
 const recoveryProviders = (now: DateTime.Utc, verifyAlternate = true) =>
   [modelSelection.instanceId, alternateInstanceId].map((instanceId): ServerProvider => ({
     instanceId,
@@ -2090,7 +2133,12 @@ const recoveryProviders = (now: DateTime.Utc, verifyAlternate = true) =>
   }));
 
 const raiseEffort = (value: string) => [{ id: "reasoningEffort", value }];
-it.layer(layerTest, perTest)("the effort of an Auto chat that is asked for hard work", (it) => {
+/** The limit check of a queued turn. Every account has room unless a test says otherwise. */
+const failoverLaunch = vi.fn<AccountRouting["Service"]["failoverLaunch"]>(({ selection }) =>
+  Effect.succeed({ selection, failover: null }),
+);
+const effortLayer = layerTest.pipe(Layer.provide(Layer.mock(AccountRouting)({ failoverLaunch })));
+it.layer(effortLayer, perTest)("the effort of an Auto chat that is asked for hard work", (it) => {
   const usual = { ...modelSelection, options: raiseEffort("high") };
   const top = { ...modelSelection, options: raiseEffort("xhigh") };
   const hardWork = { option: raiseEffort("xhigh")[0]!, effort: "xhigh" };
@@ -2115,11 +2163,25 @@ it.layer(layerTest, perTest)("the effort of an Auto chat that is asked for hard 
   ) {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const threadId = ThreadId.make(`effort-raise-${name.replaceAll(/\W+/g, "-")}`);
-    const { complete, leftQueue, message, wake } = wakeThread(threadId);
+    const { complete, message, wake } = wakeThread(threadId);
     const project = () => orchestrator.getThreadProjection(threadId);
+    /** The run a message has now. One that left the queue to join a turn can get a second. */
     const runOf = (name: string) =>
       Effect.map(project(), ({ runs }) =>
-        runs.find((run) => run.userMessageId === message(name).messageId)!,
+        runs.findLast((run) => run.userMessageId === message(name).messageId)!,
+      );
+    /** Waits for a message's run to be written as `reached` describes, also one it has yet to get. */
+    const runReaches = (name: string, reached: (run: OrchestrationV2Run) => boolean) =>
+      orchestrator.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) =>
+            (event.type === "run.created" || event.type === "run.updated") &&
+            event.payload.userMessageId === message(name).messageId &&
+            reached(event.payload),
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.forkScoped({ startImmediately: true }),
       );
     yield* createWakeThread(threadId, delegated);
     yield* orchestrator.dispatch({
@@ -2132,10 +2194,31 @@ it.layer(layerTest, perTest)("the effort of an Auto chat that is asked for hard 
     const first = (yield* project()).runs[0]!;
     /** Ends one turn and waits for the queued message after it to start. */
     const completeInto = Effect.fnUntraced(function* (ended: string, next: string) {
-      const started = yield* leftQueue((yield* runOf(next)).id);
+      const started = yield* runReaches(
+        next,
+        ({ status }) => status !== "queued" && status !== "cancelled",
+      );
       yield* complete(yield* runOf(ended));
       yield* Fiber.join(started);
       return yield* runOf(next);
+    });
+    /** Marks a message sent into the turn as one the provider has not read. */
+    const leaveUnread = Effect.fnUntraced(function* (name: string) {
+      const steer = (yield* project()).turnItems.find(
+        (item) => item.type === "user_message" && item.messageId === message(name).messageId,
+      )!;
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:${name}:unread`),
+            type: "turn-item.updated",
+            threadId,
+            runId: steer.runId!,
+            occurredAt: yield* DateTime.now,
+            payload: { ...steer, status: "pending" },
+          },
+        ],
+      });
     });
     const expectChat = Effect.fnUntraced(function* (selection: ModelSelection, owner: string) {
       const { thread } = yield* project();
@@ -2147,10 +2230,12 @@ it.layer(layerTest, perTest)("the effort of an Auto chat that is asked for hard 
       completeInto,
       expectChat,
       first,
+      leaveUnread,
       message,
       orchestrator,
       project,
       runOf,
+      runReaches,
       threadId,
       wake,
     };
@@ -2264,36 +2349,54 @@ it.layer(layerTest, perTest)("the effort of an Auto chat that is asked for hard 
     }),
   );
 
-  it.effect.each(["sent with it", "edited to it"] as const)(
-    "keeps the model Auto runs when someone picks it for a queued message: %s",
-    (how) =>
-      Effect.gen(function* () {
-        const { completeInto, message, orchestrator, project, runOf, threadId } = yield* startChat(
-          `same model ${how}`,
-        );
-        const picked = { ...message("picked"), ...queues, text: hardText };
-        if (how === "sent with it") {
-          yield* orchestrator.dispatch({ ...picked, modelSelection: usual });
-        } else {
-          yield* orchestrator.dispatch({ ...picked, ...stays });
-          yield* orchestrator.dispatch({
-            type: "queued-run.edit",
-            commandId: CommandId.make(`${threadId}:edit`),
-            threadId,
-            runId: (yield* runOf("picked")).id,
-            modelSelection: usual,
-            text: hardText,
-          });
-        }
-        const run = yield* completeInto("original", "picked");
-        assert.equal(run.status, "starting");
-        assert.deepEqual(run.modelSelection, usual);
-        assert.isUndefined(run.autoRoute);
-        assert.isUndefined(run.queuePickedModel);
-        const { thread } = yield* project();
-        assert.deepEqual(thread.modelSelection, usual);
-        assert.isUndefined(thread.autoRouteOwnerRunId);
-      }),
+  it.effect.each(
+    (["an Auto chat", "a chat that turns to Auto before it starts"] as const).flatMap((chat) =>
+      (["sent with it", "edited to it"] as const).map((how) => ({ chat, how })),
+    ),
+  )("keeps the model Auto runs when someone picks it for a message in $chat: $how", (pick) =>
+    Effect.gen(function* () {
+      const { completeInto, expectChat, message, orchestrator, project, runOf, threadId } =
+        yield* startChat(`same model ${pick.chat} ${pick.how}`);
+      const turnsToAuto = pick.chat !== "an Auto chat";
+      if (turnsToAuto) {
+        yield* orchestrator.dispatch({ ...message("manual"), ...queues, modelSelection: usual });
+        yield* completeInto("original", "manual");
+        assert.isUndefined((yield* project()).thread.autoRouteOwnerRunId);
+        yield* orchestrator.dispatch({
+          ...message("auto"),
+          ...stays,
+          ...queues,
+          autoRoute: routed,
+          autoRoutePreviousRunId: (yield* runOf("manual")).id,
+        });
+      }
+      const picked = { ...message("picked"), ...queues, text: hardText };
+      if (pick.how === "sent with it") {
+        yield* orchestrator.dispatch({ ...picked, modelSelection: usual });
+      } else {
+        yield* orchestrator.dispatch(picked);
+        yield* orchestrator.dispatch({
+          type: "queued-run.edit",
+          commandId: CommandId.make(`${threadId}:edit`),
+          threadId,
+          runId: (yield* runOf("picked")).id,
+          modelSelection: usual,
+          text: hardText,
+        });
+      }
+      if (turnsToAuto) {
+        yield* completeInto("manual", "auto");
+        yield* expectChat(usual, "auto");
+      }
+      const run = yield* completeInto(turnsToAuto ? "auto" : "original", "picked");
+      assert.equal(run.status, "starting");
+      assert.deepEqual(run.modelSelection, usual);
+      assert.isUndefined(run.autoRoute);
+      assert.isUndefined(run.queuePickedModel);
+      const { thread } = yield* project();
+      assert.deepEqual(thread.modelSelection, usual);
+      assert.isUndefined(thread.autoRouteOwnerRunId);
+    }),
   );
 
   it.effect("keeps Auto for a routed queued message when only its text is edited", () =>
@@ -2473,6 +2576,208 @@ it.layer(layerTest, perTest)("the effort of an Auto chat that is asked for hard 
         assert.deepEqual(active.modelSelection, movedTop);
         assert.deepEqual(active.autoRoute?.raisedFrom, moved);
         assert.deepEqual(thread.modelSelection, { ...movedTop, quotaAwareAuto: true });
+      }),
+  );
+
+  it.effect.each(
+    (["the turn ends before reading", "the provider declines"] as const).flatMap((loss) =>
+      (["sent into the turn", "promoted from the queue"] as const).map((how) => ({ how, loss })),
+    ),
+  )("keeps Auto and the raise for a message $how that $loss", ({ how, loss }) =>
+    Effect.gen(function* () {
+      const {
+        completeInto,
+        expectChat,
+        first,
+        leaveUnread,
+        message,
+        orchestrator,
+        runOf,
+        threadId,
+      } = yield* startChat(`${how} ${loss}`, hardText);
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const next = { ...usual, model: "gpt-5.5" };
+      const sent = {
+        ...message("moves"),
+        ...stays,
+        modelSelection: next,
+        autoRoute: { ...routed, selection: next },
+        autoRoutePreviousRunId: first.id,
+      };
+      const promoted = how === "promoted from the queue";
+      if (promoted) yield* orchestrator.dispatch({ ...sent, ...queues });
+      yield* outbox.cancelUnsettled({
+        threadId,
+        effectTypes: ["provider-turn.start", "thread-title.generate"],
+        reason: "Test provider already attached",
+      });
+      const { providerTurn, steerTurn } = yield* attachRunningTurn(threadId, first);
+      yield* orchestrator.dispatch(
+        promoted
+          ? {
+              type: "queued-message.promote-to-steer",
+              commandId: CommandId.make(`${threadId}:promote`),
+              threadId,
+              queuedRunId: (yield* runOf("moves")).id,
+              targetRunId: first.id,
+            }
+          : { ...sent, dispatchMode: { type: "steer_active", targetRunId: first.id } },
+      );
+      assert.deepEqual((yield* runOf("original")).modelSelection, top);
+      if (loss === "the provider declines") {
+        steerTurn.mockReturnValueOnce(
+          Effect.fail(
+            new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+              driver,
+              providerThreadId: providerTurn.providerThreadId,
+              providerTurnId: providerTurn.id,
+            }),
+          ),
+        );
+        yield* (yield* EffectWorker.OrchestrationEffectWorkerV2).runOnce();
+        assert.equal((yield* runOf("moves")).status, "queued");
+      } else {
+        yield* leaveUnread("moves");
+      }
+      const started = yield* completeInto("original", "moves");
+      const nextTop = { ...top, model: next.model };
+      assert.equal(started.status, "starting");
+      assert.deepEqual(started.modelSelection, nextTop);
+      assert.deepEqual(started.autoRoute?.raisedFrom, next);
+      yield* expectChat(nextTop, "moves");
+    }),
+  );
+
+  it.effect("runs each unread message on its own route when the later one moves the chat", () =>
+    Effect.gen(function* () {
+      const {
+        completeInto,
+        expectChat,
+        first,
+        leaveUnread,
+        message,
+        orchestrator,
+        runOf,
+        threadId,
+      } = yield* startChat("two unread", hardText);
+      yield* orchestrator.dispatch({ ...message("follows"), ...stays, ...queues });
+      yield* attachRunningTurn(threadId, first);
+      yield* orchestrator.dispatch({
+        type: "queued-message.promote-to-steer",
+        commandId: CommandId.make(`${threadId}:promote`),
+        threadId,
+        queuedRunId: (yield* runOf("follows")).id,
+        targetRunId: first.id,
+      });
+      const next = { ...usual, model: "gpt-5.5" };
+      yield* orchestrator.dispatch({
+        ...message("moves"),
+        ...stays,
+        modelSelection: next,
+        autoRoute: { ...routed, selection: next },
+        autoRoutePreviousRunId: (yield* runOf("follows")).id,
+        dispatchMode: { type: "steer_active", targetRunId: first.id },
+      });
+      yield* leaveUnread("follows");
+      yield* leaveUnread("moves");
+      assert.deepEqual((yield* completeInto("original", "follows")).modelSelection, top);
+      yield* expectChat(top, "follows");
+      const nextTop = { ...top, model: next.model };
+      assert.deepEqual((yield* completeInto("follows", "moves")).modelSelection, nextTop);
+      yield* expectChat(nextTop, "moves");
+    }),
+  );
+
+  it.effect.each(["the effort Auto chose", "the effort someone picked"] as const)(
+    "looks for an account for a queued turn of a limited one by %s",
+    (effort) =>
+      Effect.gen(function* () {
+        const { complete, first, message, orchestrator, runOf, runReaches } = yield* startChat(
+          `limited queue ${effort}`,
+          hardText,
+        );
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+          autoResumeLimitedThreads: true,
+          failoverLimitedThreads: true,
+        });
+        const auto = effort === "the effort Auto chose";
+        yield* orchestrator.dispatch({
+          ...message("next"),
+          ...queues,
+          ...(auto ? stays : { modelSelection: top }),
+        });
+        assert.deepEqual((yield* runOf("next")).modelSelection, top);
+        failoverLaunch.mockImplementationOnce(({ selection }) =>
+          Effect.succeed({
+            selection: { ...selection, instanceId: alternateInstanceId },
+            failover: { reason: "usageLimit" },
+          }),
+        );
+        const moved = yield* runReaches(
+          "next",
+          ({ providerInstanceId }) => providerInstanceId === alternateInstanceId,
+        );
+        yield* complete(first);
+        yield* Fiber.join(moved);
+        const next = yield* runOf("next");
+        assert.deepEqual(next.modelSelection, {
+          ...(auto ? usual : top),
+          instanceId: alternateInstanceId,
+        });
+        assert.equal(next.queueNeedsAutoRoute, auto ? true : undefined);
+      }),
+  );
+
+  it.effect.each(["stopped", "held"] as const)(
+    "looks for an account for a turn a limit %s by the effort Auto chose",
+    (turn) =>
+      Effect.gen(function* () {
+        const { first, threadId } = yield* startChat(`limited turn ${turn}`, hardText);
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const held = turn === "held";
+        const now = yield* DateTime.now;
+        if (held) yield* attachRunningTurn(threadId, first);
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            ...(held
+              ? []
+              : [
+                  {
+                    id: EventId.make(`${threadId}:stopped`),
+                    type: "run.updated",
+                    threadId,
+                    runId: first.id,
+                    occurredAt: now,
+                    payload: { ...first, status: "failed", completedAt: now },
+                  } as const,
+                ]),
+            usageLimitError({ threadId, run: first, now, held }),
+          ],
+        });
+        const candidate = (yield* projections.getLimitRecoveryCandidates({
+          now,
+          autoResume: false,
+          snooze: false,
+          waiting: true,
+        })).find(({ id }) => id === threadId)!;
+        const moved = limitFailoverCommand({
+          mcpSignInsNeeded: new Map(),
+          thread: candidate,
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: { [alternateInstanceId]: { driver } },
+          },
+          providers: recoveryProviders(now),
+          recordedLimits: new Map(),
+          nowMs: DateTime.toEpochMillis(now),
+        });
+        assert.deepEqual(moved?.modelSelection, {
+          ...usual,
+          instanceId: alternateInstanceId,
+          quotaAwareAuto: true,
+        });
+        // A resume on the same account moves nothing, so it still names the raised effort.
+        assert.deepEqual(candidate.modelSelection, { ...top, quotaAwareAuto: true });
       }),
   );
 });
@@ -4704,6 +5009,7 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive", (it) => {
             providerTurnId: providerTurn.id,
             messageId: steerMessageId,
             modelSelection: run.modelSelection,
+            autoRoute: autoDecision,
             steerFollowUpAfterRunOrdinal: run.ordinal,
           },
         ],
@@ -21649,36 +21955,7 @@ it.layer(layerTest, perTest)("usage-limit recovery", (it) => {
                 }
               : { ...source, status: "failed", completedAt: stoppedAt },
           },
-          {
-            id: EventId.make(`limit-failover:error:${scenario}`),
-            type: "turn-item.updated",
-            threadId,
-            occurredAt: now,
-            payload: {
-              id: TurnItemId.make(`limit-failover:error:${scenario}`),
-              type: "error",
-              threadId,
-              runId: source.id,
-              nodeId: source.rootNodeId,
-              providerThreadId: null,
-              providerTurnId: null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 2,
-              status: held ? "running" : "failed",
-              title: "Usage limit reached",
-              startedAt: now,
-              completedAt: held ? null : now,
-              updatedAt: now,
-              failure: {
-                class: "usage_limit",
-                message: "Plan limit reached.",
-                code: "usageLimitExceeded",
-                retryable: null,
-                resetAt: DateTime.formatIso(DateTime.add(now, { days: held ? 2 : 1 })),
-              },
-            },
-          },
+          usageLimitError({ threadId, run: source, now, held }),
         ],
       });
       const sweep = { now: stoppedAt, autoResume: false, snooze: false, waiting: true };

@@ -1,15 +1,18 @@
-import type { RunId } from "@t3tools/contracts/baseSchemas";
 import { isReasoningEffortOption } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   type AutoRouteDecision,
   isDelegatedAppThread,
   type OrchestrationV2ConversationMessage,
-  type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ServerProviderModel } from "@t3tools/contracts/provider";
-import { modelPicksEqual, withLegacyOptionSelections } from "@t3tools/shared/model";
+import {
+  modelPicksEqual,
+  modelSelectionsEqual,
+  withLegacyOptionSelections,
+  withModelSelectionOptions,
+} from "@t3tools/shared/model";
 import { autoModelEffort } from "@t3tools/shared/serverSettings";
 
 import { typedByPersonInClient } from "./CommandPolicy.ts";
@@ -123,6 +126,35 @@ export function raisedRoute(decision: AutoRouteDecision): AutoRouteDecision | un
   };
 }
 
+type Chat = {
+  readonly thread: Pick<OrchestrationV2ThreadProjection["thread"], "autoRouteOwnerRunId">;
+  readonly runs: readonly Pick<
+    OrchestrationV2ThreadProjection["runs"][number],
+    "id" | "autoRoute"
+  >[];
+};
+
+/** The decision an Auto chat runs on. */
+export const chatRoute = ({ thread, runs }: Chat): AutoRouteDecision | undefined =>
+  runs.find(({ id }) => id === thread.autoRouteOwnerRunId)?.autoRoute;
+
+/**
+ * `selection` at the effort Auto chose, where it has the raised one of `route`. Accounts are
+ * compared by it: the turn is raised again where it lands, by what that account's model offers.
+ */
+export function withoutRaise(
+  selection: ModelSelection,
+  route: AutoRouteDecision | null | undefined,
+): ModelSelection {
+  return route?.raisedFrom &&
+    modelSelectionsEqual(
+      withModelSelectionOptions(route.selection, selection.options),
+      route.selection,
+    )
+    ? withModelSelectionOptions(selection, route.raisedFrom.options)
+    : selection;
+}
+
 /**
  * The route a turn starts on when its message, or the chat it moves, asks for hard work. A
  * delegated chat keeps the effort its parent's record holds.
@@ -133,8 +165,7 @@ export function raiseRoute(
   message: TurnMessage | undefined,
 ): AutoRouteDecision | undefined {
   if (isDelegatedAppThread(thread)) return undefined;
-  const chat = runs.find(({ id }) => id === thread.autoRouteOwnerRunId)?.autoRoute;
-  return chat?.raisedFrom || (message && asksForHardWork(message))
+  return chatRoute({ thread, runs })?.raisedFrom || (message && asksForHardWork(message))
     ? raisedRoute(decision)
     : undefined;
 }
@@ -143,13 +174,8 @@ export function raiseRoute(
  * What a message that stays on the chat's route runs on, when it was sent or queued before that
  * route was raised. Its old selection would otherwise match no decision.
  */
-export function followsRaise(
-  ownerId: RunId | undefined,
-  selection: ModelSelection,
-  runs: readonly Pick<OrchestrationV2Run, "id" | "autoRoute">[],
-): ModelSelection {
-  const route =
-    ownerId === undefined ? undefined : runs.find(({ id }) => id === ownerId)?.autoRoute;
+export function followsRaise(chat: Chat, selection: ModelSelection): ModelSelection {
+  const route = chatRoute(chat);
   return route?.raisedFrom && modelPicksEqual(route.raisedFrom, selection)
     ? route.selection
     : selection;

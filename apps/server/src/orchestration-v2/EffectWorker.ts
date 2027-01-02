@@ -447,7 +447,12 @@ export const layerExecutor: Layer.Layer<
                         ...(message.context ? { context: message.context } : {}),
                         attachments: message.attachments,
                         ...(error.steerDeclined && effect.request.modelSelection !== undefined
-                          ? { modelSelection: effect.request.modelSelection }
+                          ? {
+                              modelSelection: effect.request.modelSelection,
+                              ...(effect.request.autoRoute && {
+                                autoRoute: effect.request.autoRoute,
+                              }),
+                            }
                           : message.delegatedCompletion === undefined
                             ? {}
                             : { modelSelection: run.modelSelection }),

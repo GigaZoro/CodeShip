@@ -586,6 +586,68 @@ describe("limitFailoverCommand", () => {
   });
 
   it.each([
+    { chosen: undefined, runsOn: "xhigh", expected: "codex_first" },
+    { chosen: "medium", runsOn: "xhigh", expected: "codex_second" },
+  ])(
+    "moves an Auto chat that runs on $runsOn to an account that suits what Auto chose: $chosen",
+    ({ chosen, runsOn, expected }) => {
+      const codex = ProviderDriverKind.make("codex");
+      const account = (instanceId: string, efforts: ReadonlyArray<string>) =>
+        provider(instanceId, {
+          auth: { status: "authenticated", funding: "included" },
+          driver: codex,
+          models: [
+            {
+              ...model("gpt-6.3-astra", "GPT-6.3 Astra"),
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    ...astra.capabilities.optionDescriptors[0]!,
+                    options: efforts.map((id) => ({ id, label: id })),
+                  },
+                ],
+              },
+            },
+          ],
+        });
+      const at = (effort: string) => ({
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-6.3-astra",
+        options: [{ id: "reasoningEffort", value: effort }],
+        quotaAwareAuto: true as const,
+      });
+      const moved = failover({
+        settings: {
+          ...settings,
+          providerInstances: {
+            [ProviderInstanceId.make("codex_first")]: { driver: codex },
+            [ProviderInstanceId.make("codex_second")]: { driver: codex },
+          },
+          providerInstanceFailoverOrder: ["codex_first", "codex_second"].map((instanceId) =>
+            ProviderInstanceId.make(instanceId),
+          ),
+        },
+        providers: [
+          account("codex", ["medium", "xhigh"]),
+          account("codex_first", ["xhigh"]),
+          account("codex_second", ["medium", "xhigh"]),
+        ],
+        thread: {
+          ...thread,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          latestRunProviderInstanceId: ProviderInstanceId.make("codex"),
+          modelSelection: at(runsOn),
+          ...(chosen && { autoSelection: at(chosen) }),
+        },
+      });
+      assert.deepEqual(moved?.modelSelection, {
+        ...at(chosen ?? runsOn),
+        instanceId: ProviderInstanceId.make(expected),
+      });
+    },
+  );
+
+  it.each([
     [undefined, "claude-opus-5-5"],
     [{ capabilityTier: "standard" }, "claude-sonnet-5-5"],
     [{ capabilityTier: "standard", minTier: "deep" }, "claude-opus-5-5"],

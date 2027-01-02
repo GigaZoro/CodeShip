@@ -401,7 +401,7 @@ export function limitFailoverDecision(input: LimitRecoveryInput, switching = tru
             {
               ...input,
               projectId: input.thread.projectId,
-              selection: input.thread.modelSelection,
+              selection: input.thread.autoSelection ?? input.thread.modelSelection,
               ...(input.thread.runtimeMode === undefined
                 ? {}
                 : { runtimeMode: input.thread.runtimeMode }),

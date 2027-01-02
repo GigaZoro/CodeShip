@@ -32,6 +32,7 @@ import {
   applyOrchestrationV2ThreadVisit,
   AUTH_REFRESH_FAILED_FAILURE_CODE,
   AUTHENTICATION_FAILED_FAILURE_CODE,
+  AutoRouteDecision,
   countOlderSettledFolders,
   currentParkedWork,
   idleCompactionOf,
@@ -103,6 +104,7 @@ import {
   undecidedWaitResultSql,
   waitResultReceiptsSql,
 } from "./taskResultReadEvidence.ts";
+import { withoutRaise } from "./autoEffortRaise.ts";
 import { ITEM_DELEGATE_LIMIT } from "./DelegatedWorkKey.ts";
 import { FREE_REVIEW_INTERRUPTIONS } from "./reviewRecord.ts";
 import {
@@ -358,6 +360,8 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   readonly latestRunProviderInstanceId?: ProviderInstanceId | null;
   /** The model the limited run used; an Auto thread may run another one next. */
   readonly latestRunModel?: string | null;
+  /** `modelSelection` at the effort Auto chose, when the chat runs on a raised one. */
+  readonly autoSelection?: ModelSelection;
   /** The message that started the limited run, which tells a server resume apart. */
   readonly latestRunUserMessageId?: MessageId | null;
   /** The limited run did work, so resuming it is not repeating a zero-progress failure. */
@@ -2485,6 +2489,8 @@ const decodeFallbackModelSelectionsOption = Schema.decodeUnknownOption(
 const decodeAutoRoutingConstraintsOption = Schema.decodeUnknownOption(
   Schema.fromJsonString(AutoRouteConstraints),
 );
+
+const decodeAutoRouteOption = Schema.decodeUnknownOption(Schema.fromJsonString(AutoRouteDecision));
 
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
 const isProjectionStoreReadError = Schema.is(ProjectionStoreReadError);
@@ -6846,6 +6852,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 Effect.map((routingConstraints) => routingConstraints && { routingConstraints }),
               )
             : Effect.undefined;
+        const autoSelection = Effect.fnUntraced(function* ({
+          autoRouteOwnerRunId,
+          modelSelection,
+        }: OrchestrationV2AppThread) {
+          if (autoRouteOwnerRunId === undefined) return undefined;
+          const [owner] = yield* sql<{ readonly auto_route_json: string | null }>`
+            SELECT json_extract(payload_json, '$.autoRoute') AS auto_route_json
+            FROM orchestration_v2_projection_runs WHERE run_id = ${autoRouteOwnerRunId}
+          `;
+          const route = Option.getOrUndefined(decodeAutoRouteOption(owner?.auto_route_json));
+          return route?.raisedFrom && { autoSelection: withoutRaise(modelSelection, route) };
+        });
         for (const row of rows) {
           const thread = yield* decodeThreadPayload(row.payload_json);
           const item = yield* decodeTurnItemPayload(row.failure_payload_json);
@@ -6862,6 +6880,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           candidates.push({
             ...threadFields(thread, row),
             ...(yield* autoConstraints(thread, row.run_id)),
+            ...(yield* autoSelection(thread)),
             ...(scheduledFallbacks === undefined ? {} : { scheduledFallbacks }),
             ...(row.recovery_candidate ? {} : { observationOnly: true as const }),
             status: "failed",
@@ -6926,6 +6945,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           candidates.push({
             ...threadFields(thread, row),
             ...(yield* autoConstraints(thread, row.run_id)),
+            ...(yield* autoSelection(thread)),
             ...(scheduledFallbacks === undefined ? {} : { scheduledFallbacks }),
             heldAttemptId: RunAttemptId.make(row.attempt_id),
             status: "running",

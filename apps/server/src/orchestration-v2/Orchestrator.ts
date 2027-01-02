@@ -243,7 +243,7 @@ import {
 } from "./CommandPolicy.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
 import { matchingAutoRoute } from "./autoRouteProof.ts";
-import { followsRaise, raiseRoute } from "./autoEffortRaise.ts";
+import { chatRoute, followsRaise, raiseRoute, withoutRaise } from "./autoEffortRaise.ts";
 import {
   ContextHandoffServiceV2,
   readForkHistoryItems,
@@ -2501,7 +2501,7 @@ function queuedRunModelSelection(
   if (!followsCurrentConversation(message)) {
     // Work the server continues stays on the chat's route. Any other selection here is a pick.
     return run.autoRoute === undefined && run.automaticContinuationOfRunId !== undefined
-      ? followsRaise(projection.thread.autoRouteOwnerRunId, run.modelSelection, projection.runs)
+      ? followsRaise(projection, run.modelSelection)
       : run.modelSelection;
   }
   if (run.autoRoute !== undefined && threadIsAuto(projection.thread)) {
@@ -5139,7 +5139,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (threadLimited ? settings.autoResumeLimitedThreads : switching && !staysOnAccount);
         if (accountChecked) {
           const route = yield* accountRouting.value.failoverLaunch({
-            selection: originalRun.modelSelection,
+            selection: originalAuto
+              ? withoutRaise(
+                  originalRun.modelSelection,
+                  originalRun.autoRoute ?? chatRoute(projection),
+                )
+              : originalRun.modelSelection,
             planOnly: projection.thread.reviewAssignment?.planOnly,
             projectId: projection.thread.projectId,
             cwd: projection.thread.worktreePath,
@@ -6688,6 +6693,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const projection = yield* projectionStore.getThreadRecords(threadId, ["runs", "messages"], {
       messageIds: unread.flatMap((item) => (item.type === "user_message" ? [item.messageId] : [])),
     });
+    const auto = threadIsAuto(projection.thread);
     const placed = [];
     for (const item of unread) {
       const run = projection.runs.find((candidate) => candidate.id === item.runId);
@@ -6782,9 +6788,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         steerFollowUpOfRunId: run.id,
         steerFollowUpAfterRunOrdinal: afterRunOrdinal,
         ...(steer?.deliversResult === true ? { deliversResult: true } : {}),
-        ...(message.followsThreadSelection === true
+        // The steer's own route, as a later steer can have moved the chat off the one it followed.
+        ...(message.followsThreadSelection === true && !(auto && steer?.autoRoute)
           ? {}
-          : { modelSelection: steer?.modelSelection ?? run.modelSelection }),
+          : {
+              modelSelection: steer?.modelSelection ?? run.modelSelection,
+              ...(steer?.autoRoute && { autoRoute: steer.autoRoute }),
+            }),
         text: message.text,
         ...(message.context ? { context: message.context } : {}),
         attachments: message.attachments,
@@ -10472,7 +10482,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             providerThreadId: providerThread.id,
             providerTurnId: providerTurn.id,
             messageId: input.messageId,
-            ...(steerCarriesSelection ? { modelSelection: input.modelSelection } : {}),
+            ...(steerCarriesSelection
+              ? {
+                  modelSelection: input.modelSelection,
+                  ...(input.autoRoute && { autoRoute: input.autoRoute }),
+                }
+              : {}),
             steerFollowUpAfterRunOrdinal: Math.max(
               0,
               ...input.projection.runs.map((run) => run.ordinal),
@@ -12565,6 +12580,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const previousRun = projection.runs.at(-1);
     const boundRun =
       command.autoRoute === undefined ||
+      // A steer's route was checked when it was sent, and steers that come back together each keep theirs.
+      command.steerFollowUpOfRunId !== undefined ||
       (command.autoRoutePreviousRunId !== undefined &&
         previousRun?.id === command.autoRoutePreviousRunId)
         ? undefined
@@ -12592,11 +12609,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (staleLaunchRoute ? explicitRequest : command.modelSelection) ??
       resolvedThreadModelSelection(projection);
     if (autoRoute === undefined && dispatchKeepsAuto(projection.thread, command, autoRoute)) {
-      modelSelection = followsRaise(
-        projection.thread.autoRouteOwnerRunId,
-        modelSelection,
-        projection.runs,
-      );
+      modelSelection = followsRaise(projection, modelSelection);
     }
     if (staleLaunchRoute || boundRun !== undefined) {
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
@@ -13728,12 +13741,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? matchedClaimRun.delegatedCompletion?.delivery?.claimedOrder
           : yield* allocateResultArrivalOrder().pipe(mapDispatchError(command))
         : undefined;
-      // The server's own sends name the model their work ran on, which is not a pick.
+      // Kept whatever the chat runs on now, as it can turn to Auto before this message starts. The
+      // server's own sends name the model their work ran on, which is not a pick.
       const picksModel =
         command.modelSelection !== undefined &&
         command.creationSource !== "server" &&
-        command.steerFollowUpOfRunId === undefined &&
-        threadIsAuto(projection.thread) &&
+        !followsCurrentConversation(incomingMessage) &&
+        !isBufferedProviderNotification(incomingMessage) &&
+        // Older servers sent an Auto chat's steers without their route.
+        (command.steerFollowUpOfRunId === undefined || !threadIsAuto(projection.thread)) &&
         !dispatchKeepsAuto(projection.thread, command, autoRoute);
       const run: OrchestrationV2Run = {
         id: runId,
@@ -19231,7 +19247,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ? { autoRoute: decision }
                 : wantsAuto
                   ? pendingAutoRoute(projection, queuedRun)
-                  : picked && threadIsAuto(projection.thread)
+                  : picked
                     ? { queuePickedModel: true as const }
                     : {}),
               modelSelection: editedSelection,
