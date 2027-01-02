@@ -76,7 +76,7 @@ const make = Effect.gen(function* () {
   // seconds, and the user is writing their description meanwhile.
   const serviceScope = yield* Effect.scope;
   // Clones a previous server process left half done.
-  yield* removeTree(stagingDir).pipe(Effect.ignore);
+  yield* removeTree(stagingDir, { queue: "foreground" }).pipe(Effect.ignore);
 
   // Fetches the exact commit `ls-remote` resolved, so the folder the session
   // names is the one that appears even when main moves meanwhile.
@@ -110,7 +110,7 @@ const make = Effect.gen(function* () {
       );
     }).pipe(
       // Gone after a successful rename; otherwise a failed or losing clone.
-      Effect.ensuring(removeTree(staging).pipe(Effect.ignore)),
+      Effect.ensuring(removeTree(staging, { queue: "bulk" }).pipe(Effect.ignore)),
     );
   });
 

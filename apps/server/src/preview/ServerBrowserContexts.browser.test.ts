@@ -27,7 +27,7 @@ vi.spyOn(chromium, "launch").mockImplementation(launches.launch);
 vi.spyOn(chromium, "launchPersistentContext").mockImplementation(launches.persistent);
 vi.mock("node:fs/promises", () => ({ mkdir: launches.mkdir }));
 vi.mock("../process/removeTree.ts", () => ({
-  removeTree: (target: string, options: { force: boolean }) =>
+  removeTree: (target: string, options: { queue: string; force: boolean }) =>
     Effect.promise(() => launches.rm(target, options)),
 }));
 
@@ -242,6 +242,7 @@ describe("ServerBrowserContexts", () => {
     expect(launches.rm).toHaveBeenCalledExactlyOnceWith(
       NodePath.join("/test/profiles", "work%2Fteam"),
       {
+        queue: "foreground",
         force: true,
       },
     );
@@ -251,6 +252,7 @@ describe("ServerBrowserContexts", () => {
     expect(await pool.contextFor("work/team")).not.toBe(persistent);
     await pool.clearProfile("never-opened");
     expect(launches.rm).toHaveBeenLastCalledWith(NodePath.join("/test/profiles", "never-opened"), {
+      queue: "foreground",
       force: true,
     });
     await pool.close();
@@ -275,6 +277,7 @@ describe("ServerBrowserContexts", () => {
     expect(launches.rm).toHaveBeenCalledExactlyOnceWith(
       NodePath.join("/test/profiles", "work%2Fteam"),
       {
+        queue: "foreground",
         force: true,
       },
     );

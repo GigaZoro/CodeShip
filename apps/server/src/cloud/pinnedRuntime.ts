@@ -455,9 +455,9 @@ const pinnedRuntimeTransaction = Effect.fn("cloud.pinned_runtime.promote")(funct
                 ),
             ),
           );
-        yield* removeTree(displaced, { force: true }).pipe(Effect.ignore);
+        yield* removeTree(displaced, { queue: "bulk", force: true }).pipe(Effect.ignore);
         if (displaced !== previous)
-          yield* removeTree(previous, { force: true }).pipe(Effect.ignore);
+          yield* removeTree(previous, { queue: "bulk", force: true }).pipe(Effect.ignore);
       }),
     ).pipe(
       Effect.mapError(
@@ -626,7 +626,9 @@ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(
     );
     if (!published) yield* validateInstalledRuntime(input, paths);
     return paths;
-  }).pipe(Effect.ensuring(removeTree(stagingDir, { force: true }).pipe(Effect.ignore)));
+  }).pipe(
+    Effect.ensuring(removeTree(stagingDir, { queue: "bulk", force: true }).pipe(Effect.ignore)),
+  );
 });
 
 export const ensurePinnedRuntimeInstalled = (input: PinnedRuntimeInstallInput) =>
@@ -1246,7 +1248,7 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
     const target = path.join(versionsDir, `${PINNED_RUNTIME_PRUNED_PREFIX}${version}`);
     // Renaming first means an interrupted removal never leaves a partial tree that still carries
     // its sentinel and would pass for a complete install.
-    yield* removeTree(target, { force: true }).pipe(
+    yield* removeTree(target, { queue: "bulk", force: true }).pipe(
       Effect.andThen(fs.rename(versionDir, target)),
       Effect.andThen(Effect.sync(() => pruned.add(target))),
       Effect.catch((cause) =>
@@ -1275,7 +1277,7 @@ export const prunePinnedRuntimes = Effect.fn("cloud.pinned_runtime.prune")(funct
   const removed: Array<string> = [];
   for (const target of pruned) {
     const name = path.basename(target);
-    yield* removeTree(target, { force: true }).pipe(
+    yield* removeTree(target, { queue: "bulk", force: true }).pipe(
       Effect.andThen(
         Effect.sync(() => {
           if (name.startsWith(PINNED_RUNTIME_PRUNED_PREFIX)) {

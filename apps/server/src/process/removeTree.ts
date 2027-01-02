@@ -15,14 +15,17 @@ import {
 import { filesystemIdentity } from "../../../../scripts/lib/worktree-identity.ts";
 import { runRemoveTreeChild } from "./removeTreeChild.ts";
 
-const removals = Semaphore.makeUnsafe(2);
-// A baseline blocks the turn until its finalizer finishes, even after the capture times out.
-const gitScratchRemovals = Semaphore.makeUnsafe(2);
+const bulkRemovals = Semaphore.makeUnsafe(2);
+// Foreground folders (review start, account checks, Git scratch, browser startup, HTML preview)
+// never wait behind long bulk checkout or runtime deletes.
+const foregroundRemovals = Semaphore.makeUnsafe(4);
 const REMOVAL_LIMIT_MS = 60 * 60_000;
 
+type RemovalQueue = "bulk" | "foreground";
+
 interface RemovalOptions {
+  readonly queue: RemovalQueue;
   readonly force?: boolean;
-  readonly gitScratch?: boolean;
   readonly checkout?: {
     readonly identity: string;
     readonly finishedNs?: bigint;
@@ -74,7 +77,24 @@ function removeInNode(root: string, identity: string, keepGitFile: boolean, sign
   });
 }
 
-async function removeOnDisk(target: string, options: RemovalOptions, signal: AbortSignal) {
+function platformError(target: string, cause: NodeJS.ErrnoException) {
+  return PlatformError.systemError({
+    _tag:
+      cause.code === "ENOENT"
+        ? "NotFound"
+        : cause.code === "EBUSY"
+          ? "Busy"
+          : cause.code === "EACCES" || cause.code === "EPERM"
+            ? "PermissionDenied"
+            : "Unknown",
+    module: "FileSystem",
+    method: "remove",
+    pathOrDescriptor: target,
+    cause,
+  });
+}
+
+async function inspectTarget(target: string, options: RemovalOptions) {
   const root = NodePath.resolve(target);
   if (!NodePath.isAbsolute(target) || NodePath.dirname(root) === root)
     throw new Error("Refusing to delete a root");
@@ -82,16 +102,30 @@ async function removeOnDisk(target: string, options: RemovalOptions, signal: Abo
     if (options.force && error.code === "ENOENT") return undefined;
     throw error;
   });
-  signal.throwIfAborted();
-  if (!stat) return;
+  if (!stat) return undefined;
   if (
     options.checkout &&
     (!stat.isDirectory() ||
       filesystemIdentity(stat.ino, stat.birthtimeNs) !== options.checkout.identity)
   )
     throw new Error("Checkout changed");
-  if (!stat.isDirectory()) return NodeFSP.unlink(root);
-  if (!windowsSetupHost || (options.gitScratch && !options.checkout))
+  return { root, stat };
+}
+
+async function unlinkLeaf(root: string, force: boolean | undefined) {
+  await NodeFSP.unlink(root).catch((error: NodeJS.ErrnoException) => {
+    if (force && error.code === "ENOENT") return;
+    throw error;
+  });
+}
+
+async function removeDirectoryOnDisk(target: string, options: RemovalOptions, signal: AbortSignal) {
+  const inspected = await inspectTarget(target, options);
+  signal.throwIfAborted();
+  if (!inspected) return;
+  const { root, stat } = inspected;
+  if (!stat.isDirectory()) return unlinkLeaf(root, options.force);
+  if (!windowsSetupHost || (options.queue === "foreground" && !options.checkout))
     return removeInNode(
       root,
       [stat.dev, stat.ino, stat.birthtimeNs].join("/"),
@@ -123,31 +157,28 @@ async function removeOnDisk(target: string, options: RemovalOptions, signal: Abo
 
 export const removeTree = Effect.fn("RemoveTree.remove")(function* (
   target: string,
-  options: RemovalOptions = {},
+  options: RemovalOptions,
 ) {
-  const slots = options.gitScratch ? gitScratchRemovals : removals;
+  // Missing paths, root checks, and leaf links never wait on a directory-removal permit.
+  const initial = yield* Effect.tryPromise({
+    try: async () => {
+      const inspected = await inspectTarget(target, options);
+      if (!inspected) return "done" as const;
+      if (!inspected.stat.isDirectory()) {
+        await unlinkLeaf(inspected.root, options.force);
+        return "done" as const;
+      }
+      return "directory" as const;
+    },
+    catch: (cause) => platformError(target, cause as NodeJS.ErrnoException),
+  });
+  if (initial === "done") return;
+
+  const slots = options.queue === "foreground" ? foregroundRemovals : bulkRemovals;
   return yield* Effect.callback<void, PlatformError.PlatformError>((resume, signal) => {
-    const closed = removeOnDisk(target, options, signal).then(
+    const closed = removeDirectoryOnDisk(target, options, signal).then(
       () => resume(Effect.void),
-      (cause: NodeJS.ErrnoException) =>
-        resume(
-          Effect.fail(
-            PlatformError.systemError({
-              _tag:
-                cause.code === "ENOENT"
-                  ? "NotFound"
-                  : cause.code === "EBUSY"
-                    ? "Busy"
-                    : cause.code === "EACCES" || cause.code === "EPERM"
-                      ? "PermissionDenied"
-                      : "Unknown",
-              module: "FileSystem",
-              method: "remove",
-              pathOrDescriptor: target,
-              cause,
-            }),
-          ),
-        ),
+      (cause: NodeJS.ErrnoException) => resume(Effect.fail(platformError(target, cause))),
     );
     // Interruption signals the child, but the caller's workspace lease must outlive its pipes.
     return Effect.promise(() => closed);
@@ -157,8 +188,8 @@ export const removeTree = Effect.fn("RemoveTree.remove")(function* (
 export const temporaryTree = (
   fs: FileSystem.FileSystem,
   options: Parameters<FileSystem.FileSystem["makeTempDirectory"]>[0],
-  removal?: Pick<RemovalOptions, "gitScratch">,
+  removal: Pick<RemovalOptions, "queue">,
 ) =>
   Effect.acquireRelease(fs.makeTempDirectory(options), (directory) =>
-    removeTree(directory, { ...removal, force: true }).pipe(Effect.ignore({ log: true })),
+    removeTree(directory, { queue: removal.queue, force: true }).pipe(Effect.ignore({ log: true })),
   );

@@ -1005,7 +1005,7 @@ const make = Effect.gen(function* () {
       }
     }
     const removeLeftovers = (target: string) =>
-      removeTree(target, { force: true }).pipe(
+      removeTree(target, { queue: "bulk", force: true }).pipe(
         Effect.catch(failNamingFolderHolders(target)),
         Effect.as(true),
         Effect.catch((cause) =>

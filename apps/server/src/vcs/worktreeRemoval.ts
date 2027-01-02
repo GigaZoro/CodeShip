@@ -867,7 +867,10 @@ const finishRemoval = Effect.fnUntraced(function* <A, E, R>(
       try: async () => (await NodeFSP.lstat(record, { bigint: true })).mtimeNs,
       catch: removalIoError("inspect removal record", record),
     });
-    yield* removeTree(stage, { checkout: { identity: directory, finishedNs } }).pipe(
+    yield* removeTree(stage, {
+      queue: "bulk",
+      checkout: { identity: directory, finishedNs },
+    }).pipe(
       Effect.tapError(() => (resume ? Effect.void : restore.pipe(Effect.ignore({ log: true })))),
     );
     yield* checkStage;

@@ -410,10 +410,14 @@ const make = Effect.gen(function* () {
         }),
       );
       if (replacing) {
-        yield* removeTree(backup, { force: true }).pipe(Effect.ignore);
+        yield* removeTree(backup, { queue: "foreground", force: true }).pipe(Effect.ignore);
       }
     });
-    yield* publish.pipe(Effect.ensuring(removeTree(staging, { force: true }).pipe(Effect.ignore)));
+    yield* publish.pipe(
+      Effect.ensuring(
+        removeTree(staging, { queue: "foreground", force: true }).pipe(Effect.ignore),
+      ),
+    );
   });
 
   /** Accounts on one provider home read the same skills, so each picks up a change to them. */

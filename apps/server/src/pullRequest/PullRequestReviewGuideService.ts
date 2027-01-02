@@ -316,10 +316,14 @@ const make = Effect.gen(function* () {
       },
       { concurrency: 4 },
     );
-    const directory = yield* temporaryTree(fileSystem, {
-      directory: config.worktreesDir,
-      prefix: "review-guide-",
-    });
+    const directory = yield* temporaryTree(
+      fileSystem,
+      {
+        directory: config.worktreesDir,
+        prefix: "review-guide-",
+      },
+      { queue: "bulk" },
+    );
     const path = `${directory}/checkout`;
     yield* git.execute({
       operation: "PullRequestReviewGuideService.addWorktree",

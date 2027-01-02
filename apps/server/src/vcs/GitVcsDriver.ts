@@ -1570,7 +1570,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             ),
           ),
         (directory) =>
-          removeTree(directory, { force: true, gitScratch: true }).pipe(
+          removeTree(directory, { queue: "foreground", force: true }).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("Could not remove private checkpoint objects", {
                 reason: cause.reason._tag,

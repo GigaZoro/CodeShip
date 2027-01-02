@@ -762,7 +762,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
         continue;
       const directory = path.join(managedDirectory, entry);
       if (leases.has(directory)) continue;
-      yield* removeTree(directory, { force: true }).pipe(Effect.ignore);
+      yield* removeTree(directory, { queue: "bulk", force: true }).pipe(Effect.ignore);
     }
   }).pipe(
     gate.withPermitsIfAvailable(1),
@@ -837,10 +837,14 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
         yield* activate();
         return;
       }
-      const staging = yield* temporaryTree(fs, {
-        directory: managedDirectory,
-        prefix: ".install-",
-      });
+      const staging = yield* temporaryTree(
+        fs,
+        {
+          directory: managedDirectory,
+          prefix: ".install-",
+        },
+        { queue: "bulk" },
+      );
       const archivePath = path.join(staging, "download.tar.gz");
       const runtime = path.join(staging, "runtime");
       yield* fs.makeDirectory(runtime);
@@ -1206,7 +1210,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
                 );
             }
           }
-          yield* removeTree(managedDirectory, { force: true });
+          yield* removeTree(managedDirectory, { queue: "bulk", force: true });
           yield* SubscriptionRef.update(
             state,
             (current) =>
@@ -1253,7 +1257,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
           onSome: (date) => date.getTime(),
         });
         if (now - modifiedAt < STAGING_STALE_AFTER_MS) continue;
-        yield* removeTree(target, { force: true }).pipe(Effect.ignore);
+        yield* removeTree(target, { queue: "bulk", force: true }).pipe(Effect.ignore);
       }
       // Keep the empty root to avoid racing new staging directories; unreadable roots remain removable.
       const remaining = yield* fs.readDirectory(managedDirectory).pipe(Effect.option);

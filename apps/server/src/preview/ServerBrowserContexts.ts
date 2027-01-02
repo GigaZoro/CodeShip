@@ -319,7 +319,10 @@ export class ServerBrowserContexts {
         await context?.close();
       }
       await Effect.runPromise(
-        removeTree(profileDirectory(this.options.profilesDir, profileId), { force: true }),
+        removeTree(profileDirectory(this.options.profilesDir, profileId), {
+          queue: "foreground",
+          force: true,
+        }),
       );
     })();
     this.clearing.set(key, clearing);

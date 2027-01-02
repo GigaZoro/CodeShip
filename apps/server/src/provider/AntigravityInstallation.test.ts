@@ -117,9 +117,9 @@ interface HarnessOptions {
 
 const stagingReleases = new WeakMap<FileSystem.FileSystem, Deferred.Deferred<void>>();
 const makeTemporaryTree = TreeRemoval.temporaryTree;
-vi.spyOn(TreeRemoval, "temporaryTree").mockImplementation((fs, settings) => {
+vi.spyOn(TreeRemoval, "temporaryTree").mockImplementation((fs, settings, removal) => {
   const released = stagingReleases.get(fs);
-  const create = makeTemporaryTree(fs, settings);
+  const create = makeTemporaryTree(fs, settings, removal);
   // Finalizers run in reverse order. Notify the test only once the real deletion has closed.
   return settings?.prefix === ".install-" && released
     ? Effect.addFinalizer(() => Deferred.succeed(released, undefined)).pipe(Effect.andThen(create))

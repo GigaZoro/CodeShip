@@ -561,7 +561,7 @@ const scratchDirectory = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   return yield* Effect.acquireRelease(
     fileSystem.makeTempDirectory({ prefix: "t3-html-preview-" }),
-    (directory) => removeTree(directory).pipe(Effect.ignore),
+    (directory) => removeTree(directory, { queue: "foreground" }).pipe(Effect.ignore),
   ).pipe(
     Effect.mapError(
       (cause) =>

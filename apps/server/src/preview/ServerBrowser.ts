@@ -1230,7 +1230,9 @@ const make = Effect.gen(function* () {
       if (tab.isolatedContext) void closed.then(() => page.context().close()).catch(constVoid);
     }
     void tab.recording?.encoder.close().catch(constVoid);
-    void runPromise(removeTree(downloadDir(tab), { force: true })).catch(constVoid);
+    void runPromise(removeTree(downloadDir(tab), { queue: "foreground", force: true })).catch(
+      constVoid,
+    );
     reportLiveTabs();
     if (closeSession) {
       runFork(manager.close({ threadId: tab.threadId, tabId: tab.tabId }).pipe(Effect.ignore));
@@ -1657,7 +1659,7 @@ const make = Effect.gen(function* () {
 
   const downloadsRoot = NodePath.join(config.stateDir, "server-browser", "downloads");
   // Saved downloads are indexed in memory, so an earlier run's files can never be opened again.
-  yield* removeTree(downloadsRoot, { force: true }).pipe(
+  yield* removeTree(downloadsRoot, { queue: "foreground", force: true }).pipe(
     Effect.mapError((cause) => new ServerBrowserDownloadsCleanupError({ cause })),
     Effect.catch((cause) =>
       Effect.logWarning("server preview could not clear earlier downloads", { cause }),

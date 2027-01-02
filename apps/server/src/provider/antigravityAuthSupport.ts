@@ -509,7 +509,7 @@ export const acquireAntigravityRuntimeTemp = Effect.fn("AntigravityAuth.acquireR
     return yield* Effect.acquireRelease(
       fs.makeTempDirectory({ directory: root, prefix: "run-" }),
       (directory) => {
-        const remove = removeTree(directory, { force: true });
+        const remove = removeTree(directory, { queue: "foreground", force: true });
         const warn = (error: PlatformError.PlatformError) =>
           Effect.logWarning("Could not remove an Antigravity runtime temp directory.", {
             reason: error.reason._tag,

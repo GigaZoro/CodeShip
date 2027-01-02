@@ -416,7 +416,9 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
   const removeReleaseDirectory = Effect.fn("AntigravityInstallation.removeReleaseDirectory")(
     function* (directory: string) {
       yield* unlockDirectoryTree(directory);
-      yield* removeTree(directory, { force: true }).pipe(retryWhileWindowsHoldsHandles);
+      yield* removeTree(directory, { queue: "bulk", force: true }).pipe(
+        retryWhileWindowsHoldsHandles,
+      );
     },
   );
 
@@ -781,7 +783,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
         const profileDirectory = yield* Effect.acquireRelease(
           fs.makeTempDirectory({ prefix: "t3-antigravity-validate-" }),
           (directory) =>
-            removeTree(directory, { force: true }).pipe(
+            removeTree(directory, { queue: "foreground", force: true }).pipe(
               retryWhileWindowsHoldsHandles,
               Effect.orDie,
             ),
@@ -970,10 +972,14 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
           `Antigravity needs at least ${Math.ceil(required / 1024 / 1024)} MiB of free space to install.`,
         );
       }
-      const staging = yield* temporaryTree(fs, {
-        directory: versionsDirectory,
-        prefix: ".install-",
-      });
+      const staging = yield* temporaryTree(
+        fs,
+        {
+          directory: versionsDirectory,
+          prefix: ".install-",
+        },
+        { queue: "bulk" },
+      );
       yield* Effect.addFinalizer(() => unlockDirectoryTree(staging).pipe(Effect.ignore));
       const archivePath = path.join(staging, "download");
       const pairDirectory = path.join(staging, "runtime");
@@ -1591,7 +1597,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
                     yield* unlockDirectoryTree(versionsDirectory);
                   }
                 }
-                yield* removeTree(managedDirectory, { force: true }).pipe(
+                yield* removeTree(managedDirectory, { queue: "bulk", force: true }).pipe(
                   retryWhileWindowsHoldsHandles,
                 );
               }),

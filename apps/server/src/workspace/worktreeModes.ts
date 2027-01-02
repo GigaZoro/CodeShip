@@ -107,7 +107,11 @@ export const reproduceTrackedModes = Effect.fn("WorktreeRelease.reproduceTracked
   const path = yield* Path.Path;
   yield* modeRows(cwd, files, index);
   const temporary = () =>
-    temporaryTree(fs, { directory: path.dirname(cwd), prefix: ".t3-restore-" });
+    temporaryTree(
+      fs,
+      { directory: path.dirname(cwd), prefix: ".t3-restore-" },
+      { queue: "foreground" },
+    );
   const stage = yield* temporary();
   const destination = trial ? yield* temporary() : cwd;
   yield* checkout(

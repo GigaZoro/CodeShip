@@ -3335,7 +3335,9 @@ const checkSavedTree = Effect.fn("WorktreeRelease.checkSavedTree")(function* (
   if (!names.length) return "The saved tree has no tracked files.";
   // When resuming, the project's index belongs to an unrelated branch.
   const dir =
-    operation !== "inspect" ? yield* temporaryTree(fs, { prefix: "codeship-verify-" }) : null;
+    operation !== "inspect"
+      ? yield* temporaryTree(fs, { prefix: "codeship-verify-" }, { queue: "bulk" })
+      : null;
   const indexFile = dir ? NodePath.join(dir, "index") : undefined;
   if (indexFile) yield* readGit(cwd, ["read-tree", head], { indexFile });
   const attributes = yield* readGit(

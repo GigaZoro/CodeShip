@@ -115,7 +115,7 @@ const installTool = Effect.fn("DeviceToolchain.installTool")(function* (
   if (yield* isInstalled(fs, paths, spec.version)) return paths;
 
   const parentDir = path.dirname(paths.installDir);
-  yield* removeTree(paths.installDir, { force: true }).pipe(
+  yield* removeTree(paths.installDir, { queue: "bulk", force: true }).pipe(
     Effect.mapError(fail("removing an incomplete install")),
   );
   yield* fs
@@ -188,7 +188,9 @@ const installTool = Effect.fn("DeviceToolchain.installTool")(function* (
         ),
       );
     return paths;
-  }).pipe(Effect.ensuring(removeTree(stagingDir, { force: true }).pipe(Effect.ignore)));
+  }).pipe(
+    Effect.ensuring(removeTree(stagingDir, { queue: "bulk", force: true }).pipe(Effect.ignore)),
+  );
 });
 
 const ensureTool = Effect.fn("DeviceToolchain.ensureTool")(function* (

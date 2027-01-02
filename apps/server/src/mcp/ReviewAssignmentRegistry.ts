@@ -204,7 +204,7 @@ const make = Effect.gen(function* () {
   };
 
   const removeWorkspace = (cwd: string) =>
-    removeTree(cwd, { force: true }).pipe(
+    removeTree(cwd, { queue: "foreground", force: true }).pipe(
       Effect.catchTags({
         PlatformError: (cause) =>
           Effect.logWarning("could not remove a restricted review workspace", { cause }),
@@ -401,7 +401,7 @@ const make = Effect.gen(function* () {
           base,
           NodeCrypto.createHash("sha256").update(input.threadId).digest("hex"),
         );
-        yield* removeTree(workspace, { force: true });
+        yield* removeTree(workspace, { queue: "foreground", force: true });
         yield* fileSystem.makeDirectory(workspace);
         // Revoked or evicted during the file work: refuse now rather than at attestation.
         if (currentBroker(input.handle) !== broker) {

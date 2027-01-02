@@ -486,7 +486,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     function* (target: string) {
       const trashed = `${target}.trash-${NodeCrypto.randomUUID()}`;
       yield* fileSystem.rename(target, trashed);
-      yield* removeTree(trashed);
+      yield* removeTree(trashed, { queue: "bulk" });
     },
     // Uninterruptible: deleting is not resumable, and a half-deleted folder must not be left named.
     (effect) => Effect.ignore(Effect.uninterruptible(effect)),
@@ -694,7 +694,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
       const info = yield* fileSystem.stat(target);
       const modified = Option.getOrUndefined(info.mtime)?.getTime() ?? 0;
       if ((yield* Clock.currentTimeMillis) - modified > maxAgeMs) {
-        yield* removeTree(target);
+        yield* removeTree(target, { queue: "bulk" });
       }
     },
     (effect) => Effect.ignore(effect),
@@ -761,7 +761,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
           return (yield* withIndex(["read-tree", "-m", "-u", from.tree, target.tree])) !== null;
         }).pipe(Effect.orElseSucceed(() => false));
         if (!built) {
-          yield* removeTree(stagingFiles).pipe(Effect.ignore);
+          yield* removeTree(stagingFiles, { queue: "bulk" }).pipe(Effect.ignore);
           yield* fileSystem.remove(stagingIndex).pipe(Effect.ignore);
         }
       }

@@ -2962,7 +2962,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         );
       }),
       (privateObjects) =>
-        removeTree(privateObjects, { force: true, gitScratch: true }).pipe(
+        removeTree(privateObjects, { queue: "foreground", force: true }).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("Could not remove a background Git fetch's object directory", cause),
           ),
@@ -8385,7 +8385,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       {
         prefix: "t3code-landing-",
       },
-      { gitScratch: true },
+      { queue: "foreground" },
     );
     yield* runGit(operation, scratch, [
       "init",
@@ -8577,7 +8577,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           const scratch = yield* temporaryTree(
             fileSystem,
             { prefix: "t3code-merge-check-" },
-            { gitScratch: true },
+            { queue: "foreground" },
           ).pipe(
             Effect.mapError(
               (cause) =>

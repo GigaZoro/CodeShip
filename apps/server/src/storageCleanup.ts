@@ -3333,7 +3333,7 @@ const make = Effect.gen(function* () {
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
               const admissionHold = yield* beginRemoval;
               if (admissionHold !== null) return keep(admissionHold);
-              yield* removeTree(worktreePath).pipe(
+              yield* removeTree(worktreePath, { queue: "bulk" }).pipe(
                 during("removeScratchFolder"),
                 Effect.catch(failNamingFolderHolders(worktreePath)),
               );
@@ -4121,13 +4121,13 @@ const make = Effect.gen(function* () {
       const stat = yield* fs.lstat(target);
       if (stat.type === "SymbolicLink") continue;
       if (deletedKeys.has(entry)) {
-        yield* removeTree(target, { force: true });
+        yield* removeTree(target, { queue: "bulk", force: true });
         continue;
       }
       if (logsAfterDays === null) continue;
       const modified = Option.getOrNull(stat.mtime);
       if (modified !== null && modified.getTime() < now - logsAfterDays * DAY_MS) {
-        yield* removeTree(target, { force: true });
+        yield* removeTree(target, { queue: "bulk", force: true });
       }
     }
   });
