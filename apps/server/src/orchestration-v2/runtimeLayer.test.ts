@@ -20297,11 +20297,13 @@ it.layer(layerSharedApplicationDataPlaneTest, perTest)("thread opens", (it) => {
           ],
         });
 
-        yield* TestClock.adjust("14 days");
+        // Just past the merge window. Every background loop wakes through simulated time, so the
+        // full half-life is left to recordThreadOpen's own test.
+        yield* TestClock.adjust("10 minutes");
         yield* visit({});
         yield* visit({ opened: true });
         const later = yield* opens;
-        assert.closeTo(later!.score, 1 + 2 ** (-(14 * 24 * 60 + 1) / (14 * 24 * 60)), 1e-9);
+        assert.closeTo(later!.score, 1 + 2 ** (-11 / (14 * 24 * 60)), 1e-9);
         assert.equal(later!.openedAt, DateTime.toEpochMillis(yield* DateTime.now));
         // Opening without a query keeps each pick and its time.
         assert.deepEqual(later!.picks, [
