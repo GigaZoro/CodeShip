@@ -627,6 +627,53 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32" || !holds)(
         }).pipe(Effect.scoped),
     );
 
+    it.live("lets the number go once its FIFO is gone, and only then", () =>
+      Effect.gen(function* () {
+        const dir = yield* tempDir;
+        const hold = (fifo: string) => {
+          const held = holdProcessGroup(
+            { command: "sh", args: ["-c", "exit 0"] },
+            { fd: 3, beacon: 4, fifo, lookSeconds: 1 },
+          )!;
+          const child = NodeChildProcess.spawn(held.command, held.args, {
+            detached: true,
+            stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"],
+          });
+          const beacon = holderPipe(child, 4).resume();
+          return {
+            started: exited(child),
+            pipe: holderPipe(child, 3),
+            beacon,
+            gone: closed(beacon),
+          };
+        };
+        const kept = NodePath.join(dir, "kept");
+        const live = NodePath.join(dir, "live");
+        const moved = NodePath.join(dir, "moved");
+        NodeFS.mkdirSync(live);
+        // Moved rather than removed, so that this can still reach a holder that does not quit.
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            releaseFifoHolder(kept);
+            releaseFifoHolder(NodePath.join(moved, "holder"));
+          }),
+        );
+        const reached = hold(kept);
+        const unmade = hold(NodePath.join(dir, "missing", "holder"));
+        const left = hold(NodePath.join(live, "holder"));
+        yield* Effect.all([reached.started, unmade.started, left.started]);
+
+        NodeFS.renameSync(live, moved);
+        yield* left.gone;
+        expect(isFifoHolderHeld(kept)).toBe(true);
+        expect(unmade.beacon.closed).toBe(false);
+
+        releaseFifoHolder(kept);
+        unmade.pipe.end();
+        yield* Effect.all([reached.gone, unmade.gone]);
+      }).pipe(Effect.scoped),
+    );
+
     // No later process could reach such a holder to stop the group, as it reaches one by its FIFO.
     it.live("where its FIFO cannot be made, a holder ends a claimed group at its pipe's EOF", () =>
       Effect.gen(function* () {
