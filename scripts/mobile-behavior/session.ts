@@ -12,14 +12,19 @@ import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
-import { holdProcessGroup, ownProcessGroup } from "@t3tools/shared/processGroup";
 
 import { APP_ID, DeviceError, makeDevice, SCHEME, type ProbeState } from "./device.ts";
-import { freePort, startEnvironment, uuid, type EnvironmentOptions } from "./environment.ts";
+import {
+  endingWithOwner,
+  freePort,
+  OWNER_FD,
+  startEnvironment,
+  uuid,
+  type EnvironmentOptions,
+} from "./environment.ts";
 import { serveReleaseBytecode } from "./release-bytecode.ts";
 
 const REPO_ROOT = NodePath.resolve(import.meta.dirname, "../..");
-const METRO_HOLDER_FD = 3;
 
 /** This machine's address as the simulator sees it: the tailnet address, else the first LAN IPv4. */
 export function reachableHost(): string {
@@ -38,7 +43,10 @@ export function reachableHost(): string {
  */
 export type Build = "dev" | "release";
 
-/** Metro with the behavior probe compiled in, stopped with its process group when the scope ends. */
+/**
+ * Metro with the behavior probe compiled in, stopped with its process group when the scope ends or
+ * this process is killed.
+ */
 export const startMetro = Effect.fn("session.startMetro")(function* (input: {
   readonly host: string;
   readonly out: string;
@@ -53,7 +61,7 @@ export const startMetro = Effect.fn("session.startMetro")(function* (input: {
   // In release mode the app opens the bytecode proxy on `port`, which fronts Metro.
   const metroPort = release ? yield* freePort() : port;
   const log = NodeFS.openSync(NodePath.join(input.out, "metro.log"), "w");
-  const launch = {
+  const launch = yield* endingWithOwner({
     command: "npx",
     args: [
       "expo",
@@ -77,35 +85,17 @@ export const startMetro = Effect.fn("session.startMetro")(function* (input: {
       REACT_NATIVE_PACKAGER_HOSTNAME: input.host,
       ...input.env,
     },
-  };
-  const held = holdProcessGroup(launch, { fd: METRO_HOLDER_FD });
+  });
   yield* Effect.acquireRelease(
-    Effect.sync(() => {
-      const child = NodeChildProcess.spawn(
-        held?.command ?? launch.command,
-        held?.args ?? launch.args,
-        {
-          cwd: launch.cwd,
-          detached: true,
-          stdio: ["ignore", log, log, held === undefined ? "ignore" : "pipe"],
-          env: launch.env,
-        },
-      );
-      return {
-        child,
-        group: ownProcessGroup(child, held === undefined ? undefined : METRO_HOLDER_FD),
-      };
-    }),
-    ({ child, group }) =>
-      Effect.sync(() => {
-        if (child.pid === undefined) return;
-        try {
-          group.signal("SIGTERM");
-        } catch (error) {
-          if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
-        }
-        group.release();
+    Effect.sync(() =>
+      NodeChildProcess.spawn(launch.command, launch.args, {
+        cwd: launch.cwd,
+        detached: true,
+        stdio: ["ignore", log, log, "pipe"],
+        env: launch.env,
       }),
+    ),
+    (child) => Effect.sync(() => child.stdio[OWNER_FD]?.destroy()),
   );
   const metro = `http://${input.host}:${port}`;
   for (let attempt = 0; ; attempt++) {

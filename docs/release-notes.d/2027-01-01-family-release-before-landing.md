@@ -6,6 +6,7 @@
 - Maintainers: the proof no longer fails now and then on Windows. Its scripted agent named sessions after its process id, which Windows soon gives to another agent, so two chats could share one session (AB#24313).
 - Maintainers: the proof and the mobile behavior runs recover when their connection to the test server drops more than five minutes after the start. Before, they signed in again with a ticket that had run out (AB#24305).
 - Maintainers: the proof and the mobile behavior runs no longer touch your repository when a git hook or `git rebase --exec` starts them. Before, git's own settings sent the first commit of their test repository to the branch you were on, with your unfinished work in it (AB#25177).
-- Maintainers: the proof and the mobile behavior runs stop their test server when you, a time limit or a crash ends them. Before, the server and its helpers kept running on macOS and Linux (AB#25177).
-- Maintainers: the test repository of these runs ignores your own git settings, so they also work when you sign every commit or use your own git hooks (AB#25177).
+- Maintainers: the proof and the mobile behavior runs stop their test server and Metro when you, a time limit or a crash ends them. Before, these and their helpers kept running on macOS and Linux. Where nothing could stop them, as in a container without an init process, a run now says so and does not start (AB#25177).
+- Maintainers: the dev container has an init process, so these runs work in it. Rebuild a container you already have (AB#25177).
+- Maintainers: these runs ignore your own git settings, in their test server too, so they also work when you sign every commit or use your own git hooks (AB#25177).
 - Maintainers: when a `check:changed` step runs out of time, the message names the setting behind that step's own limit, also when two limits are equal (AB#24254).

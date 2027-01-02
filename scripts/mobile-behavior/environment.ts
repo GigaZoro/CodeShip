@@ -23,8 +23,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { WsRpcGroup } from "@t3tools/contracts/rpc";
-import { holdProcessGroup } from "@t3tools/shared/processGroup";
-import { unsetInheritedGitRepositoryEnv } from "@t3tools/shared/testing/gitRepositoryEnv";
+import { type GroupLaunch, holdProcessGroup } from "@t3tools/shared/processGroup";
 import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -89,13 +88,28 @@ export const waitForEnvironment = (origin: string) =>
     }),
   );
 
-/** Runs a server CLI command and returns both output streams. */
-const runCli = (args: ReadonlyArray<string>) =>
+/**
+ * The environment of a program the fixture starts, with `home` as its home folder. It keeps out the
+ * user's settings and skills, and all that the hook or `git rebase --exec` around this process hands
+ * on: the repository to work on, its settings and its hooks.
+ */
+export const fixtureEnv = (home: string): NodeJS.ProcessEnv => ({
+  ...Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => !/^(GIT_.*|XDG_CONFIG_HOME)$/i.test(name)),
+  ),
+  GIT_CONFIG_NOSYSTEM: "1",
+  HOME: home,
+  ...(HostProcess.Platform.defaultValue() === "win32" && { USERPROFILE: home }),
+});
+
+/** Runs a server CLI command in the server's own environment and returns both output streams. */
+const runCli = (home: string, args: ReadonlyArray<string>) =>
   Effect.try({
     try: () => {
       const result = NodeChildProcess.spawnSync("node", ["apps/server/src/bin.ts", ...args], {
         cwd: REPO_ROOT,
         encoding: "utf8",
+        env: fixtureEnv(home),
       });
       if (result.status !== 0) throw new Error(result.stderr);
       return { stdout: result.stdout, stderr: result.stderr };
@@ -104,22 +118,11 @@ const runCli = (args: ReadonlyArray<string>) =>
       new EnvironmentError({ message: `bin.ts ${args.join(" ")} failed: ${cause}` }),
   });
 
-/**
- * Runs git in `cwd`, whichever repository the hook or `git rebase --exec` around this process names,
- * and without the settings of its user or that git command: they can ask for a signing key that only
- * the user's own checkouts name, or run hooks. Windows needs `core.longpaths`, often a system setting.
- */
+/** Runs git in `cwd`, also its home. Windows needs `core.longpaths`, often a system setting. */
 export const git = (cwd: string, ...args: ReadonlyArray<string>) =>
   NodeChildProcess.execFileSync("git", ["-C", cwd, "-c", "core.longpaths=true", ...args], {
     encoding: "utf8",
-    env: {
-      ...process.env,
-      GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_COUNT: undefined,
-      GIT_CONFIG_PARAMETERS: undefined,
-      ...unsetInheritedGitRepositoryEnv(process.env, HostProcess.Platform.defaultValue()),
-    },
+    env: fixtureEnv(cwd),
     maxBuffer: GIT_OUTPUT_MAX_BYTES,
   }).trim();
 
@@ -185,8 +188,33 @@ export interface EnvironmentOptions {
   readonly serverEnv?: Readonly<Record<string, string>>;
 }
 
-const OWNER_FD = 3;
+/** The fd of a process from `endingWithOwner` whose pipe this process keeps open. */
+export const OWNER_FD = 3;
 const STOP_SECONDS = 10;
+// Bash changes these, so it declines to hold the group of a command that should get them as given.
+const SHELL_SETTINGS = /^(BASH.*|LC_ALL|PPID|SHELLOPTS|SHLVL)$/;
+
+/**
+ * `launch`, for a detached POSIX process whose group stops once its `OWNER_FD` pipe ends, as it does
+ * when this process is killed: a signal to this process's own group passes it by. Fails where nothing
+ * can hold the group, since the process would then run on.
+ */
+export const endingWithOwner = Effect.fn("environment.endingWithOwner")(function* (
+  launch: GroupLaunch & { readonly env: NodeJS.ProcessEnv },
+) {
+  const env = Object.fromEntries(
+    Object.entries(launch.env).filter(([name]) => !SHELL_SETTINGS.test(name)),
+  );
+  const held = holdProcessGroup(
+    { ...launch, env },
+    { fd: OWNER_FD, endGroupAfterSeconds: STOP_SECONDS },
+  );
+  if (held === undefined)
+    return yield* new EnvironmentError({
+      message: `Nothing would end ${launch.command} with this process. That takes ${launch.command} on the PATH, bash, and an init that reaps orphans, as "docker run --init" starts.`,
+    });
+  return { ...launch, ...held, env };
+});
 
 /**
  * Runs the fixture server until the scope ends, which also ends what the server left running: its
@@ -197,10 +225,11 @@ const STOP_SECONDS = 10;
 export const startServerProcess = Effect.fn("environment.startServerProcess")(
   function* (input: {
     readonly args: ReadonlyArray<string>;
-    readonly env: Readonly<Record<string, string>>;
+    readonly env: NodeJS.ProcessEnv;
     readonly log: string;
   }) {
     const fs = yield* FileSystem.FileSystem;
+    const windows = yield* HostProcess.isWindows;
     const spawner = endingWindowsTrees(
       yield* ChildProcessSpawner.ChildProcessSpawner,
       yield* HostProcess.Platform,
@@ -209,21 +238,14 @@ export const startServerProcess = Effect.fn("environment.startServerProcess")(
     // Older than the server in this scope, so it closes later: the log also gets what the server
     // writes while it stops.
     const logScope = yield* Scope.fork(yield* Effect.scope);
-    // On POSIX the server has a group of its own, which a signal to this process's group passes by.
-    const launch = {
-      command: "node",
-      args: input.args,
-      cwd: REPO_ROOT,
-      env: { ...process.env, ...input.env },
-    };
-    const held = holdProcessGroup(launch, { fd: OWNER_FD, endGroupAfterSeconds: STOP_SECONDS });
-    const { command, args } = held ?? launch;
+    const server = { command: "node", args: input.args, cwd: REPO_ROOT, env: input.env };
+    const { command, args, cwd, env } = windows ? server : yield* endingWithOwner(server);
     const child = yield* spawner.spawn(
       ChildProcess.make(command, args, {
-        cwd: launch.cwd,
-        env: launch.env,
+        cwd,
+        env,
         stdin: "ignore",
-        ...(held && { additionalFds: { [`fd${OWNER_FD}`]: { type: "input" as const } } }),
+        ...(!windows && { additionalFds: { [`fd${OWNER_FD}`]: { type: "input" as const } } }),
         forceKillAfter: Duration.seconds(STOP_SECONDS),
       }),
     );
@@ -337,13 +359,12 @@ export const startEnvironment = Effect.fn("environment.start")(function* (
       "warn",
       workspace,
     ],
-    // A scratch HOME keeps the user's own skills and config out of the app under test.
-    env: { ...input.serverEnv, HOME: home, ...(windows ? { USERPROFILE: home } : {}) },
+    env: { ...fixtureEnv(home), ...input.serverEnv },
     log: NodePath.join(input.baseDir, "server.log"),
   });
   const origin = `http://127.0.0.1:${port}`;
   const descriptor = yield* waitForEnvironment(origin);
-  const issued = yield* runCli([
+  const issued = yield* runCli(home, [
     "auth",
     "session",
     "issue",
@@ -538,6 +559,7 @@ export const startEnvironment = Effect.fn("environment.start")(function* (
       until("running subagents", threadId, (value) =>
         value.subagents.length >= 2 ? value.subagents : undefined,
       ),
+    home,
     origin,
     environmentId,
     client,
@@ -586,7 +608,7 @@ export const startEnvironment = Effect.fn("environment.start")(function* (
     release: (key: string) =>
       Effect.sync(() => NodeFS.writeFileSync(NodePath.join(control, `release-${key}`), "")),
     pairingUrl: () =>
-      runCli([
+      runCli(home, [
         "auth",
         "pairing",
         "create",

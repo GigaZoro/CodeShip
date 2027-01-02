@@ -28,7 +28,13 @@ import {
   releaseRows,
   serverProblems,
 } from "./lib/family-release-outcome.ts";
-import { EVAL_INSTANCE, EVAL_MODEL, git, startEnvironment } from "./mobile-behavior/environment.ts";
+import {
+  EVAL_INSTANCE,
+  EVAL_MODEL,
+  fixtureEnv,
+  git,
+  startEnvironment,
+} from "./mobile-behavior/environment.ts";
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 const isRegistered = (repo: string, checkout: string) =>
@@ -73,6 +79,9 @@ const windowsShortDirectory = (directory: string) => {
   NodeAssert.equal(NodeFS.realpathSync.native(short), long);
   return NodePath.relative(short, long) === "" ? undefined : short;
 };
+
+// Every program of the fixture must do without its caller's git settings: git stops at once on these.
+process.env.GIT_CONFIG_PARAMETERS = "unreadable";
 
 let phase = "starting the disposable server";
 // Interrupted by SIGTERM, as `check:changed` sends at a time limit, it still stops its server.
@@ -175,7 +184,7 @@ NodeRuntime.runMain(
             "--durable-ref",
             "refs/heads/" + base,
           ],
-          { encoding: "utf8", signal },
+          { encoding: "utf8", env: fixtureEnv(env.home), signal },
         );
         command.child.stdin?.end();
         return command;

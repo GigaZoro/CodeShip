@@ -18,7 +18,12 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { RpcClient } from "effect/rpc";
 import * as TestClock from "effect/testing/TestClock";
 
-import { connectRpc, startServerProcess, waitForEnvironment } from "./environment.ts";
+import {
+  connectRpc,
+  endingWithOwner,
+  startServerProcess,
+  waitForEnvironment,
+} from "./environment.ts";
 
 const ENVIRONMENT = new URL("./environment.ts", import.meta.url).href;
 
@@ -112,7 +117,7 @@ it.live.each([
               `console.log(process.env.FIXTURE); console.error("warned"); ${leftover.source}
               setInterval(() => require("node:fs").existsSync(process.env.END) && process.exit(), 20);`,
             ],
-            env: { FIXTURE: "started", END: end },
+            env: { ...process.env, FIXTURE: "started", END: end },
             log,
           }).pipe(
             Effect.provideService(
@@ -140,46 +145,69 @@ it.live.each([
 );
 
 // As `check:changed` does to a step that does not stop in time: nothing of the owner runs any more.
-it.live("ends a fixture server with what it started when its owner is killed", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const log = path.join(yield* fs.makeTempDirectoryScoped(), "server.log");
-    const leftover = yield* leaderLeavingChild();
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const owner = yield* spawner.spawn(
-      ChildProcess.make(
-        process.execPath,
-        [
-          "--input-type=module",
-          "--eval",
-          `import * as NodeServices from "@effect/platform-node/NodeServices";
+it.live.each([
+  { environment: "a plain environment", env: {} },
+  // Bash cannot hand these on as it got them, so it would not hold the group of a command given one.
+  {
+    environment: "exported shell settings",
+    env: { SHELLOPTS: "braceexpand", BASH_COMPAT: "50", SHLVL: "none", LC_ALL: "t3_NONE.UTF-8" },
+  },
+])(
+  "ends a fixture server with what it started when its owner is killed in $environment",
+  ({ env }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const log = path.join(yield* fs.makeTempDirectoryScoped(), "server.log");
+      const leftover = yield* leaderLeavingChild();
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const owner = yield* spawner.spawn(
+        ChildProcess.make(
+          process.execPath,
+          [
+            "--input-type=module",
+            "--eval",
+            `import * as NodeServices from "@effect/platform-node/NodeServices";
           import * as Effect from "effect/Effect";
           import { startServerProcess } from ${JSON.stringify(ENVIRONMENT)};
           await Effect.runPromise(
             startServerProcess({
               args: ["-e", process.env.SERVER],
-              env: {},
+              env: process.env,
               log: process.env.LOG,
             }).pipe(Effect.andThen(Effect.never), Effect.scoped, Effect.provide(NodeServices.layer)),
           );`,
-        ],
-        {
-          cwd: import.meta.dirname,
-          env: { LOG: log, SERVER: `${leftover.source} setInterval(() => {}, 60_000);` },
-          extendEnv: true,
-          stdin: "ignore",
-          stdout: "ignore",
-          stderr: "inherit",
-        },
-      ),
-    );
-    yield* leftover.started;
+          ],
+          {
+            cwd: import.meta.dirname,
+            env: { ...env, LOG: log, SERVER: `${leftover.source} setInterval(() => {}, 60_000);` },
+            extendEnv: true,
+            stdin: "ignore",
+            stdout: "ignore",
+            stderr: "inherit",
+          },
+        ),
+      );
+      yield* leftover.started;
 
-    yield* owner.kill({ killSignal: "SIGKILL" });
+      yield* owner.kill({ killSignal: "SIGKILL" });
 
-    yield* leftover.ended;
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      yield* leftover.ended;
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+// Windows has no process groups: the job that holds the server ends with this process.
+it.effect.skipIf(isWindowsHost)("starts nothing that would outlive this process", () =>
+  Effect.gen(function* () {
+    const failure = yield* endingWithOwner({
+      command: "node",
+      args: [],
+      cwd: import.meta.dirname,
+      env: { PATH: "" },
+    }).pipe(Effect.flip);
+
+    expect(failure.message).toContain("Nothing would end node with this process");
+  }),
 );
 
 // Windows ends a process without telling it.
@@ -197,6 +225,7 @@ it.live.skipIf(isWindowsHost)("keeps what a process the server left running writ
             'require("node:child_process").spawn(process.execPath, ["-e", process.env.LEFTOVER], { stdio: "inherit" }).unref();',
           ],
           env: {
+            ...process.env,
             LEFTOVER: `process.on("SIGTERM", () => process.stdout.write("stopped", () => process.exit()));
               const pipe = require("node:net").connect(process.env.PIPE, () => pipe.write(String(process.pid)));`,
             PIPE: leftover.path,
@@ -216,7 +245,7 @@ it.live("does not start a fixture server without its log", () =>
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const log = path.join(yield* fs.makeTempDirectoryScoped(), "missing", "server.log");
-    const failure = yield* startServerProcess({ args: [], env: {}, log }).pipe(
+    const failure = yield* startServerProcess({ args: [], env: process.env, log }).pipe(
       Effect.provideService(
         ChildProcessSpawner.ChildProcessSpawner,
         ChildProcessSpawner.make(() => Effect.die("the server started")),
