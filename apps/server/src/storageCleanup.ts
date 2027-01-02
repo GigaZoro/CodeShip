@@ -3807,16 +3807,24 @@ const make = Effect.gen(function* () {
           files: null,
         });
     }
-    for (const [canonicalPath, holdReason] of releaseHolds) {
-      yield* ownershipStore.setHoldReason({ worktreePath: canonicalPath, holdReason }).pipe(
+    let skippedHolds = 0;
+    for (const observed of pendingRows) {
+      const holdReason = releaseHolds.get(observed.canonicalPath);
+      if (holdReason === undefined) continue;
+      const saved = yield* ownershipStore.setHoldReason({ observed, holdReason }).pipe(
         Effect.catch((error) =>
           Effect.logWarning("Could not save worktree release hold reason", {
-            worktreePath: canonicalPath,
+            worktreePath: observed.canonicalPath,
             error,
           }),
         ),
       );
+      if (saved === false) skippedHolds++;
     }
+    if (skippedHolds > 0)
+      yield* Effect.logInfo("Skipped holds for replaced or finished worktree release requests", {
+        count: skippedHolds,
+      });
     if (!requestsOnly)
       yield* reportOrphanWorktrees(
         roots,

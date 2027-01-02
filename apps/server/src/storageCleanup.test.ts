@@ -80,6 +80,7 @@ import {
 import {
   WorktreeOwnershipError,
   WorktreeOwnershipStore,
+  type WorkspaceRow,
   decodeReleaseRequest,
   encodeRequest,
   releaseDigest,
@@ -9663,7 +9664,11 @@ it.live.each([
         state: "active",
         releaseStage: "queued",
         requestJson: scenario === "publisher replaces receipt twice" ? successor : next,
+        holdReason: null,
       });
+      expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toMatchObject([
+        { reason: "Awaiting inspection" },
+      ]);
     }),
   ),
 );
@@ -9907,6 +9912,84 @@ it.live.each([
   ),
 );
 
+it.live.each(["changed", "identical", "invalid"] as const)(
+  "does not publish a previous inspection's hold on a replacement request (%s)",
+  (scenario) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const store = yield* WorktreeOwnershipStore;
+        const sql = yield* SqlClient.SqlClient;
+        let replacement: WorkspaceRow | undefined;
+        let publish: Effect.Effect<WorkspaceRow, WorktreeOwnershipError> | undefined;
+        const fixture = yield* cleanupFixture(undefined, true).pipe(
+          Effect.provideService(WorktreeOwnershipStore, {
+            ...store,
+            listPendingReleases: () =>
+              Effect.gen(function* () {
+                const rows = yield* store.listPendingReleases();
+                if (publish && !replacement) replacement = yield* publish;
+                return rows;
+              }),
+          }),
+        );
+        fixture.disable();
+        const runId = RunId.make("finished");
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: runId,
+          latestRunCompletedAt: at(-DAY_MS),
+        });
+        fixture.setThreads([owner]);
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const first = (yield* store.getWorkspace(fixture.worktree))!;
+        const request = yield* decodeReleaseRequest(first.requestJson!);
+        yield* fixture.fs.writeFileString(NodePath.join(fixture.worktree, "draft.txt"), "keep");
+        const otherPath = fixture.worktree + "-other";
+        if (scenario === "invalid") {
+          yield* sql`UPDATE workspaces SET request_json = NULL WHERE id = ${first.id}`;
+          yield* store.queueRelease({
+            request: { ...request, worktreePath: otherPath },
+            requestJson: "malformed",
+          });
+        }
+        publish = store.queueRelease({
+          request: scenario === "changed" ? { ...request, runId: RunId.make("retry") } : request,
+          queuedAt: first.queuedAt!,
+        });
+
+        const report = yield* fixture.service.runNow;
+        expect(replacement).toBeDefined();
+        expect(report.counts.removed).toBe(0);
+        expect(yield* store.getWorkspace(fixture.worktree)).toEqual(replacement);
+        const queue = yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir);
+        expect(queue.find((row) => row.worktreePath === first.canonicalPath)?.reason).toBe(
+          "Awaiting inspection",
+        );
+        if (scenario === "invalid") {
+          expect((yield* store.getWorkspace(otherPath))?.holdReason).toBe(
+            "Invalid or unreadable worktree release request",
+          );
+        }
+        if (scenario === "identical") {
+          expect(replacement?.requestJson).toBe(first.requestJson);
+          expect(replacement?.queuedAt).toBe(first.queuedAt);
+          yield* fixture.service.runNow;
+          expect((yield* store.getWorkspace(fixture.worktree))?.holdReason).toMatch(
+            /local data|untracked/i,
+          );
+        }
+      }),
+    ),
+);
+
 it.live("records the durable ref hold and stale age for a missing checkout", () =>
   runCleanupTest(
     Effect.gen(function* () {
@@ -10055,6 +10138,7 @@ it.live.each([
           state: "active",
           releaseStage: "queued",
           requestJson: replacement,
+          holdReason: null,
         });
         return;
       }

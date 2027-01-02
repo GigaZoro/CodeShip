@@ -294,6 +294,10 @@ export interface WorkspaceRow {
   readonly updatedAt: string;
 }
 
+interface PendingReleaseRow extends WorkspaceRow {
+  readonly releaseGeneration: number;
+}
+
 const readPreviousRequest = Schema.decodeUnknownOption(requestJsonSchema, {
   onExcessProperty: "error",
 });
@@ -638,11 +642,11 @@ export interface WorktreeOwnershipStoreShape {
     readonly expectedRequestJson?: string | undefined;
   }) => Effect.Effect<boolean, WorktreeOwnershipError>;
   readonly setHoldReason: (input: {
-    readonly worktreePath: string;
+    readonly observed: PendingReleaseRow;
     readonly holdReason: string | null;
-  }) => Effect.Effect<void, WorktreeOwnershipError>;
+  }) => Effect.Effect<boolean, WorktreeOwnershipError>;
   readonly listPendingReleases: () => Effect.Effect<
-    ReadonlyArray<WorkspaceRow>,
+    ReadonlyArray<PendingReleaseRow>,
     WorktreeOwnershipError
   >;
   readonly rememberBackup: (
@@ -1289,21 +1293,26 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
 
     const setHoldReason: WorktreeOwnershipStoreShape["setHoldReason"] = Effect.fn(
       "WorktreeOwnershipStore.setHoldReason",
-    )(function* (input) {
-      const canonicalPath = yield* canonicalize(input.worktreePath);
-      yield* withWorktreeMutex(
+    )(function* ({ observed, holdReason }) {
+      const { canonicalPath, requestJson, queuedAt, releaseGeneration } = observed;
+      return yield* withWorktreeMutex(
         canonicalPath,
         sql
           .withTransaction(
             Effect.gen(function* () {
               const now = yield* nowIso;
-              yield* sql`
+              const updated = yield* sql<{ readonly id: string }>`
                 UPDATE workspaces
-                SET hold_reason = ${input.holdReason},
+                SET hold_reason = ${holdReason},
                     updated_at = ${now}
                 WHERE canonical_path = ${canonicalPath}
+                  AND release_generation = ${releaseGeneration}
+                  AND request_json IS ${requestJson}
+                  AND queued_at IS ${queuedAt}
                   AND (release_stage IN ('queued', 'releasing', 'reconciling', 'withdrawing') OR state = 'quarantined')
+                RETURNING id
               `;
+              return updated.length > 0;
             }),
           )
           .pipe(Effect.mapError(wrapSqlError("setHoldReason", canonicalPath))),
@@ -1313,13 +1322,18 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
     const listPendingReleases: WorktreeOwnershipStoreShape["listPendingReleases"] = Effect.fn(
       "WorktreeOwnershipStore.listPendingReleases",
     )(function* () {
-      return yield* sql<RawWorkspaceRow>`
+      return yield* sql<RawWorkspaceRow & { readonly release_generation: number }>`
         SELECT * FROM workspaces
         WHERE release_stage IN ('queued', 'releasing', 'reconciling', 'withdrawing')
            OR state = 'quarantined'
         ORDER BY COALESCE(queued_at, updated_at) ASC, id ASC
       `.pipe(
-        Effect.map((rows) => rows.map(mapWorkspaceRow)),
+        Effect.map((rows) =>
+          rows.map((row) => ({
+            ...mapWorkspaceRow(row),
+            releaseGeneration: row.release_generation,
+          })),
+        ),
         Effect.mapError(wrapSqlError("listPendingReleases")),
       );
     });

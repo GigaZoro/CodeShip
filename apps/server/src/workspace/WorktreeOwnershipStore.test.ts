@@ -434,6 +434,53 @@ it.effect("detects case-variant reservations according to host volume case foldi
   }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
 );
 
+it.effect("protects a newer hold on an identical CLI requeue in the same millisecond", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-own-hold-" }));
+    const filename = NodePath.join(root, "statev2.sqlite");
+    const worktreePath = NodePath.join(root, "worktree");
+    const request = makeRequest({ worktreePath });
+    yield* Effect.gen(function* () {
+      yield* runMigrations();
+      const store = yield* makeWorktreeOwnershipStore();
+      yield* store.queueRelease({ request });
+      const [first] = yield* store.listPendingReleases();
+      assert.ok(first);
+      yield* queueReleaseInDatabase(filename, request, first.requestJson!);
+      const [current] = yield* store.listPendingReleases();
+      assert.ok(current);
+      assert.strictEqual(current.queuedAt, first.queuedAt);
+      assert.isTrue(yield* store.setHoldReason({ observed: current, holdReason: "New hold" }));
+      const held = yield* store.getWorkspace(worktreePath);
+      assert.isFalse(yield* store.setHoldReason({ observed: first, holdReason: "Old hold" }));
+      assert.deepStrictEqual(yield* store.getWorkspace(worktreePath), held);
+
+      assert.isTrue(yield* store.withdrawRelease({ worktreePath }));
+      const withdrawn = yield* store.getWorkspace(worktreePath);
+      assert.isFalse(yield* store.setHoldReason({ observed: current, holdReason: "Old hold" }));
+      assert.deepStrictEqual(yield* store.getWorkspace(worktreePath), withdrawn);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("binds a malformed request's hold to the observed nullable fields", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const sql = yield* SqlClient.SqlClient;
+    const store = yield* makeWorktreeOwnershipStore();
+    const worktreePath = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const queued = yield* store.queueRelease({ request: makeRequest({ worktreePath }) });
+    yield* sql`UPDATE workspaces SET request_json = NULL, queued_at = NULL WHERE id = ${queued.id}`;
+    const [invalid] = yield* store.listPendingReleases();
+    assert.ok(invalid);
+    assert.isTrue(yield* store.setHoldReason({ observed: invalid, holdReason: "Invalid request" }));
+    yield* sql`UPDATE workspaces SET request_json = ${queued.requestJson} WHERE id = ${queued.id}`;
+    assert.isFalse(yield* store.setHoldReason({ observed: invalid, holdReason: "Stale hold" }));
+    assert.strictEqual((yield* store.getWorkspace(worktreePath))?.holdReason, "Invalid request");
+  }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
+);
+
 it.effect(
   "standalone CLI SQLite helpers require an existing database and queue/query releases with zero sidecar JSON files",
   () =>
@@ -877,7 +924,9 @@ it.live(
       }
 
       // 2. setHoldReason updates pending rows and refuses to overwrite released/cleared rows.
-      yield* store.setHoldReason({ worktreePath: canonicalWt, holdReason: "Pending hold" });
+      const [observed] = yield* store.listPendingReleases();
+      assert.ok(observed);
+      assert.isTrue(yield* store.setHoldReason({ observed, holdReason: "Pending hold" }));
       assert.strictEqual((yield* store.getWorkspace(canonicalWt))?.holdReason, "Pending hold");
       const okClaim = yield* store.claimRelease({
         worktreePath: canonicalWt,
@@ -892,7 +941,7 @@ it.live(
           expectedRequestJson: queued.requestJson ?? undefined,
         }),
       );
-      yield* store.setHoldReason({ worktreePath: canonicalWt, holdReason: "Stale overwrite" });
+      assert.isFalse(yield* store.setHoldReason({ observed, holdReason: "Stale overwrite" }));
       assert.isNull((yield* store.getWorkspace(canonicalWt))?.holdReason);
 
       // 3. ENOTDIR canonicalization resolves deepest existing ancestor across symlinks (store + CLI).
