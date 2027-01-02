@@ -1612,7 +1612,9 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
     }),
   );
 
-  // One that a traced command started would write to the trace for good.
+  // One that a traced command started would write to the trace for good. The command starts it by
+  // name: one that asks the monitor what changed waits, without a limit, until the OS reports a file
+  // change, and a busy macOS may never do that.
   describe.skipIf(!gitHasMonitor)("with Git's own file system monitor", () => {
     it.effect.each([
       ["ends the file system monitor that a traced command started", false],
@@ -1621,7 +1623,6 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
         yield* initRepoWithCommit(cwd);
-        yield* git(cwd, ["config", "core.fsmonitor", "true"]);
         // Not through Effect, which ends the whole process group of a command: Git 2.50 leaves the
         // monitor in the group of the one that started it.
         const monitor = (action: string) =>
@@ -1642,8 +1643,8 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
         const spawner = ChildProcessSpawner.make((command) => {
           if (!ChildProcess.isStandardCommand(command)) return delegate.spawn(command);
           const own = String(command.options.env?.GIT_TRACE2_EVENT);
-          if (command.args[0] === "reset") trace = own;
-          if (command.args[0] !== "fsmonitor--daemon") return delegate.spawn(command);
+          if (command.args[1] === "start") trace = own;
+          if (command.args[1] !== "stop") return delegate.spawn(command);
           stopTrace = own;
           stops += 1;
           // Windows removes the trace only when no monitor holds it.
@@ -1656,11 +1657,18 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
           Effect.provide(layerServerConfig),
         );
 
-        yield* driver.execute({ operation: "test.reset", cwd, args: ["reset", "--hard"] });
+        const started = yield* driver.execute({
+          operation: "test.startMonitor",
+          cwd,
+          args: ["fsmonitor--daemon", "start"],
+          allowNonZeroExit: true,
+        });
+        // Git refuses to start a second one.
+        assert.equal(started.exitCode, ranBefore ? 128 : 0);
 
         yield* untilRemoved(() => trace);
         // The stop has a trace too, which must not end in another stop.
-        if (!ranBefore) yield* untilRemoved(() => stopTrace);
+        if (stops > 0) yield* untilRemoved(() => stopTrace);
         assert.equal(stops, ranBefore ? 0 : 1);
         assert.equal(yield* monitor("status"), ranBefore ? 0 : 1);
       }),

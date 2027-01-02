@@ -55,6 +55,7 @@ import noWow64BinaryPath from "./rules/no-wow64-binary-path.ts";
 import noNodeModulesJunction from "./rules/no-node-modules-junction.ts";
 import noNodeFlagsForExecPath from "./rules/no-node-flags-for-exec-path.ts";
 import noCheckoutTempDirInTests from "./rules/no-checkout-temp-dir-in-tests.ts";
+import noGitFileMonitorInTests from "./rules/no-git-file-monitor-in-tests.ts";
 import noDynamicCmd from "./rules/no-dynamic-cmd.ts";
 import noWorkerThreads from "./rules/no-worker-threads.ts";
 import preferCatchTags from "./rules/prefer-catch-tags.ts";
@@ -129,6 +130,7 @@ export default definePlugin({
     "no-node-modules-junction": noNodeModulesJunction,
     "no-node-flags-for-exec-path": noNodeFlagsForExecPath,
     "no-checkout-temp-dir-in-tests": noCheckoutTempDirInTests,
+    "no-git-file-monitor-in-tests": noGitFileMonitorInTests,
     "no-dynamic-cmd": noDynamicCmd,
     "no-worker-threads": noWorkerThreads,
     "prefer-catch-tags": preferCatchTags,
