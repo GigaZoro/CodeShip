@@ -813,8 +813,10 @@ describe("Windows worktree inspection", () => {
         expect(source).toContain(call);
         return source.replace(call, "Int32.MaxValue, ref flags");
       });
-      expect(run.status, run.stderr).not.toBe(0);
-      expect(run.stdout).toContain('"check":"remove-entry/5"');
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stdout).toContain('{"type":"refusal","check":"remove-entry/5","path":"shared"}');
+      expect(run.stdout).not.toContain('"type":"done"');
+      expect(NodeFS.existsSync(file)).toBe(true);
       expect(NodeFS.existsSync(outside)).toBe(true);
       expect((await NodeFSP.stat(outside)).mode & 0o222).toBe(0);
     },
@@ -846,8 +848,9 @@ describe("Windows worktree inspection", () => {
             "if (SetFileInformationByHandle(handle, Int32.MaxValue, ref flags, 4)) return;",
           );
       });
-      expect(run.status, run.stderr).not.toBe(0);
-      expect(run.stdout).toContain('"check":"remove-entry/87"');
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stdout).toContain('{"type":"refusal","check":"remove-entry/87","path":"object"}');
+      expect(run.stdout).not.toContain('"type":"done"');
       expect(NodeFS.existsSync(file)).toBe(true);
       expect((await NodeFSP.stat(file)).mode & 0o222).toBe(0);
     },
