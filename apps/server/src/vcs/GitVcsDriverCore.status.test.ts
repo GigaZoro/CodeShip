@@ -128,7 +128,7 @@ it.layer(layerTest)("Git repository status", (it) => {
             cwd,
             args: [
               "-c",
-              `alias.hang=!trap '' TERM; echo trapped; sleep 3; touch '${markerPath}'`,
+              `alias.hang=!trap '' TERM; echo trapped; sleep 3 && touch '${markerPath}'`,
               "hang",
             ],
             progress: {

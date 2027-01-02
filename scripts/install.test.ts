@@ -182,7 +182,7 @@ cat > versions/1.2.3/t3 <<'SCRIPT'
 # The process exits but a worker that ignores TERM retains stdout.
 if [ -f "$FIXTURE/probe-started" ]; then exit 78; fi
 : > "$FIXTURE/probe-started"
-(sh -c 'trap "" TERM; /bin/sleep 4; echo late > "$FIXTURE/finished"') &
+(sh -c 'trap "" TERM; /bin/sleep 4 && echo late > "$FIXTURE/finished"') &
 echo 't3 v1.2.3'
 SCRIPT
 printf '%s\\n' '#!/bin/sh' 'echo "t3 v1.2.3"' > staging/t3
