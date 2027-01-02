@@ -23,6 +23,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { WsRpcGroup } from "@t3tools/contracts/rpc";
+import { holdProcessGroup } from "@t3tools/shared/processGroup";
 import { unsetInheritedGitRepositoryEnv } from "@t3tools/shared/testing/gitRepositoryEnv";
 import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 import * as NodeChildProcess from "node:child_process";
@@ -31,6 +32,7 @@ import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -102,12 +104,20 @@ const runCli = (args: ReadonlyArray<string>) =>
       new EnvironmentError({ message: `bin.ts ${args.join(" ")} failed: ${cause}` }),
   });
 
-/** Runs git in `cwd`, whichever repository the hook or `git rebase --exec` around this process names. */
+/**
+ * Runs git in `cwd`, whichever repository the hook or `git rebase --exec` around this process names,
+ * and without the settings of its user or that git command: they can ask for a signing key that only
+ * the user's own checkouts name, or run hooks. Windows needs `core.longpaths`, often a system setting.
+ */
 export const git = (cwd: string, ...args: ReadonlyArray<string>) =>
-  NodeChildProcess.execFileSync("git", ["-C", cwd, ...args], {
+  NodeChildProcess.execFileSync("git", ["-C", cwd, "-c", "core.longpaths=true", ...args], {
     encoding: "utf8",
     env: {
       ...process.env,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_COUNT: undefined,
+      GIT_CONFIG_PARAMETERS: undefined,
       ...unsetInheritedGitRepositoryEnv(process.env, HostProcess.Platform.defaultValue()),
     },
     maxBuffer: GIT_OUTPUT_MAX_BYTES,
@@ -175,10 +185,14 @@ export interface EnvironmentOptions {
   readonly serverEnv?: Readonly<Record<string, string>>;
 }
 
+const OWNER_FD = 3;
+const STOP_SECONDS = 10;
+
 /**
  * Runs the fixture server until the scope ends, which also ends what the server left running: its
  * job tree on Windows, its process group on POSIX. Windows refuses to remove the fixture while a
  * process runs from it, as a job helper does from the executable cached in its home (AB#14354).
+ * Both end too when this process is killed, which closes no scope.
  */
 export const startServerProcess = Effect.fn("environment.startServerProcess")(
   function* (input: {
@@ -195,13 +209,22 @@ export const startServerProcess = Effect.fn("environment.startServerProcess")(
     // Older than the server in this scope, so it closes later: the log also gets what the server
     // writes while it stops.
     const logScope = yield* Scope.fork(yield* Effect.scope);
+    // On POSIX the server has a group of its own, which a signal to this process's group passes by.
+    const launch = {
+      command: "node",
+      args: input.args,
+      cwd: REPO_ROOT,
+      env: { ...process.env, ...input.env },
+    };
+    const held = holdProcessGroup(launch, { fd: OWNER_FD, endGroupAfterSeconds: STOP_SECONDS });
+    const { command, args } = held ?? launch;
     const child = yield* spawner.spawn(
-      ChildProcess.make("node", input.args, {
-        cwd: REPO_ROOT,
-        env: input.env,
-        extendEnv: true,
+      ChildProcess.make(command, args, {
+        cwd: launch.cwd,
+        env: launch.env,
         stdin: "ignore",
-        forceKillAfter: "10 seconds",
+        ...(held && { additionalFds: { [`fd${OWNER_FD}`]: { type: "input" as const } } }),
+        forceKillAfter: Duration.seconds(STOP_SECONDS),
       }),
     );
     const reader = yield* child.all.pipe(
@@ -213,6 +236,11 @@ export const startServerProcess = Effect.fn("environment.startServerProcess")(
     yield* Scope.addFinalizer(
       logScope,
       Fiber.await(reader).pipe(Effect.timeoutOption("5 seconds")),
+    );
+    // Only after the server stopped: a second SIGTERM would cut its own cleanup short.
+    yield* Scope.addFinalizer(
+      logScope,
+      Stream.run(Stream.empty, child.getInputFd(OWNER_FD)).pipe(Effect.ignore({ log: "Error" })),
     );
   },
   Effect.mapError(

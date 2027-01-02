@@ -7,6 +7,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -74,7 +75,8 @@ const windowsShortDirectory = (directory: string) => {
 };
 
 let phase = "starting the disposable server";
-const fixturePath = await Effect.runPromise(
+// Interrupted by SIGTERM, as `check:changed` sends at a time limit, it still stops its server.
+NodeRuntime.runMain(
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -597,8 +599,15 @@ const fixturePath = await Effect.runPromise(
       return fixtureRoot;
     }),
   ).pipe(
-    Effect.tapCause(() => Effect.logError(`Family release proof failed while ${phase}`)),
+    Effect.onError(() => Effect.logError(`Family release proof failed while ${phase}`)),
+    Effect.tap((fixtureRoot) =>
+      Effect.sync(() =>
+        NodeAssert.ok(
+          !NodeFS.existsSync(fixtureRoot),
+          `Fixture directory still exists: ${fixtureRoot}`,
+        ),
+      ),
+    ),
     Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
   ),
 );
-NodeAssert.ok(!NodeFS.existsSync(fixturePath), `Fixture directory still exists: ${fixturePath}`);

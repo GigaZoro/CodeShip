@@ -42,3 +42,41 @@ it("the mobile behavior fixture leaves the repository alone whose hook or rebase
 
   expect(state()).toEqual(before);
 });
+
+it.each([
+  {
+    settings: "the developer's own settings",
+    env: (config: string) => ({ GIT_CONFIG_GLOBAL: config }),
+  },
+  {
+    settings: "the settings of the git command that started it",
+    env: (config: string) => ({ GIT_CONFIG_PARAMETERS: `'include.path'='${config}'` }),
+  },
+])("the mobile behavior fixture commits without $settings", ({ env }) => {
+  const root = NodeFS.realpathSync.native(
+    NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-fixture-settings-")),
+  );
+  onTestFinished(() => NodeFS.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const slashed = (...names: ReadonlyArray<string>) =>
+    NodePath.join(root, ...names).replaceAll("\\", "/");
+  NodeFS.mkdirSync(NodePath.join(root, "hooks"));
+  NodeFS.writeFileSync(NodePath.join(root, "hooks/pre-commit"), "#!/bin/sh\nexit 1\n", {
+    mode: 0o755,
+  });
+  // A key that only the developer's own checkouts name, and a hook folder for all of them.
+  const config = slashed("gitconfig");
+  NodeFS.writeFileSync(
+    config,
+    `[commit]\n\tgpgSign = true\n[gpg]\n\tformat = ssh\n[core]\n\thooksPath = ${slashed("hooks")}\n`,
+  );
+  // The setup of this repository's tests turns signing off for every git they start.
+  vi.stubEnv("GIT_CONFIG_COUNT", undefined);
+  for (const [name, value] of Object.entries(env(config))) vi.stubEnv(name, value);
+
+  const { workspace } = writeScratch(NodePath.join(root, "fixture"), isWindowsHost);
+
+  expect(git(workspace, "log", "--format=%an %s")).toBe("eval init");
+});

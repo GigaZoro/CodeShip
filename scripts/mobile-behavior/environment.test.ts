@@ -14,11 +14,13 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { RpcClient } from "effect/rpc";
 import * as TestClock from "effect/testing/TestClock";
 
 import { connectRpc, startServerProcess, waitForEnvironment } from "./environment.ts";
+
+const ENVIRONMENT = new URL("./environment.ts", import.meta.url).href;
 
 const ready = {
   environmentId: "fixture",
@@ -135,6 +137,49 @@ it.live.each([
       const lines = (yield* fs.readFileString(log)).split("\n").filter((line) => line !== "");
       expect(lines.toSorted()).toEqual(["started", "warned"]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+// As `check:changed` does to a step that does not stop in time: nothing of the owner runs any more.
+it.live("ends a fixture server with what it started when its owner is killed", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const log = path.join(yield* fs.makeTempDirectoryScoped(), "server.log");
+    const leftover = yield* leaderLeavingChild();
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const owner = yield* spawner.spawn(
+      ChildProcess.make(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          `import * as NodeServices from "@effect/platform-node/NodeServices";
+          import * as Effect from "effect/Effect";
+          import { startServerProcess } from ${JSON.stringify(ENVIRONMENT)};
+          await Effect.runPromise(
+            startServerProcess({
+              args: ["-e", process.env.SERVER],
+              env: {},
+              log: process.env.LOG,
+            }).pipe(Effect.andThen(Effect.never), Effect.scoped, Effect.provide(NodeServices.layer)),
+          );`,
+        ],
+        {
+          cwd: import.meta.dirname,
+          env: { LOG: log, SERVER: `${leftover.source} setInterval(() => {}, 60_000);` },
+          extendEnv: true,
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "inherit",
+        },
+      ),
+    );
+    yield* leftover.started;
+
+    yield* owner.kill({ killSignal: "SIGKILL" });
+
+    yield* leftover.ended;
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 // Windows ends a process without telling it.
