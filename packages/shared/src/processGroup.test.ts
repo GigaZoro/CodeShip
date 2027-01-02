@@ -24,6 +24,7 @@ import {
 } from "./testing/freedProcessGroups.ts";
 
 import {
+  type FifoHold,
   type GroupLaunch,
   HOLDER_LINES,
   HoldThroughFifo,
@@ -124,6 +125,44 @@ const exitOf = (child: NodeChildProcess.ChildProcess) => {
   });
   return Effect.promise(() => ended);
 };
+
+/** A launch whose holder looks for its FIFO every second, and is `gone` once it quit. */
+const holdLooking = (launch: GroupLaunch, hold: FifoHold) => {
+  const held = holdProcessGroup(launch, { fd: 3, beacon: 4, lookSeconds: 1, ...hold })!;
+  const child = NodeChildProcess.spawn(held.command, held.args, {
+    ...spawnOptionsOf(launch),
+    stdio: ["ignore", "pipe", "inherit", "pipe", "pipe"],
+  });
+  const ready = new Promise<void>((resolve) => child.stdout!.once("data", () => resolve()));
+  const beacon = holderPipe(child, 4).resume();
+  return {
+    child,
+    ready: Effect.promise(() => ready),
+    exit: exited(child),
+    pipe: holderPipe(child, 3),
+    beacon,
+    gone: closed(beacon),
+  };
+};
+
+/** A holder's whole wait for a FIFO moved away, in which every holder started before it looked too. */
+const lookForMovedFifo = (dir: string, name: string) =>
+  Effect.gen(function* () {
+    const folder = NodePath.join(dir, name);
+    // Moved rather than removed, so that the release still reaches a holder that does not quit.
+    const moved = `${folder}-moved`;
+    NodeFS.mkdirSync(folder);
+    const holder = holdLooking(
+      { command: "sh", args: ["-c", "exit 0"] },
+      { fifo: NodePath.join(folder, "holder") },
+    );
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => releaseFifoHolder(NodePath.join(moved, "holder"))),
+    );
+    yield* holder.exit;
+    NodeFS.renameSync(folder, moved);
+    yield* holder.gone;
+  });
 
 // The launch as Node's spawn would run it, and through its holder, which reads `fd`.
 const spawnBoth = (launch: GroupLaunch, fd: number) => {
@@ -630,47 +669,76 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32" || !holds)(
     it.live("lets the number go once its FIFO is gone, and only then", () =>
       Effect.gen(function* () {
         const dir = yield* tempDir;
-        const hold = (fifo: string) => {
-          const held = holdProcessGroup(
-            { command: "sh", args: ["-c", "exit 0"] },
-            { fd: 3, beacon: 4, fifo, lookSeconds: 1 },
-          )!;
-          const child = NodeChildProcess.spawn(held.command, held.args, {
-            detached: true,
-            stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"],
-          });
-          const beacon = holderPipe(child, 4).resume();
-          return {
-            started: exited(child),
-            pipe: holderPipe(child, 3),
-            beacon,
-            gone: closed(beacon),
-          };
-        };
+        const ended = { command: "sh", args: ["-c", "exit 0"] };
         const kept = NodePath.join(dir, "kept");
-        const live = NodePath.join(dir, "live");
-        const moved = NodePath.join(dir, "moved");
-        NodeFS.mkdirSync(live);
-        // Moved rather than removed, so that this can still reach a holder that does not quit.
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            releaseFifoHolder(kept);
-            releaseFifoHolder(NodePath.join(moved, "holder"));
-          }),
-        );
-        const reached = hold(kept);
-        const unmade = hold(NodePath.join(dir, "missing", "holder"));
-        const left = hold(NodePath.join(live, "holder"));
-        yield* Effect.all([reached.started, unmade.started, left.started]);
+        const reached = holdLooking(ended, { fifo: kept });
+        yield* Effect.addFinalizer(() => Effect.sync(() => releaseFifoHolder(kept)));
+        const unmade = holdLooking(ended, { fifo: NodePath.join(dir, "missing", "holder") });
+        yield* Effect.all([reached.exit, unmade.exit]);
 
-        NodeFS.renameSync(live, moved);
-        yield* left.gone;
+        yield* lookForMovedFifo(dir, "live");
         expect(isFifoHolderHeld(kept)).toBe(true);
         expect(unmade.beacon.closed).toBe(false);
 
         releaseFifoHolder(kept);
         unmade.pipe.end();
         yield* Effect.all([reached.gone, unmade.gone]);
+      }).pipe(Effect.scoped),
+    );
+
+    // Bash 3.2 leaves the variable of a `read` that timed out as it was, which here says `k`. A
+    // claimed launch's holder ends the group when its wait ends, which a look must not do.
+    it.live("never stops a running command for a look at its FIFO", () =>
+      Effect.gen(function* () {
+        const dir = yield* tempDir;
+        const claim = NodePath.join(dir, "launch");
+        writeFile(claim, "", 0o600);
+        const live = NodePath.join(dir, "live");
+        const moved = NodePath.join(dir, "moved");
+        NodeFS.mkdirSync(live);
+        const kept = NodePath.join(dir, "kept");
+        const running = { command: "sh", args: ["-c", "echo ready; sleep 600 & wait"] };
+        const named = holdLooking(
+          { ...running, env: { ...process.env, m: HOLDER_LINES.stop.trim() } },
+          { fifo: kept },
+        );
+        const unmade = holdLooking(running, {
+          fifo: NodePath.join(dir, "missing", "holder"),
+          claim,
+        });
+        const left = holdLooking(running, { fifo: NodePath.join(live, "holder"), claim });
+        const all = [named, unmade, left];
+        // Its unreaped leader keeps the number, and a SIGTERM its holder sent wins over this one.
+        const kill = () => {
+          for (const { child } of all) {
+            if (child.exitCode === null && child.signalCode === null) {
+              errorCode(() => signalProcessGroup(child.pid!, "SIGKILL"));
+            }
+          }
+        };
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            kill();
+            releaseFifoHolder(kept);
+            releaseFifoHolder(NodePath.join(moved, "holder"));
+          }),
+        );
+        yield* Effect.all(all.map(({ ready }) => ready));
+
+        NodeFS.renameSync(live, moved);
+        yield* left.gone;
+        yield* lookForMovedFifo(dir, "first");
+        yield* lookForMovedFifo(dir, "second");
+        kill();
+        expect(yield* Effect.all(all.map(({ exit }) => exit))).toEqual([
+          "SIGKILL",
+          "SIGKILL",
+          "SIGKILL",
+        ]);
+
+        releaseFifoHolder(kept);
+        unmade.pipe.end(HOLDER_LINES.quit);
+        yield* Effect.all([named.gone, unmade.gone]);
       }).pipe(Effect.scoped),
     );
 
