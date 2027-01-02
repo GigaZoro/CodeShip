@@ -391,15 +391,19 @@ def inspect_tracked(root, root_st):
                     except (FileNotFoundError, NotADirectoryError):
                         continue
                 directory = mode == b"160000"
+                if not directory:
+                    before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    if stat.S_ISREG(before.st_mode):
+                        require(before.st_mode & 0o400, "nonstandard permissions")
                 with opened(name, parent, directory) as (fd, st):
                     perms = 0o666 if mode == b"100644" else 0o777
                     expected = perms & ~mask
                     actual = stat.S_IMODE(st.st_mode)
                     capture = spec.get("captureModes")
                     if capture and not directory and (actual != expected or capture == "all"):
-                        # Git can only retain owner execute. Never excuse added bits or a
-                        # change to the owner's ability to read, write or execute the file.
-                        require(actual & ~expected == 0 and (actual ^ expected) & 0o700 == 0,
+                        # Read is needed to verify the blob and execute is tracked by Git;
+                        # a missing write bit can be restored after copying the verified blob.
+                        require(actual & ~expected == 0 and (actual ^ expected) & 0o500 == 0,
                                 "nonstandard permissions")
                         plain(st, actual, stable_metadata(fd, st), parent)
                         require(st.st_dev == root_st.st_dev and st.st_ino)
@@ -513,7 +517,7 @@ def restore_modes(root, destination):
             mode = item["mode"]
             base = 0o777 if mode & 0o100 else 0o666
             expected = base & ~mask
-            require(mode & ~expected == 0 and (mode ^ expected) & 0o700 == 0, "nonstandard permissions")
+            require(mode & ~expected == 0 and (mode ^ expected) & 0o500 == 0, "nonstandard permissions")
             require(item["uid"] == os.geteuid() and item["gid"] == ts.st_gid, "unexpected owner or group")
             with contextlib.ExitStack() as stack:
                 src, dst = root, target

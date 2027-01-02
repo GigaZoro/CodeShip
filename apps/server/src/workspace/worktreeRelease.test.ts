@@ -488,6 +488,7 @@ const sealedCheckout = (
     inPlace?: true;
     longRoot?: true;
     createdBy?: GitVcsDriver.GitVcsDriver["Service"];
+    executable?: true;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -517,6 +518,12 @@ const sealedCheckout = (
       "node_modules/\n.t3/\ndist/\n.env\n",
     );
     yield* git(project, "add", ".gitignore");
+    if (options.executable) {
+      yield* fs.writeFileString(path.join(project, "run.sh"), "#!/bin/sh\necho hello\n");
+      yield* fs.chmod(path.join(project, "run.sh"), 0o755);
+      yield* git(project, "add", "run.sh");
+      yield* git(project, "update-index", "--chmod=+x", "run.sh");
+    }
     yield* git(
       project,
       "-c",
@@ -693,6 +700,56 @@ it.live.skipIf(isWindowsHost)(
       expect((yield* fs.stat(file)).mode & 0o777).toBe(0o600);
       expect(yield* fs.readFileString(file)).toBe(original + "local\n");
       expect(yield* readQueuedRequest(checkout)).toEqual(refreshed);
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)("preserves read-only tracked modes through release and restore", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout({ executable: true });
+    const { fs, path, checkout, project, git } = fixture;
+    const data = path.join(checkout, ".gitignore");
+    const executable = path.join(checkout, "run.sh");
+    const contents = yield* fs.readFileString(data);
+    const script = yield* fs.readFileString(executable);
+    yield* fs.chmod(data, 0o444);
+    yield* fs.chmod(executable, 0o555);
+    yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(checkout);
+    expect(yield* releaseHold(request, project)).toBeNull();
+    yield* git(project, "worktree", "remove", "--force", checkout);
+    yield* git(project, "worktree", "add", "--no-checkout", checkout, "feature");
+    yield* recoverInterruptedWorktree(checkout, project, "feature", { restore: request });
+    expect((yield* fs.stat(data)).mode & 0o777).toBe(0o444);
+    expect((yield* fs.stat(executable)).mode & 0o777).toBe(0o555);
+    expect(yield* fs.readFileString(data)).toBe(contents);
+    expect(yield* fs.readFileString(executable)).toBe(script);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "refuses unsafe tracked file permissions without changing the file",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout({ executable: true });
+      const { fs, path, checkout } = fixture;
+      const data = path.join(checkout, ".gitignore");
+      const executable = path.join(checkout, "run.sh");
+      const contents = yield* fs.readFileString(data);
+      const cases = [
+        { file: data, mode: 0o200, reset: 0o644 },
+        { file: data, mode: 0o000, reset: 0o644 },
+        { file: data, mode: 0o755, reset: 0o644 },
+        { file: executable, mode: 0o644, reset: 0o755 },
+        { file: data, mode: 0o646, reset: 0o644 },
+      ];
+      for (const { file, mode, reset } of cases) {
+        yield* fs.chmod(file, mode);
+        const error = yield* Effect.flip(queueRelease(fixture));
+        expect(error.message).toContain("nonstandard permissions");
+        expect((yield* fs.stat(file)).mode & 0o777).toBe(mode);
+        yield* fs.chmod(file, reset);
+        expect(yield* fs.readFileString(data)).toBe(contents);
+      }
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
