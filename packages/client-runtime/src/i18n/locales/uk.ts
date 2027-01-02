@@ -8926,9 +8926,11 @@ const catalog: MessageCatalog = {
     "Допомагає команді T3.CodeShip усувати проблеми з підключенням. Записи містять тривалість операцій, типи помилок, ID сеансу й версію застосунку. Ваші чати, запити й код до них не потрапляють. Це можна змінити в меню «Налаштування → Про T3.CodeShip → Діагностика».",
   Hidden: "Приховані",
   "Hidden account": "Прихований обліковий запис",
-  "Hidden from picker": "Приховано з вибору",
+  "Hidden from picker and Auto": "Приховано з вибору та Auto",
   "Hidden from project pickers. Threads and files are kept.":
     "Приховано з вибору проєктів. Чати й файли зберігаються.",
+  "Hidden models are excluded from model pickers, Auto routing, and new delegation targets.":
+    "Приховані моделі виключено з вибору моделей, маршрутизації Auto та нових цілей делегування.",
   "Hidden slide": "Прихований слайд",
   Hide: "Сховати",
   "Hide {count} tasks from the sidebar?\nEach task you can see on this page moves. You can change any task again from its menu.":
@@ -15523,7 +15525,7 @@ const catalog: MessageCatalog = {
     },
   "Show {label}": "Показати {label}",
   "Show {label} usage": "Показати використання: {label}",
-  "Show {name} in the model picker": "Показувати {name} у виборі моделі",
+  "Show {name} in the model picker and Auto": "Показувати {name} у виборі моделі та Auto",
   "Show {shown} older conversations ({count} hidden)": {
     one: "Показати {shown} старіше обговорення (приховано {count})",
     few: "Показати {shown} старіші обговорення (приховано {count})",
@@ -15704,7 +15706,7 @@ const catalog: MessageCatalog = {
     "Показано відстежувані зміни. Не вдалося завантажити невідстежувані зміни. Оновіть, щоб повторити.",
   "Showing what was read before.": "Показано раніше прочитані дані.",
   Shown: "Показано",
-  "Shown in picker": "Показується у виборі",
+  "Shown in picker and Auto": "Показується у виборі та Auto",
   "Shown in the provider list and model picker.":
     "Показується в списку провайдерів і виборі моделі.",
   "Shown in the provider list.": "Показується в списку провайдерів.",

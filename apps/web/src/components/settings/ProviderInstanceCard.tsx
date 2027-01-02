@@ -1652,6 +1652,11 @@ export function ProviderInstanceCard({
       {driverOption !== undefined ? (
         <SettingsSection title={t("Available models")}>
           <div className="px-3 py-3 sm:px-4">
+            <p className="mb-1 text-xs text-muted-foreground">
+              {t(
+                "Hidden models are excluded from model pickers, Auto routing, and new delegation targets.",
+              )}
+            </p>
             <p className="mb-3 text-xs text-muted-foreground">
               {t(
                 "Model preferences and custom models are saved on the selected environment and shared across connected devices.",

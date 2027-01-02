@@ -3688,3 +3688,233 @@ it.effect(
       }
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
+
+it.effect(
+  "excludes models hidden in Settings from Auto routing, tier alternatives, role pins, and quota reset waits (AB#22246)",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      yield* runMigrations();
+      const xhigh = (id: string) => ({
+        optionDescriptors: [
+          {
+            id,
+            label: "Effort",
+            type: "select" as const,
+            options: [
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra high" },
+            ],
+          },
+        ],
+      });
+      const codexHiddenId = ProviderInstanceId.make("codex_hidden");
+      const codexVisibleId = ProviderInstanceId.make("codex_visible");
+      const agId = ProviderInstanceId.make("antigravity_hidden");
+      const claudeId = ProviderInstanceId.make("claude_visible");
+      const makeModel = (
+        slug: string,
+        optId: string,
+        isCustom = false,
+      ): ServerProvider["models"][number] => ({
+        slug,
+        name: slug,
+        isCustom,
+        capabilities: xhigh(optId),
+      });
+      const codexHidden: ServerProvider = {
+        ...provider("codex"),
+        instanceId: codexHiddenId,
+        models: [
+          makeModel("gpt-6.3-astra", "reasoningEffort"),
+          makeModel("gpt-6.1-terra", "reasoningEffort"),
+          makeModel("gpt-6.2-sol", "reasoningEffort"),
+        ],
+      };
+      const codexVisible: ServerProvider = {
+        ...provider("codex"),
+        instanceId: codexVisibleId,
+        models: [
+          makeModel("gpt-6.3-astra", "reasoningEffort"),
+          makeModel("gpt-6.1-terra", "reasoningEffort"),
+        ],
+      };
+      const agHidden: ServerProvider = {
+        ...provider("antigravity"),
+        instanceId: agId,
+        models: [
+          makeModel("gemini-4-neon", "thought_level"),
+          makeModel("gemini-4-carbon", "thought_level"),
+        ],
+      };
+      const claudeAccount: ServerProvider = {
+        ...provider("claudeAgent"),
+        instanceId: claudeId,
+        models: [makeModel("claude-opus-5-6", "effort"), makeModel("claude-sonnet-5-6", "effort")],
+      };
+      const standardFloor = { capabilityTier: "standard", minTier: "standard" } as const;
+      const runWith = (
+        accounts: ReadonlyArray<ServerProvider>,
+        providerModelPreferences: typeof DEFAULT_SERVER_SETTINGS.providerModelPreferences,
+        extra: {
+          readonly delegatedTaskModelSelections?: typeof DEFAULT_SERVER_SETTINGS.delegatedTaskModelSelections;
+          readonly routingConstraints?: AutoRoutingConstraints;
+          readonly role?: "research" | "implementation";
+          readonly workflow?: Parameters<typeof chooseQuotaDestination>[2] extends infer O
+            ? O extends { readonly workflow?: infer W }
+              ? W
+              : never
+            : never;
+        } = {},
+      ) =>
+        chooseQuotaDestination(
+          {
+            projectId,
+            nowMs: now,
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              providerInstances: Object.fromEntries(
+                accounts.map((a) => [a.instanceId, { driver: a.driver, enabled: true }]),
+              ),
+              providerModelPreferences,
+              ...(extra.delegatedTaskModelSelections
+                ? { delegatedTaskModelSelections: extra.delegatedTaskModelSelections }
+                : {}),
+            },
+            providers: accounts,
+            executableInstanceIds: new Set(accounts.map((a) => a.instanceId)),
+            recordedLimits: new Map(),
+            mcpSignInsNeeded: new Map(),
+            selections: accounts.flatMap((a) => resolveQuotaAwareAutoProfiles(a).slice(0, 1)),
+          },
+          "delegated",
+          {
+            ...(extra.routingConstraints ? { routingConstraints: extra.routingConstraints } : {}),
+            ...(extra.role ? { role: extra.role } : {}),
+            ...(extra.workflow
+              ? { workflow: extra.workflow, declarationTaskId: NodeId.make("node:ab22246-wf") }
+              : {}),
+          },
+        );
+
+      // With gpt-6.1-terra hidden on Codex and gemini-4-carbon hidden on Antigravity, standard+standard
+      // picks visible frontier/standard models rather than the hidden standard models.
+      const codexPick = yield* runWith(
+        [codexHidden],
+        { [codexHiddenId]: { hiddenModels: ["gpt-6.1-terra"], modelOrder: [] } },
+        { routingConstraints: standardFloor },
+      );
+      expect(codexPick.kind).toBe("selected");
+      if (codexPick.kind === "selected") {
+        expect(codexPick.decision.selection.model).toBe("gpt-6.3-astra");
+      }
+
+      const agPick = yield* runWith(
+        [agHidden],
+        { [agId]: { hiddenModels: ["gemini-4-carbon"], modelOrder: [] } },
+        { routingConstraints: standardFloor },
+      );
+      expect(agPick.kind).toBe("selected");
+      if (agPick.kind === "selected") {
+        expect(agPick.decision.selection.model).toBe("gemini-4-neon");
+      }
+
+      const claudePick = yield* runWith(
+        [codexHidden, agHidden, claudeAccount],
+        {
+          [codexHiddenId]: { hiddenModels: ["gpt-6.1-terra"], modelOrder: [] },
+          [agId]: { hiddenModels: ["gemini-4-carbon"], modelOrder: [] },
+        },
+        { routingConstraints: standardFloor },
+      );
+      expect(claudePick.kind).toBe("selected");
+      if (claudePick.kind === "selected") {
+        expect(claudePick.decision.selection.model).toBe("claude-sonnet-5-6");
+      }
+
+      // The same slug stays eligible on a different account where it is not hidden.
+      const splitPick = yield* runWith(
+        [codexHidden, codexVisible],
+        { [codexHiddenId]: { hiddenModels: ["gpt-6.1-terra"], modelOrder: [] } },
+        { routingConstraints: standardFloor },
+      );
+      expect(splitPick.kind).toBe("selected");
+      if (splitPick.kind === "selected") {
+        expect(splitPick.decision.selection.instanceId).toBe(codexVisibleId);
+        expect(splitPick.decision.selection.model).toBe("gpt-6.1-terra");
+      }
+
+      // When every eligible model is hidden (even if usage-limited with a known reset), Auto waits
+      // without picking it and never uses the hidden model's reset timestamp.
+      const limitedReset = DateTime.formatIso(DateTime.makeUnsafe(now + 30 * 60_000));
+      const allHiddenLimited: ServerProvider = {
+        ...codexHidden,
+        usageLimits: {
+          ...codexHidden.usageLimits!,
+          windows: [
+            {
+              ...codexHidden.usageLimits!.windows[0]!,
+              usedPercent: 100,
+              resetsAt: limitedReset,
+            },
+          ],
+        },
+      };
+      const noneVisible = yield* runWith(
+        [allHiddenLimited],
+        {
+          [codexHiddenId]: {
+            hiddenModels: ["gpt-6.3-astra", "gpt-6.1-terra", "gpt-6.2-sol"],
+            modelOrder: [],
+          },
+        },
+        { routingConstraints: standardFloor },
+      );
+      expect(noneVisible.kind).toBe("unavailable");
+      if (noneVisible.kind === "unavailable") {
+        expect(noneVisible.recovery.kind).toBe("unknown");
+        expect(noneVisible.limited).toBeUndefined();
+        expect(noneVisible.hiddenModelsBlocked).toBe(true);
+      }
+
+      // A strict workflow role pin targeting a hidden built-in model is excluded instead of running it.
+      const researchWorkflow = {
+        participant: "researcher",
+        rounds: [{ id: "r1", participants: [{ id: "researcher", role: "research" }] }],
+      } as const;
+      const pinnedHidden = yield* runWith(
+        [codexHidden],
+        { [codexHiddenId]: { hiddenModels: ["gpt-6.1-terra"], modelOrder: [] } },
+        {
+          role: "research",
+          workflow: researchWorkflow,
+          delegatedTaskModelSelections: {
+            research: { instanceId: codexHiddenId, model: "gpt-6.1-terra" },
+          },
+        },
+      );
+      expect(pinnedHidden.kind).toBe("unavailable");
+      if (pinnedHidden.kind === "unavailable") {
+        expect(pinnedHidden.hiddenModelsBlocked).toBe(true);
+      }
+
+      // Custom models remain exempt even if their slug appears in hiddenModels.
+      const customAccount: ServerProvider = {
+        ...codexHidden,
+        models: [makeModel("gpt-6.1-terra", "reasoningEffort", true)],
+      };
+      const customPinned = yield* runWith(
+        [customAccount],
+        { [codexHiddenId]: { hiddenModels: ["gpt-6.1-terra"], modelOrder: [] } },
+        {
+          role: "research",
+          workflow: researchWorkflow,
+          delegatedTaskModelSelections: {
+            research: { instanceId: codexHiddenId, model: "gpt-6.1-terra" },
+          },
+        },
+      );
+      expect(customPinned.kind).toBe("selected");
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);

@@ -267,6 +267,10 @@ Auto uses the quota windows that apply to the selected model. A shared window ca
 several models or sign-ins. When Auto selects a model for new work, the conversation
 shows its reason and any reset that affected the decision. A partial or unknown reading
 means the provider did not supply enough current information to measure all its limits.
+Built-in models you hide under **Settings → Providers & models → Available models** are
+also excluded from Auto routing, usage-limit failovers, and new delegation targets (custom
+models stay eligible). If every eligible model is hidden, Auto waits and explains that in
+its status message instead of picking a hidden model.
 
 The low-balance warning at 10% still lets you use your subscription. In the last 24 hours
 before a weekly reset, Auto and account switching favor eligible work on that allowance,

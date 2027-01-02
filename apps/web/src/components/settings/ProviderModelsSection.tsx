@@ -433,7 +433,7 @@ export function ProviderModelsSection({
                 ? groupLabel(t("All"), index === 0)
                 : null}
               {startsGroup && group === "hidden"
-                ? groupLabel(t("Hidden from picker"), index === 0)
+                ? groupLabel(t("Hidden from picker and Auto"), index === 0)
                 : null}
               {renderRow(model)}
               {editingEntry ? (
@@ -542,8 +542,8 @@ const ProviderModelRow = memo(function ProviderModelRow({
   const pickerTooltip = model.isCustom
     ? t("Custom models are always shown in the picker")
     : isHidden
-      ? t("Hidden from picker")
-      : t("Shown in picker");
+      ? t("Hidden from picker and Auto")
+      : t("Shown in picker and Auto");
 
   return (
     <div
@@ -678,7 +678,7 @@ const ProviderModelRow = memo(function ProviderModelRow({
           checked={!isHidden}
           disabled={!canWritePreferences || model.isCustom}
           onCheckedChange={(checked) => onSetHidden(model.slug, !checked)}
-          aria-label={t("Show {name} in the model picker", { name: model.name })}
+          aria-label={t("Show {name} in the model picker and Auto", { name: model.name })}
         />
       </SharedTooltipTrigger>
     </div>
