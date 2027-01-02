@@ -40,10 +40,10 @@ describe("secretRequestAnswerInput", () => {
   } as const;
   const ids = { threadId: "thread", turnItemId: "item" };
 
-  it("answers a single request with its trimmed secret", () => {
+  it("answers a single request with its secret exactly as typed", () => {
     expect(
-      secretRequestAnswerInput(single as never, { type: "save", values: { "": " t " } }),
-    ).toEqual({ ...ids, answer: { type: "save", secret: "t" } });
+      secretRequestAnswerInput(single as never, { type: "save", values: { "": " a b " } }),
+    ).toEqual({ ...ids, answer: { type: "save", secret: " a b " } });
     expect(secretRequestAnswerInput(single as never, { type: "save", values: { "": " " } })).toBe(
       null,
     );
@@ -53,11 +53,12 @@ describe("secretRequestAnswerInput", () => {
     expect(
       secretRequestAnswerInput(login as never, {
         type: "save",
-        values: { email: "a@acme.dev ", password: "pw" },
+        // Phone keyboards add a space after an email; only a hidden value keeps it.
+        values: { email: "a@acme.dev ", password: " p w " },
       }),
     ).toEqual({
       ...ids,
-      answer: { type: "save", values: { email: "a@acme.dev", password: "pw" } },
+      answer: { type: "save", values: { email: "a@acme.dev", password: " p w " } },
     });
     expect(
       secretRequestAnswerInput(login as never, { type: "save", values: { email: "a@acme.dev" } }),

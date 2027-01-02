@@ -264,10 +264,13 @@ export function secretRequestAnswerInput(
         : undefined;
     return reference === undefined ? null : { ...base, answer: { type: "reference", reference } };
   }
-  const entries = secretRequestInputs(item).map(
-    (input) => [input.key, secretRequestValue(answer.values, input.key).trim()] as const,
-  );
-  if (entries.some(([, value]) => value.length === 0)) return null;
+  const entries = secretRequestInputs(item).map((input) => {
+    const value = secretRequestValue(answer.values, input.key);
+    // A hidden value is sent as typed: an outer space can be part of a password. A shown one is an
+    // email or a name, where a phone keyboard adds the space.
+    return [input.key, input.secret ? value : value.trim()] as const;
+  });
+  if (entries.some(([, value]) => value.trim().length === 0)) return null;
   if (item.fields === undefined) {
     return { ...base, answer: { type: "save", secret: entries[0]?.[1] ?? "" } };
   }
