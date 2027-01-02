@@ -1,15 +1,16 @@
 import type { RunId } from "@t3tools/contracts/baseSchemas";
 import { isReasoningEffortOption } from "@t3tools/contracts/model";
-import { type ModelSelection, statesAutoTier } from "@t3tools/contracts/modelSelection";
-import type {
-  AutoRouteDecision,
-  OrchestrationV2ConversationMessage,
-  OrchestrationV2Run,
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  type AutoRouteDecision,
+  isDelegatedAppThread,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ServerProviderModel } from "@t3tools/contracts/provider";
-import type { ServerProvider } from "@t3tools/contracts/server";
-import { modelPicksEqual, modelsBySlug, withLegacyOptionSelections } from "@t3tools/shared/model";
-import { atTierEffort } from "@t3tools/shared/serverSettings";
+import { modelPicksEqual, withLegacyOptionSelections } from "@t3tools/shared/model";
+import { autoModelEffort } from "@t3tools/shared/serverSettings";
 
 import { typedByPersonInClient } from "./CommandPolicy.ts";
 
@@ -76,60 +77,66 @@ export const asksForHardWork = (message: TurnMessage): boolean =>
   message.context?.guest === undefined &&
   HARD_WORK.test(message.text);
 
-/**
- * Whether a turn on `decision` starts at the effort for hard work. `chat` is the decision the chat
- * runs on, which hands its raise on when Auto moves the chat. A stated tier and a linked seat
- * already name their effort, and a delegated task keeps the one its parent's record holds.
- */
-export const needsRaise = (
-  decision: AutoRouteDecision,
-  chat: AutoRouteDecision | undefined,
-  message: TurnMessage | undefined,
-): boolean =>
-  decision.raisedFrom === undefined &&
-  decision.linkedBinding === undefined &&
-  decision.workClass !== "delegated" &&
-  !statesAutoTier(decision.routingConstraints) &&
-  (chat?.raisedFrom !== undefined || (message !== undefined && asksForHardWork(message)));
-
 type OptionDescriptors = NonNullable<ServerProviderModel["capabilities"]>["optionDescriptors"];
 
 const MAX_EFFORT_LABEL_LENGTH = 64;
 
-/** The effort `selection` runs at, as its model names it. */
+/** The label of the effort in `options`, as the model names it. */
 export function routeEffort(
   descriptors: OptionDescriptors,
-  selection: ModelSelection,
+  options: ModelSelection["options"],
 ): Pick<AutoRouteDecision, "effort"> {
   const selector = descriptors?.find(isReasoningEffortOption);
-  const chosen = selection.options?.find(({ id }) => id === selector?.id)?.value;
+  const chosen = options?.find(({ id }) => id === selector?.id)?.value;
   const effort = selector?.options.find(({ id }) => id === chosen)?.label;
   return effort && effort.length <= MAX_EFFORT_LABEL_LENGTH ? { effort } : {};
 }
 
-/**
- * `decision` at the effort for hard work, on the same account and model. Undefined when someone
- * picked its effort, or when the account no longer lists the model.
- */
-export function raisedRoute(
-  decision: AutoRouteDecision,
-  providers: readonly ServerProvider[],
-): AutoRouteDecision | undefined {
-  const { effort: _effort, ...route } = decision;
-  const account = providers.find(({ instanceId }) => instanceId === route.selection.instanceId);
-  const model = modelsBySlug(account?.models ?? []).get(route.selection.model);
-  if (!model) return undefined;
+/** What hard work takes on `model`, or nothing when `picks` name its effort. */
+export function hardWorkEffort(
+  model: ServerProviderModel,
+  picks: ModelSelection["options"],
+): Pick<AutoRouteDecision, "hardWork"> {
   const descriptors = model.capabilities?.optionDescriptors;
   const selector = descriptors?.find(isReasoningEffortOption);
-  const picks = withLegacyOptionSelections(descriptors, route.requiredOptions);
-  if (selector && picks?.some(({ id }) => id === selector.id)) return undefined;
-  const selection = atTierEffort(model, route.selection, "frontier");
+  const picked = withLegacyOptionSelections(descriptors, picks);
+  if (selector && picked?.some(({ id }) => id === selector.id)) return {};
+  const option = autoModelEffort(model, "frontier");
+  return { hardWork: option ? { option, ...routeEffort(descriptors, [option]) } : {} };
+}
+
+/** `decision` at the effort for hard work. Undefined when that effort is not Auto's to raise. */
+export function raisedRoute(decision: AutoRouteDecision): AutoRouteDecision | undefined {
+  const { hardWork, ...route } = decision;
+  if (!hardWork) return undefined;
+  const raisedFrom = route.selection;
+  const { option, effort } = hardWork;
+  // The chat still counts as raised, so a model with efforts that it moves to starts at the top one.
+  if (!option) return { ...route, raisedFrom };
+  const { effort: _usual, ...unnamed } = route;
+  const others = (raisedFrom.options ?? []).filter(({ id }) => id !== option.id);
   return {
-    ...route,
-    ...routeEffort(descriptors, selection),
-    selection,
-    raisedFrom: route.selection,
+    ...unnamed,
+    ...(effort !== undefined && { effort }),
+    selection: { ...raisedFrom, options: [option, ...others] },
+    raisedFrom,
   };
+}
+
+/**
+ * The route a turn starts on when its message, or the chat it moves, asks for hard work. A
+ * delegated chat keeps the effort its parent's record holds.
+ */
+export function raiseRoute(
+  { thread, runs }: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+  decision: AutoRouteDecision,
+  message: TurnMessage | undefined,
+): AutoRouteDecision | undefined {
+  if (isDelegatedAppThread(thread)) return undefined;
+  const chat = runs.find(({ id }) => id === thread.autoRouteOwnerRunId)?.autoRoute;
+  return chat?.raisedFrom || (message && asksForHardWork(message))
+    ? raisedRoute(decision)
+    : undefined;
 }
 
 /**

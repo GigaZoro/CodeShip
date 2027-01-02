@@ -253,7 +253,6 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
             runtimeMode: "full-access",
             sink: retrySink,
             ids,
-            providers: Effect.succeed([]),
             adapters: registry,
             routes: {
               // Another Auto start can hold the permit after the account refused.
@@ -570,28 +569,12 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
       const projection = yield* orchestrator.getThreadProjection(threadId);
       const run = projection.runs[0]!;
       const chosen = select(second, "claude-opus-5-6", "effort", "high");
-      const replacement = { ...decision, driver: alternateDriver, selection: chosen };
-      const { raisedFrom: _raisedFrom, ...route } = replacement;
-      const claude: ServerProvider = {
-        ...account(second),
+      const { raisedFrom: _raisedFrom, ...unraised } = decision;
+      const route = {
+        ...unraised,
         driver: alternateDriver,
-        models: [
-          {
-            slug: chosen.model,
-            name: "Claude Opus",
-            isCustom: false,
-            capabilities: {
-              optionDescriptors: [
-                {
-                  id: "effort",
-                  label: "Effort",
-                  type: "select",
-                  options: ["high", "xhigh"].map((id) => ({ id, label: id })),
-                },
-              ],
-            },
-          },
-        ],
+        selection: chosen,
+        hardWork: { option: { id: "effort", value: "xhigh" }, effort: "Extra high" },
       };
       assert.isTrue(
         yield* retryRefusedAutoRun({
@@ -606,7 +589,6 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
           runtimeMode: "full-access",
           sink,
           ids,
-          providers: Effect.succeed([claude]),
           adapters: registry,
           routes: { withAdmission: (effect) => effect, select: () => Effect.succeed(route) },
         }),
@@ -615,6 +597,7 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
       const expected = raised ? select(second, chosen.model, "effort", "xhigh") : chosen;
       assert.deepEqual(after.runs[0]!.modelSelection, expected);
       assert.deepEqual(after.runs[0]!.autoRoute?.raisedFrom, raised ? chosen : undefined);
+      assert.equal(after.runs[0]!.autoRoute?.effort, raised ? "Extra high" : undefined);
       assert.deepEqual(after.thread.modelSelection, { ...expected, quotaAwareAuto: true });
     }),
   );

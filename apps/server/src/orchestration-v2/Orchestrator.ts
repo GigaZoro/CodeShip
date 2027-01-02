@@ -243,7 +243,7 @@ import {
 } from "./CommandPolicy.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
 import { matchingAutoRoute } from "./autoRouteProof.ts";
-import { followsRaise, needsRaise, raisedRoute } from "./autoEffortRaise.ts";
+import { followsRaise, raiseRoute } from "./autoEffortRaise.ts";
 import {
   ContextHandoffServiceV2,
   readForkHistoryItems,
@@ -2481,6 +2481,7 @@ function queuedRunKeepsAuto(
     run.queueNeedsAutoRoute === true ||
     run.modelSelection.quotaAwareAuto === true ||
     (threadIsAuto(thread) &&
+      run.queuePickedModel !== true &&
       (followsCurrentConversation(message) ||
         modelSelectionsEqual(thread.modelSelection, run.modelSelection)))
   );
@@ -5247,8 +5248,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           markAdmitted();
           return;
         }
-        const queuedRaise =
-          queuedRoute && (yield* raiseRoute(projection, queuedRoute, queuedMessage));
+        const queuedRaise = queuedRoute && raiseRoute(projection, queuedRoute, queuedMessage);
         const queuedRun: OrchestrationV2Run = queuedRaise
           ? { ...admittedRun, autoRoute: queuedRaise, modelSelection: queuedRaise.selection }
           : admittedRun;
@@ -5765,6 +5765,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           queueNeedsAutoRoute: _needsRoute,
           queueRoutingConstraints: _requirements,
           queuePickedOptions: _picks,
+          queuePickedModel: _picked,
           repoCapStartedByPerson: _personStart,
           ...queuedRunBase
         } = queuedRun.queueHeldByRepoCap === true ? withoutQueueHold(queuedRun) : queuedRun;
@@ -10092,18 +10093,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         "Auto needs a verified route for this account and model. Retry to select a funded account.",
     });
 
-  /** The decision a turn starts on when its message, or the chat before it, asks for hard work. */
-  const raiseRoute = Effect.fn("Orchestrator.raiseRoute")(function* (
-    { thread, runs }: Pick<OrchestrationV2ThreadProjection, "runs" | "thread">,
-    decision: NonNullable<OrchestrationV2Run["autoRoute"]>,
-    message: Parameters<typeof needsRaise>[2],
-  ) {
-    const chat = runs.find((run) => run.id === thread.autoRouteOwnerRunId)?.autoRoute;
-    return providerRegistry !== undefined && needsRaise(decision, chat, message)
-      ? raisedRoute(decision, yield* providerRegistry.getProviders)
-      : undefined;
-  });
-
   // Check before a promotion can cancel the queued message or interrupt the target. A
   // replacement decision takes precedence over the one tied to the running attempt.
   const verifySteeringRoute = Effect.fn("Orchestrator.verifySteeringRoute")(function* (
@@ -10123,7 +10112,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (!route || (queued && !matchesQueuedConstraints(queued, route)))
       return yield* routeUnavailable(commandId);
     // Joining a turn never raises the effort, and moving the chat keeps the raise it has.
-    return (yield* raiseRoute(projection, route, undefined)) ?? route;
+    return raiseRoute(projection, route, undefined) ?? route;
   });
 
   const dispatchSteerIntoRun = Effect.fn("Orchestrator.dispatchSteerIntoRun")(function* (input: {
@@ -10428,17 +10417,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // Only a user's steer carries the picker's selection; the adapter applies it to the live turn.
       const steerCarriesSelection =
         input.delegatedCompletion === undefined && input.notification === undefined;
-      // A deferred selection does not change the running attempt's decision. The next
-      // turn will need its own decision if the pick differs from the current owner.
+      // A deferred selection does not change the running attempt's decision, and the chat keeps
+      // that decision's raise. It proves no other selection, so the next turn needs its own.
       const steerKeepAuto = input.autoRoute !== undefined;
-      const nextSteerAutoOwner =
-        steerKeepAuto &&
-        modelSelectionsEqual(input.projection.thread.modelSelection, input.modelSelection)
-          ? input.projection.thread.autoRouteOwnerRunId
-          : undefined;
+      const nextSteerAutoOwner = steerKeepAuto
+        ? input.projection.thread.autoRouteOwnerRunId
+        : undefined;
       // Options saved without the route that chose them count as picked by someone.
       const nextSteerThreadSelection = threadSelectionWithAuto(
-        input.autoRoute !== undefined && nextSteerAutoOwner === undefined
+        input.autoRoute !== undefined &&
+          !modelSelectionsEqual(input.projection.thread.modelSelection, input.modelSelection)
           ? withModelSelectionOptions(input.modelSelection, input.autoRoute.requiredOptions)
           : input.modelSelection,
         steerKeepAuto,
@@ -13740,6 +13728,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? matchedClaimRun.delegatedCompletion?.delivery?.claimedOrder
           : yield* allocateResultArrivalOrder().pipe(mapDispatchError(command))
         : undefined;
+      // The server's own sends name the model their work ran on, which is not a pick.
+      const picksModel =
+        command.modelSelection !== undefined &&
+        command.creationSource !== "server" &&
+        command.steerFollowUpOfRunId === undefined &&
+        threadIsAuto(projection.thread) &&
+        !dispatchKeepsAuto(projection.thread, command, autoRoute);
       const run: OrchestrationV2Run = {
         id: runId,
         threadId: command.threadId,
@@ -13747,6 +13742,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
         ...(autoRoute === undefined ? {} : { autoRoute }),
+        ...(picksModel ? { queuePickedModel: true } : {}),
         ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
         providerThreadId: queuedProviderThread.id,
         userMessageId: command.messageId,
@@ -14045,7 +14041,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             projection.runs,
           )
         : null;
-    const raised = currentRoute && (yield* raiseRoute(projection, currentRoute, command));
+    const raised = currentRoute && raiseRoute(projection, currentRoute, command);
     if (raised) modelSelection = raised.selection;
     const startRoute = raised ?? autoRoute;
     const nextThreadModelSelection = threadSelectionWithAuto(modelSelection, keepAuto);
@@ -19206,9 +19202,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               queueNeedsAutoRoute: _needsRoute,
               queueRoutingConstraints: _requirements,
               queuePickedOptions: _picks,
+              queuePickedModel: wasPicked,
               ...baseRun
             } = queuedRun;
             const wantsAuto = command.modelSelection?.quotaAwareAuto === true;
+            // The apps send back the model a message shows, unless it follows the chat's.
+            const picked =
+              wasPicked ||
+              queuedMessage.followsThreadSelection === true ||
+              !modelPicksEqual(queuedRun.modelSelection, editedSelection);
             const decision = wantsAuto
               ? matchingAutoRoute(
                   projection.thread.autoRouteOwnerRunId,
@@ -19229,7 +19231,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ? { autoRoute: decision }
                 : wantsAuto
                   ? pendingAutoRoute(projection, queuedRun)
-                  : {}),
+                  : picked && threadIsAuto(projection.thread)
+                    ? { queuePickedModel: true as const }
+                    : {}),
               modelSelection: editedSelection,
               providerInstanceId: editedSelection.instanceId,
             };

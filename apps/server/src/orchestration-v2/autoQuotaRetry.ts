@@ -21,7 +21,6 @@ import {
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { usageAccountUnnamed } from "@t3tools/contracts/providerUsageLimits";
 import type { ProviderWorkflowParticipation } from "@t3tools/contracts/providerWorkflow";
-import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   AutoAccountCheckOfflineError,
   type AutoStartAccountUnanswered,
@@ -242,7 +241,6 @@ export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")
   readonly runtimeMode: RuntimeMode;
   readonly sink: Pick<EventSinkV2["Service"], "writeIfRunCurrent" | "workflowRetryFingerprint">;
   readonly ids: IdAllocatorV2["Service"];
-  readonly providers: Effect.Effect<readonly ServerProvider[]>;
 }) {
   const { run, attempt, root, thread, previousThread, ids } = input;
   const current = run.autoRoute;
@@ -332,9 +330,7 @@ export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")
         })
         .pipe(Effect.option);
       if (Option.isNone(replacement)) return false;
-      const choice =
-        (current.raisedFrom && raisedRoute(replacement.value, yield* input.providers)) ??
-        replacement.value;
+      const choice = (current.raisedFrom && raisedRoute(replacement.value)) ?? replacement.value;
       if (excluded.has(choice.selection.instanceId)) return false;
       const now = yield* DateTime.now;
       const ordinal = attempt.attemptOrdinal + 1;

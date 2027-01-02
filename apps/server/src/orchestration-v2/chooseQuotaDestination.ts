@@ -63,7 +63,7 @@ import {
   type AutoQuotaEntitlement,
   type AutoQuotaRoute,
 } from "./autoQuotaCapacity.ts";
-import { routeEffort } from "./autoEffortRaise.ts";
+import { hardWorkEffort, routeEffort } from "./autoEffortRaise.ts";
 import {
   autoQuotaChargeIntervals,
   autoQuotaSeriesKey,
@@ -1198,7 +1198,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     decidedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
     workClass,
     onCredits: winner.route.onCredits,
-    ...routeEffort(descriptors, winner.route.selection),
+    ...routeEffort(descriptors, winner.route.selection.options),
     ...(poolScope ? { poolScope } : {}),
     ...(poolMinutes !== undefined && Number.isSafeInteger(poolMinutes) && poolMinutes > 0
       ? { poolMinutes }
@@ -1230,9 +1230,12 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
               decision.selection.options?.some((o) => o.id === id && o.value === value),
           )
         : options.requiredOptions;
+  // A stated tier, a linked seat and a delegated task each name the effort themselves.
+  const raisable =
+    workClass !== "delegated" && !options.linkedSeat && !statesAutoTier(options.routingConstraints);
   return {
     kind: "selected" as const,
-    decision,
+    decision: { ...decision, ...(raisable && model && hardWorkEffort(model, requiredOptions)) },
     requiredOptions: requiredOptions?.length ? requiredOptions : undefined,
     exclusions,
     fundingEvidence:

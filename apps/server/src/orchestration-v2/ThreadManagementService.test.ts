@@ -3113,7 +3113,18 @@ describe("a person's message in an Auto chat", () => {
     readonly sent?: Sent;
     /** An agent set the chat's model, so no route proves it. */
     readonly unproven?: boolean;
+    /** The effort Auto chose before it raised the chat to `saved`, which nobody picked. */
+    readonly raisedFrom?: NonNullable<ModelSelection["options"]>;
   }>([
+    ...(["message", "recovery", "scheduled message"] as const).map((sent) => ({
+      name: `moves a raised chat to the newest version with a ${sent}`,
+      prior: "claude-opus-5-4",
+      saved: effort("xhigh"),
+      raisedFrom: effort("high"),
+      expected: { model: "claude-opus-5-5", options: effort("high") },
+      kept: undefined,
+      sent,
+    })),
     ...(["message", "recovery", "worktree move", "scheduled message"] as const).flatMap((sent) =>
       [false, true].map((unproven) => ({
         name: `moves ${unproven ? "an effort an agent set" : "a picked effort"} with a ${sent}`,
@@ -3148,7 +3159,8 @@ describe("a person's message in an Auto chat", () => {
     },
   ])("$name when the chat's account has run out", (row) =>
     Effect.gen(function* () {
-      const { name, prior, saved, expected, kept, sent = "message", unproven } = row;
+      const { name, prior, saved, expected, kept, raisedFrom } = row;
+      const { sent = "message", unproven } = row;
       const nowMs = Date.parse("2026-11-03T12:00:00Z");
       const nowIso = "2026-11-03T12:00:00.000Z";
       const resetIso = "2026-11-05T00:00:00.000Z";
@@ -3306,7 +3318,9 @@ describe("a person's message in an Auto chat", () => {
               observedAt: nowIso,
               resetsAt: resetIso,
               inventory: "measured",
-              requiredOptions: saved,
+              ...(raisedFrom
+                ? { raisedFrom: { ...current, options: raisedFrom } }
+                : { requiredOptions: saved }),
               routingConstraints: { capabilityTier: "deep" },
             },
           },
@@ -3326,8 +3340,9 @@ describe("a person's message in an Auto chat", () => {
               automaticContinuationOfRunId: ownerRunId,
               modelSelection: {
                 instanceId: claudeSpare,
-                model: "claude-opus-5-5",
-                options: effort("high"),
+                ...(raisedFrom
+                  ? { model: prior, options: saved }
+                  : { model: "claude-opus-5-5", options: effort("high") }),
                 quotaAwareAuto: true,
               },
             },
