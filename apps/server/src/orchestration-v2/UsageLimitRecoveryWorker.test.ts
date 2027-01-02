@@ -802,6 +802,25 @@ describe("limitRecoveryTarget", () => {
     });
   });
 
+  it("resumes a hidden model early only for a chat that names it", () => {
+    const hidden = {
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerModelPreferences: {
+          [claudeAgent]: { hiddenModels: ["claude-fable-5-2"], modelOrder: [] },
+        },
+      },
+      recordedLimits: new Map(),
+    };
+    assert.deepEqual(recoveryTarget({ ...hidden, thread: named }), {
+      selection: named.modelSelection,
+      roomAtMs: now,
+    });
+    // Auto picks again at the reset instead, as it does once its saved selection is pinned.
+    assert.isNull(recoveryTarget({ ...hidden, thread: stopped }));
+    assert.isNull(recoveryTarget({ ...hidden, thread: { ...named, autoRouteOwnerRunId: runId } }));
+  });
+
   it("moves a pay-per-use thread to a plan account only when the reset is more than minutes away", () => {
     const models = [model("claude-opus-5-5", "Claude Opus 5.5")];
     const apiBilled = provider("claudeAgent", {
@@ -1852,6 +1871,27 @@ describe("reset credits", () => {
     ],
   ] as const)("does not continue the thread early when %s", (_, overrides) => {
     assert.isNull(resetCreditResumeCommand(input(overrides)));
+  });
+
+  it("continues on a hidden model only when the chat names it", () => {
+    const resume = (overrides: Partial<ProjectionStore.ProjectionLimitRecoveryCandidate>) =>
+      resetCreditResumeCommand(
+        input({
+          thread: { ...thread, ...overrides },
+          settings: {
+            ...settings,
+            redeemUsageResets: true,
+            providerModelPreferences: {
+              [own]: { hiddenModels: ["claude-opus-4-1"], modelOrder: [] },
+            },
+          },
+          providers: [freed],
+          recordedLimits: new Map(),
+        }),
+      );
+    assert.equal(resume({})?.manualContinuationOfRunId, runId);
+    assert.isNull(resume({ autoRouteOwnerRunId: runId }));
+    assert.isNull(resume({ modelSelection: { ...thread.modelSelection, quotaAwareAuto: true } }));
   });
 
   it("stops retrying a limit-reset-resume run that failed again without work on the same model", () => {

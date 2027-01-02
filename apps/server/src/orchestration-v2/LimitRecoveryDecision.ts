@@ -209,6 +209,7 @@ export function limitRecoveryTarget({
   const roomAtMs = recoveryRoomAt({
     ...input,
     planOnly: thread.planOnly,
+    allowHidden: !isAutoThread(thread),
     selection,
     projectId: thread.projectId,
     stopped: { instanceId: thread.latestRunProviderInstanceId, model: thread.latestRunModel },
@@ -478,6 +479,7 @@ export function resetCreditResumeCommand(input: LimitRecoveryInput): DispatchCom
   if (account === null) return null;
   const model = modelWithRoom(account.provider, {
     ...input,
+    allowHidden: !isAutoThread(thread),
     projectId: thread.projectId,
     model: thread.modelSelection.model,
   });

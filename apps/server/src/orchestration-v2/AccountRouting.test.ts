@@ -432,7 +432,12 @@ describe("pay-per-use account priority", () => {
         ),
       );
       const launch = { projectId, selection: { instanceId: second, model: opus.model } };
-      const recovery = { ...input([account]), ...launch, stopped: launch.selection };
+      const recovery = {
+        ...input([account]),
+        ...launch,
+        allowHidden: false,
+        stopped: launch.selection,
+      };
       assert.equal(AccountRouting.recoveryRoomAt({ ...recovery, planOnly: undefined }), nowMs);
       assert.equal(
         AccountRouting.recoveryRoomAt({ ...recovery, planOnly: true }),
@@ -453,7 +458,11 @@ describe("pay-per-use account priority", () => {
         planOnly: true,
       });
       assert.isNull(
-        AccountRouting.modelWithRoom(context.providers[0]!, { ...context, model: opus.model }),
+        AccountRouting.modelWithRoom(context.providers[0]!, {
+          ...context,
+          allowHidden: false,
+          model: opus.model,
+        }),
       );
       const byDriver = { driver: claude, projectId, model: opus.model };
       assert.deepEqual(
@@ -760,6 +769,29 @@ describe("pay-per-use account priority", () => {
       );
     },
   );
+
+  it("keeps a thread with saved thinking on its plan account when that account hides the model", () => {
+    const search = input([
+      api("available"),
+      plan(second, "2026-11-06T12:00:00.000Z"),
+      plan(third, "2026-11-04T12:00:00.000Z"),
+    ]);
+    assert.strictEqual(
+      routeAccount({
+        ...search,
+        settings: {
+          ...search.settings,
+          providerModelPreferences: {
+            [second]: { hiddenModels: [opus.model], modelOrder: [] },
+          },
+        },
+        selection: { instanceId: primary, model: opus.model },
+        currentInstanceId: second,
+        currentHoldsThinking: true,
+      }).instanceId,
+      second,
+    );
+  });
 
   it.each([true, false])(
     "keeps the plan account a selection names (API account enabled: %s)",
@@ -2443,6 +2475,7 @@ it.effect.each([
     );
     assert.equal(
       AccountRouting.modelWithRoom(current, {
+        allowHidden: false,
         settings: settings([primary]),
         providers: [current],
         recordedLimits,
@@ -2487,7 +2520,7 @@ describe("model-scoped refusals", () => {
       ]),
     };
     return ["primary", "claude-opus-4-8", "claude-sonnet-5-5"].map((model) =>
-      AccountRouting.modelWithRoom(current, { ...context, model }),
+      AccountRouting.modelWithRoom(current, { ...context, allowHidden: false, model }),
     );
   };
   const held = [null, null, "claude-sonnet-5-5"];
@@ -4541,6 +4574,7 @@ describe("a thread whose provider has no account with room", () => {
       };
     };
     const meterContext = (account: ServerProvider) => ({
+      allowHidden: false,
       settings: agSettings(),
       providers: [account],
       mcpSignInsNeeded: new Map(),

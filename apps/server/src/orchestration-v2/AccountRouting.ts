@@ -692,6 +692,12 @@ const isBackgroundContext = (input: {
   readonly scheduled?: boolean | undefined;
 }): boolean => input.background === true || input.scheduled === true;
 
+/** Checks of a chat's own account, where only a chat that names its model keeps a hidden one. */
+interface OwnAccountAdmission {
+  /** False for an Auto chat, which picks again instead. */
+  readonly allowHidden: boolean;
+}
+
 /** The model this account would run for `model`, usage limits aside, or null when it cannot. */
 type ModelAdmissionInput = Pick<AccountRoutingContext, "settings"> & {
   readonly projectId: ProjectId;
@@ -840,7 +846,8 @@ export function automaticAccountEligibility(
 /** The model this subscription account would run for `model` now, or null when it cannot take the turn. */
 export function modelWithRoom(
   provider: ServerProvider,
-  input: AccountRoutingContext & { readonly projectId: ProjectId; readonly model: string },
+  input: AccountRoutingContext &
+    OwnAccountAdmission & { readonly projectId: ProjectId; readonly model: string },
 ): string | null {
   const model = usableModel(provider, input);
   return model === null || accountLimitEnd(provider, input, model) !== null ? null : model;
@@ -862,12 +869,13 @@ export function recoveryRefusals(
  * guessed end passes would refuse again every hour. Null when that account cannot run it.
  */
 export function recoveryRoomAt(
-  input: AccountRoutingContext & {
-    readonly planOnly: true | undefined;
-    readonly selection: ModelSelection;
-    readonly projectId: ProjectId;
-    readonly stopped: { readonly instanceId: ProviderInstanceId; readonly model: string };
-  },
+  input: AccountRoutingContext &
+    OwnAccountAdmission & {
+      readonly planOnly: true | undefined;
+      readonly selection: ModelSelection;
+      readonly projectId: ProjectId;
+      readonly stopped: { readonly instanceId: ProviderInstanceId; readonly model: string };
+    },
 ): number | null {
   const provider = providersForBilling(input.providers, input.planOnly).find(
     (candidate) => candidate.instanceId === input.selection.instanceId,
@@ -1331,7 +1339,7 @@ export function routeAccount(input: AccountRouteInput): ModelSelection {
       : accountsWithRoom(backgroundSearch);
   const pickWithRoom = () => {
     if (current !== undefined && !isPayPerUseAccount(current)) {
-      const model = modelWithRoom(current, search);
+      const model = modelWithRoom(current, { ...search, allowHidden: true });
       if (model !== null) {
         const keep = { instanceId: current.instanceId, model };
         // Moving a thread with saved thinking starts it fresh, so plan room outweighs rank.
