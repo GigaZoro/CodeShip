@@ -37,6 +37,7 @@ import {
   releaseFifoHolder,
   signalProcessGroup,
   signalSpawnedGroup,
+  stopFifoHolderGroup,
 } from "./processGroup.ts";
 
 // One process: a shell that waits for its `sleep` can exit once that got the group's signal, before
@@ -161,12 +162,45 @@ const lookForMovedFifo = (dir: string, name: string) =>
       { fifo: NodePath.join(folder, "holder") },
     );
     yield* Effect.addFinalizer(() =>
-      Effect.sync(() => releaseFifoHolder(NodePath.join(moved, "holder"))),
+      Effect.sync(() => {
+        for (const at of [folder, moved]) releaseFifoHolder(NodePath.join(at, "holder"));
+      }),
     );
     yield* holder.exit;
     NodeFS.renameSync(folder, moved);
     yield* holder.gone;
   });
+
+/** A command that runs on, whose holder looks for the FIFO in `dir` every second. */
+const holdRunning = (dir: string) =>
+  Effect.gen(function* () {
+    const fifo = NodePath.join(dir, "holder");
+    const held = holdLooking({ command: "sh", args: ["-c", `echo ready; ${RUNS_ON}`] }, { fifo });
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (held.child.exitCode === null && held.child.signalCode === null) {
+          errorCode(() => signalProcessGroup(held.child.pid!, "SIGKILL"));
+        }
+        releaseFifoHolder(fifo);
+      }),
+    );
+    yield* held.ready;
+    const ended = Effect.raceFirst(held.exit, held.gone.pipe(Effect.as("the holder quit")));
+    return { fifo, ended };
+  });
+
+/** The one process that names `fifo`: its holder, once the held command runs. */
+const holderPid = (fifo: string) => {
+  const holders = NodeChildProcess.execFileSync("ps", ["-A", "-ww", "-o", "pid=,command="], {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  })
+    .split("\n")
+    .filter((line) => line.includes(fifo))
+    .map((line) => Number.parseInt(line, 10));
+  expect(holders).toEqual([expect.any(Number)]);
+  return holders[0]!;
+};
 
 // The launch as Node's spawn would run it, and through its holder, which reads `fd`.
 const spawnBoth = (launch: GroupLaunch, fd: number) => {
@@ -680,17 +714,60 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32" || !holds)(
         const ended = { command: "sh", args: ["-c", "exit 0"] };
         const kept = NodePath.join(dir, "kept");
         const reached = holdLooking(ended, { fifo: kept });
-        yield* Effect.addFinalizer(() => Effect.sync(() => releaseFifoHolder(kept)));
         const unmade = holdLooking(ended, { fifo: NodePath.join(dir, "missing", "holder") });
+        const release = () => {
+          releaseFifoHolder(kept);
+          unmade.pipe.end();
+        };
+        yield* Effect.addFinalizer(() => Effect.sync(release));
         yield* Effect.all([reached.exit, unmade.exit]);
 
         yield* lookForMovedFifo(dir, "live");
         expect(isFifoHolderHeld(kept)).toBe(true);
         expect(unmade.beacon.closed).toBe(false);
 
-        releaseFifoHolder(kept);
-        unmade.pipe.end();
+        release();
         yield* Effect.all([reached.gone, unmade.gone]);
+      }).pipe(Effect.scoped),
+    );
+
+    // Its wait for an order ends while it is stopped, so macOS's bash looks before it reads on.
+    it.live("stops the group as told before its FIFO went", () =>
+      Effect.gen(function* () {
+        const dir = yield* tempDir;
+        const { fifo, ended } = yield* holdRunning(dir);
+        const holder = holderPid(fifo);
+        process.kill(holder, "SIGSTOP");
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => errorCode(() => process.kill(holder, "SIGCONT"))),
+        );
+        yield* lookForMovedFifo(dir, "waited");
+        expect(stopFifoHolderGroup(fifo)).toBe(true);
+        NodeFS.rmSync(fifo);
+        process.kill(holder, "SIGCONT");
+
+        expect(yield* ended).toBe("SIGTERM");
+      }).pipe(Effect.scoped),
+    );
+
+    it.live("stops the group as told though a look cut the order short", () =>
+      Effect.gen(function* () {
+        const dir = yield* tempDir;
+        const read = NodePath.join(dir, "read");
+        NodeChildProcess.execFileSync("mkfifo", [read]);
+        const reader = NodeFS.openSync(read, NodeFS.constants.O_RDWR | NodeFS.constants.O_NONBLOCK);
+        yield* Effect.addFinalizer(() => Effect.sync(() => NodeFS.closeSync(reader)));
+        expect(stopFifoHolderGroup(read)).toBe(true);
+        const order = Buffer.alloc(64);
+        const length = NodeFS.readSync(reader, order);
+
+        const { fifo, ended } = yield* holdRunning(dir);
+        NodeFS.appendFileSync(fifo, order.subarray(0, 1));
+        yield* lookForMovedFifo(dir, "waited");
+        NodeFS.appendFileSync(fifo, order.subarray(1, length));
+
+        const later = lookForMovedFifo(dir, "later").pipe(Effect.as("the command runs on"));
+        expect(yield* Effect.raceFirst(ended, later)).toBe("SIGTERM");
       }).pipe(Effect.scoped),
     );
 
@@ -724,13 +801,14 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32" || !holds)(
             }
           }
         };
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            kill();
-            releaseFifoHolder(kept);
-            releaseFifoHolder(NodePath.join(moved, "holder"));
-          }),
-        );
+        const release = () => {
+          kill();
+          for (const at of [kept, NodePath.join(live, "holder"), NodePath.join(moved, "holder")]) {
+            releaseFifoHolder(at);
+          }
+          unmade.pipe.end();
+        };
+        yield* Effect.addFinalizer(() => Effect.sync(release));
         yield* Effect.forEach(all, ({ ready }) => ready);
 
         NodeFS.renameSync(live, moved);
@@ -744,8 +822,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32" || !holds)(
           "SIGKILL",
         ]);
 
-        releaseFifoHolder(kept);
-        unmade.pipe.end(HOLDER_LINES.quit);
+        release();
         yield* Effect.all([named.gone, unmade.gone]);
       }).pipe(Effect.scoped),
     );
