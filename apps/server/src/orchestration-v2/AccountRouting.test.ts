@@ -8882,6 +8882,75 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       assert.isNull(wakeAt(deep));
     });
 
+    it("never fails over to or wakes for a model hidden in Settings (AB#22246)", () => {
+      const standard = { capabilityTier: "standard", minTier: "standard" } as const;
+      const codexWithTerra = planAccount(codexId, {
+        driver: codex,
+        models: [
+          {
+            slug: "gpt-6.3-astra",
+            name: "gpt-6.3-astra",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "reasoningEffort",
+                  label: "Reasoning",
+                  type: "select",
+                  options: [{ id: "xhigh", label: "Extra high" }],
+                },
+              ],
+            },
+          },
+          ...listed("gpt-6.1-terra", "gpt-6.2-sol"),
+        ],
+        usageLimits: healthyReading,
+      });
+      const limitedClaude = planAccount(primary, {
+        models: claudeModels,
+        usageLimits: limitedReading,
+      });
+      const base = chat([limitedClaude, codexWithTerra], "claude-sonnet-5-5");
+      const withTerraHidden = {
+        ...base,
+        settings: {
+          ...base.settings,
+          providerModelPreferences: {
+            [codexId]: { hiddenModels: ["gpt-6.1-terra"], modelOrder: [] },
+          },
+        },
+      };
+      assert.deepEqual(moved(withTerraHidden, standard), [codexId, "gpt-6.3-astra"]);
+
+      const claudeOnlySonnet = planAccount(primary, {
+        models: listed("claude-sonnet-5-5"),
+        usageLimits: limitedReading,
+      });
+      const allHiddenOnLimitedCodex = {
+        ...chat(
+          [
+            claudeOnlySonnet,
+            planAccount(codexId, {
+              driver: codex,
+              models: listed("gpt-6.1-terra"),
+              usageLimits: limitedReading,
+            }),
+          ],
+          "claude-sonnet-5-5",
+        ),
+      };
+      const hiddenWaiting = {
+        ...allHiddenOnLimitedCodex,
+        settings: {
+          ...allHiddenOnLimitedCodex.settings,
+          providerModelPreferences: {
+            [codexId]: { hiddenModels: ["gpt-6.1-terra"], modelOrder: [] },
+          },
+        },
+      };
+      assert.isNull(nextAutoFailoverRoomAt({ ...hiddenWaiting, routingConstraints: standard }));
+    });
+
     describe("an Antigravity account whose default is an orchestrator model", () => {
       const spareId = ProviderInstanceId.make("antigravity_spare");
       const byDefault = (slug: string, name = slug) => ({
@@ -9778,5 +9847,138 @@ describe("a named chat at a limit, when only a check shows what another account'
       assert.equal((yield* startSent).selection.instanceId, codexOwn);
       assert.deepEqual(checked, []);
     }),
+  );
+});
+
+describe("hidden models in Settings (AB#22246)", () => {
+  const codexDriver = ProviderDriverKind.make("codex");
+  const codexId = ProviderInstanceId.make("codex_hidden_probe");
+  const xhighOpt = {
+    optionDescriptors: [
+      {
+        id: "reasoningEffort",
+        label: "Reasoning",
+        type: "select" as const,
+        options: [{ id: "xhigh", label: "Extra high" }],
+      },
+    ],
+  };
+
+  it.effect("does not run workspace funding probes for models hidden in Settings", () => {
+    const probed: Array<string> = [];
+    const workspaceAccount = provider(codexId, {
+      driver: codexDriver,
+      auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+      models: [
+        { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: xhighOpt },
+        { slug: "gpt-6.1-terra", name: "GPT-6.1 Terra", isCustom: false, capabilities: null },
+      ],
+      usageLimits: {
+        checkedAt: "2026-11-03T11:59:00.000Z",
+        windows: [
+          {
+            id: "weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 10,
+            resetsAt: "2026-11-08T12:00:00.000Z",
+          },
+        ],
+      },
+    });
+    const layer = Layer.mergeAll(
+      ServerSettings.layerTest({
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: { [codexId]: { driver: codexDriver, enabled: true } },
+        providerModelPreferences: {
+          [codexId]: { hiddenModels: ["gpt-6.1-terra"], modelOrder: [] },
+        },
+      }),
+      Layer.mock(ProjectionStore.ProjectionStoreV2)({
+        getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+      }),
+      Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({
+        getProviders: Effect.succeed([workspaceAccount]),
+        refreshUsageIfStale: () => Effect.succeed([workspaceAccount]),
+        autoWorkspaceModels: ({ provider: acct }) => Effect.succeed(acct.models),
+        fundingForWorkspace: ({ model }) =>
+          Effect.sync(() => {
+            probed.push(model);
+            return "included" as const;
+          }),
+      }),
+    );
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const routing = yield* AccountRouting.AccountRouting;
+      const ctx = yield* routing.quotaCandidateContext({
+        projectId,
+        cwd: "/workspace",
+        registered: new Set([codexId]),
+        includeTierAlternatives: true,
+        seats: [],
+      });
+      assert.deepEqual(probed, ["gpt-6.3-astra"]);
+      assert.deepEqual(
+        ctx.selections.map((s) => s.model),
+        ["gpt-6.3-astra"],
+      );
+    }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(layer))));
+  });
+
+  it.effect(
+    "refuses Auto continuation when the saved model is hidden without a visible same-family upgrade, and allows a visible upgrade",
+    () => {
+      const account = provider(codexId, {
+        driver: codexDriver,
+        auth: { status: "authenticated", funding: "included" },
+        models: [
+          { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: xhighOpt },
+          { slug: "gpt-6.2-astra", name: "GPT-6.2 Astra", isCustom: false, capabilities: xhighOpt },
+          { slug: "gpt-6.1-terra", name: "GPT-6.1 Terra", isCustom: false, capabilities: null },
+        ],
+      });
+      const layer = Layer.mergeAll(
+        ServerSettings.layerTest({
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: { [codexId]: { driver: codexDriver, enabled: true } },
+          providerModelPreferences: {
+            [codexId]: { hiddenModels: ["gpt-6.1-terra", "gpt-6.2-astra"], modelOrder: [] },
+          },
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+        }),
+        Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([account]),
+          autoWorkspaceModels: ({ provider: acct }) => Effect.succeed(acct.models),
+        }),
+      );
+      return Effect.gen(function* () {
+        const routing = yield* AccountRouting.AccountRouting;
+        const upgraded = yield* routing.autoContinuation({
+          selection: { instanceId: codexId, model: "gpt-6.2-astra" },
+          projectId,
+          cwd: "/workspace",
+          cachedOnly: true,
+        });
+        assert.deepEqual(upgraded, { kind: "allowed" });
+
+        const refused = yield* routing.autoContinuation({
+          selection: { instanceId: codexId, model: "gpt-6.1-terra" },
+          projectId,
+          cwd: "/workspace",
+          routingConstraints: { capabilityTier: "standard", minTier: "standard" },
+          cachedOnly: true,
+        });
+        assert.equal(refused.kind, "refused");
+        if (refused.kind === "refused") {
+          assert.equal(refused.reason, "model");
+          assert.include(refused.detail, "hidden in Settings");
+        }
+      }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(layer))));
+    },
   );
 });

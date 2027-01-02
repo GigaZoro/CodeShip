@@ -161,7 +161,7 @@ export function describeAutoRouteExclusions(exclusions: readonly AutoRouteExclus
 type UnavailableQuota = {
   readonly exclusions?: readonly AutoRouteExclusion[];
 } & (
-  | { readonly kind: "unknown" }
+  | { readonly kind: "unknown"; readonly hiddenModelsBlocked?: true }
   | {
       readonly kind: "usage_limited";
       readonly driver: ServerProvider["driver"];
@@ -314,7 +314,11 @@ export const layer = Layer.effect(
               accounts: limited.accounts,
               exclusions,
             }
-          : { kind: "unknown" as const, exclusions };
+          : {
+              kind: "unknown" as const,
+              exclusions,
+              ...(chosen.hiddenModelsBlocked ? { hiddenModelsBlocked: true as const } : {}),
+            };
         if (recovery.kind !== "measured" && recovery.kind !== "estimated") return unavailable;
         const selection = recovery.selection;
         const driver = context.providers.find(
@@ -354,13 +358,15 @@ export const layer = Layer.effect(
             ? `Auto has no eligible route now. The earliest ${recovery.kind} recovery is ${DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs))}.`
             : chosen.limited !== undefined
               ? "Auto has no eligible route now. Every eligible provider is currently usage-limited and the next available time is unknown."
-              : `Auto has no eligible provider${
-                  chosen.exclusions.some(
-                    ({ reason }) => reason === "funding_unverified" || reason === "metered",
-                  )
-                    ? " with verified funding"
-                    : ""
-                } for this workspace. The next available time is unknown.`;
+              : chosen.hiddenModelsBlocked
+                ? "Auto has no eligible route now because all eligible models are hidden in Settings. Show at least one eligible model."
+                : `Auto has no eligible provider${
+                    chosen.exclusions.some(
+                      ({ reason }) => reason === "funding_unverified" || reason === "metered",
+                    )
+                      ? " with verified funding"
+                      : ""
+                  } for this workspace. The next available time is unknown.`;
         return yield* new QuotaRouteUnavailable({
           message:
             message +

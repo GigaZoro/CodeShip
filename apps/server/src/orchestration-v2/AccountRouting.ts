@@ -63,6 +63,7 @@ import {
   canAccountRun,
   isAccountReady,
   isMetaOrchestratorModel,
+  isModelHiddenForProvider,
   orderProviderInstancesForFailover,
   compareModelVersions,
   quotaAwareAutoProfiles,
@@ -142,7 +143,9 @@ export interface AccountRoutingContext {
     | "projectSettingsOverrides"
     | "failoverLimitedThreads"
     | "fallbackModelSelection"
-  >;
+  > & {
+    readonly providerModelPreferences?: ServerSettingsValue["providerModelPreferences"] | undefined;
+  };
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly activeRuns?: ReadonlyMap<ProviderInstanceId, number>;
   /** Accounts with an uncleared usage refusal, including unknown resets. */
@@ -702,8 +705,12 @@ function runnableModel(provider: ServerProvider, input: ModelAdmissionInput): st
     return null;
   const model = selectableModel(provider, input.model);
   if (model === null || input.automatic !== true) return model;
+  const listed = listedModel(provider, model);
   // Another account's slug can be this account's name for an orchestrator.
-  return isMetaOrchestratorModel(listedModel(provider, model)) ? null : model;
+  return isMetaOrchestratorModel(listed) ||
+    isModelHiddenForProvider(input.settings, provider.instanceId, listed)
+    ? null
+    : model;
 }
 
 /** The model this subscription account would run for `model`, usage limits aside, or null when it cannot. */
@@ -1145,12 +1152,16 @@ function driverFailoverModels(
   const profileLists = orderProviderInstancesForFailover(
     settings.providerInstanceFailoverOrder,
     providers.filter((provider) => provider.driver === driver),
-  ).map((account) => ({
-    account,
-    profiles: tiered
-      ? resolveQuotaAwareAutoProfiles(account, () => true, [], true).map((choice) => () => choice)
-      : quotaAwareAutoProfiles(account),
-  }));
+  ).map((account) => {
+    const visible = (slug: string) =>
+      !isModelHiddenForProvider(settings, account.instanceId, listedModel(account, slug));
+    return {
+      account,
+      profiles: tiered
+        ? resolveQuotaAwareAutoProfiles(account, visible, [], true).map((choice) => () => choice)
+        : quotaAwareAutoProfiles(account, visible),
+    };
+  });
   const maxRank = Math.max(0, ...profileLists.map(({ profiles }) => profiles.length));
   const candidates: Array<ReturnType<typeof driverFailoverModels>[number]> = [];
   const seen = new Set<string>();
@@ -1176,7 +1187,13 @@ function driverFailoverModels(
   for (const { account } of profileLists) {
     const slug = resolveSelectableModel(driver, fallback, account.models);
     const model = slug === null ? undefined : modelsBySlug(account.models).get(slug);
-    if (model === undefined || seen.has(model.slug) || isMetaOrchestratorModel(model)) continue;
+    if (
+      model === undefined ||
+      seen.has(model.slug) ||
+      isMetaOrchestratorModel(model) ||
+      isModelHiddenForProvider(settings, account.instanceId, model)
+    )
+      continue;
     seen.add(model.slug);
     const tierDistance = quotaAwareAutoTierDistance(model, constraints);
     if (tierDistance !== null) candidates.push({ model: model.slug, tierDistance });
@@ -1850,6 +1867,17 @@ export const listedModel = (provider: ServerProvider | undefined, slug: string) 
 const modelFamily = (provider: ServerProvider, slug: string) =>
   quotaAwareAutoModelVersion(listedModel(provider, slug))?.family;
 
+const isContinuationModelVisible = (
+  provider: ServerProvider,
+  ask: Pick<AutoContinuationAsk, "providerModelPreferences">,
+  slug: string,
+) =>
+  !isModelHiddenForProvider(
+    { providerModelPreferences: ask.providerModelPreferences },
+    provider.instanceId,
+    listedModel(provider, slug),
+  );
+
 /**
  * Whether a model of the account carries on a chat saved on `saved`: that model, or another version
  * of it once Auto offers the saved one there no more. A name Auto cannot place in a family
@@ -1858,19 +1886,26 @@ const modelFamily = (provider: ServerProvider, slug: string) =>
 function continuesSavedModel(
   provider: ServerProvider,
   saved: ModelSelection,
-  ask: Pick<AutoContinuationAsk, "requiredOptions" | "routingConstraints">,
+  ask: Pick<
+    AutoContinuationAsk,
+    "requiredOptions" | "routingConstraints" | "providerModelPreferences"
+  >,
 ): (model: string) => boolean {
   const savedModel = canonicalModel(provider, saved.model);
   const family = modelFamily(provider, savedModel);
+  const visible = (slug: string) =>
+    planIncludesModel(provider)(slug) && isContinuationModelVisible(provider, ask, slug);
   const replaced =
     family !== undefined &&
     !resolveQuotaAwareAutoProfiles(
       provider,
-      planIncludesModel(provider),
+      visible,
       ask.requiredOptions,
       asksForTier(ask.routingConstraints),
     ).some((profile) => profile.model === savedModel);
-  return (model) => model === savedModel || (replaced && modelFamily(provider, model) === family);
+  return (model) =>
+    isContinuationModelVisible(provider, ask, model) &&
+    (model === savedModel || (replaced && modelFamily(provider, model) === family));
 }
 
 /** What the next message of a started Auto chat needs from the account the chat stays on. */
@@ -1882,6 +1917,7 @@ export interface AutoContinuationAsk {
   readonly requiredOptions?: ModelSelection["options"];
   /** Prefers the saved options to the ones Auto would pick itself. */
   readonly keepsOptions?: boolean | undefined;
+  readonly providerModelPreferences?: ServerSettingsValue["providerModelPreferences"] | undefined;
 }
 
 export type AutoContinuation =
@@ -2028,8 +2064,24 @@ function continuationProfile(
  */
 export const autoContinuationWays =
   (saved: ModelSelection, ask: AutoContinuationAsk) =>
-  (provider: ServerProvider): ReadonlyArray<AutoContinuationWay> =>
-    provider.instanceId === saved.instanceId ? continuationWays(provider, saved, ask) : [];
+  (
+    provider: ServerProvider,
+    settings?: {
+      readonly providerModelPreferences?:
+        | ServerSettingsValue["providerModelPreferences"]
+        | undefined;
+    },
+  ): ReadonlyArray<AutoContinuationWay> =>
+    provider.instanceId === saved.instanceId
+      ? continuationWays(
+          provider,
+          saved,
+          settings?.providerModelPreferences !== undefined &&
+            ask.providerModelPreferences === undefined
+            ? { ...ask, providerModelPreferences: settings.providerModelPreferences }
+            : ask,
+        )
+      : [];
 
 const reachesTier = (
   provider: ServerProvider,
@@ -2048,12 +2100,15 @@ export const allowsProfile = (
 
 function offeredProfiles(
   provider: ServerProvider,
-  ask: Pick<AutoContinuationAsk, "accepts" | "requiredOptions" | "routingConstraints">,
+  ask: Pick<
+    AutoContinuationAsk,
+    "accepts" | "requiredOptions" | "routingConstraints" | "providerModelPreferences"
+  >,
   includesModel: (slug: string) => boolean,
 ): ModelSelection[] {
   return resolveQuotaAwareAutoProfiles(
     provider,
-    includesModel,
+    (slug) => includesModel(slug) && isContinuationModelVisible(provider, ask, slug),
     ask.requiredOptions,
     asksForTier(ask.routingConstraints),
   ).filter((profile) => allowsProfile(ask, provider, profile));
@@ -2075,9 +2130,20 @@ export function judgeAutoContinuation(
 
   const account = provider.instanceId;
   const nameOf = (slug: string) => autoDiagnosticModel(provider, slug);
-  const model = nameOf(canonicalModel(provider, saved.model)) ?? "the chosen model";
+  const savedCanonical = canonicalModel(provider, saved.model);
+  const model = nameOf(savedCanonical) ?? "the chosen model";
   const versions = listedVersions(provider, saved);
   const minTier = ask.routingConstraints?.minTier;
+  if (
+    !isContinuationModelVisible(provider, ask, savedCanonical) &&
+    !versions.some(({ slug }) => isContinuationModelVisible(provider, ask, slug))
+  ) {
+    return {
+      kind: "refused",
+      reason: "model",
+      detail: `Auto cannot continue this chat with ${model} on ${account}, because it is hidden in Settings. Show it in Settings, choose another model, or use this chat without Auto.`,
+    };
+  }
   if (
     minTier !== undefined &&
     versions.length > 0 &&
@@ -4148,7 +4214,10 @@ export const layer = Layer.effect(
         });
         const catalog = (provider: ServerProvider) => {
           const bySlug = modelsBySlug(provider.models);
-          const allowed = planIncludesModel(provider);
+          const planAllowed = planIncludesModel(provider);
+          const allowed = (slug: string) =>
+            planAllowed(slug) &&
+            !isModelHiddenForProvider(settings, provider.instanceId, bySlug.get(slug) ?? { slug });
           const models = new Set<string>();
           const groups: ModelSelection[][] = [];
           const addProfiles = (
@@ -4165,9 +4234,10 @@ export const layer = Layer.effect(
             for (const profile of profiles) models.add(profile.model);
             return profiles[0];
           };
-          const asks: ReadonlyArray<AutoContinuationWay> = input.continuation?.(provider) ?? [
-            { requiredOptions: input.requiredOptions, continues: () => true },
-          ];
+          const asks: ReadonlyArray<AutoContinuationWay> = input.continuation?.(
+            provider,
+            settings,
+          ) ?? [{ requiredOptions: input.requiredOptions, continues: () => true }];
           const [required] = asks.flatMap(
             ({ requiredOptions, continues }) =>
               addProfiles(
@@ -5137,6 +5207,7 @@ export const layer = Layer.effect(
         cachedOnly,
         ...ask
       }) {
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
         const provider = (yield* providerRegistry.getProviders).find(
           (candidate) => candidate.instanceId === selection.instanceId,
         );
@@ -5147,7 +5218,11 @@ export const layer = Layer.effect(
             yield* resolveCwd({ cwd, projectId, requesterThreadId }),
             cachedOnly,
           ));
-        return judgeAutoContinuation(account ?? undefined, selection, ask);
+        return judgeAutoContinuation(account ?? undefined, selection, {
+          ...ask,
+          providerModelPreferences:
+            ask.providerModelPreferences ?? settings.providerModelPreferences,
+        });
       }),
       workspaceFundingForThreads: Effect.fn("AccountRouting.workspaceFundingForThreads")(
         function* (input) {

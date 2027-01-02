@@ -193,7 +193,22 @@ export function resolveFallbackProviderDriver(input: {
   );
 }
 
-type AutoModeSettings = Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">;
+type AutoModeSettings = Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides"> & {
+  readonly providerModelPreferences?: ServerSettings["providerModelPreferences"] | undefined;
+};
+
+/** Built-in models hidden in Settings stay out of pickers, Auto routing and new delegations; custom models stay visible. */
+export function isModelHiddenForProvider(
+  settings:
+    | { readonly providerModelPreferences?: ServerSettings["providerModelPreferences"] | undefined }
+    | undefined,
+  instanceId: ProviderInstanceId,
+  model: Pick<AutoProfileModel, "slug" | "isCustom">,
+): boolean {
+  if (model.isCustom === true) return false;
+  const hiddenModels = settings?.providerModelPreferences?.[instanceId]?.hiddenModels;
+  return hiddenModels !== undefined && hiddenModels.includes(model.slug);
+}
 
 type RunnableAccount = Pick<
   ServerProvider,
@@ -586,16 +601,28 @@ interface AutoModeInput {
  * instance and model only name a first enabled account for display before it does.
  */
 export function autoModePick(input: AutoModeInput): ModelSelection {
-  const first = input.accounts.find(
-    (account) =>
-      !isPayPerUseAccountSnapshot(account) &&
-      !isPayPerUseConfig(input.settings.providerInstances[account.instanceId]?.config) &&
-      isAccountEnabledIn(account, input.settings, input.projectId) &&
-      account.models.length > 0,
-  );
+  for (const account of input.accounts) {
+    if (
+      isPayPerUseAccountSnapshot(account) ||
+      isPayPerUseConfig(input.settings.providerInstances[account.instanceId]?.config) ||
+      !isAccountEnabledIn(account, input.settings, input.projectId)
+    ) {
+      continue;
+    }
+    const firstVisible = account.models.find(
+      (model) => !isModelHiddenForProvider(input.settings, account.instanceId, model),
+    );
+    if (firstVisible !== undefined) {
+      return {
+        instanceId: account.instanceId,
+        model: firstVisible.slug,
+        quotaAwareAuto: true,
+      };
+    }
+  }
   return {
-    instanceId: first?.instanceId ?? ProviderInstanceId.make("auto"),
-    model: first?.models[0]?.slug ?? "auto",
+    instanceId: ProviderInstanceId.make("auto"),
+    model: "auto",
     quotaAwareAuto: true,
   };
 }

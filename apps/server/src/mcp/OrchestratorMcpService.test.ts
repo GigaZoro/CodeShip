@@ -13272,6 +13272,250 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
+  it.effect(
+    "ignores a hidden built-in role pin in resolveLinkedDelegatedTaskModel (AB#22246)",
+    () =>
+      Effect.gen(function* () {
+        const codexDriver = ProviderDriverKind.make("codex");
+        const hiddenPin = { instanceId: codexInstanceId, model: "gpt-6.1-terra" };
+        const customPin = { instanceId: codexInstanceId, model: "my-custom" };
+        const providers = [
+          {
+            ...providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: codexDriver,
+              model: "gpt-6.1-terra",
+            }),
+            models: [
+              { slug: "gpt-6.1-terra", name: "GPT-6.1 Terra", isCustom: false, capabilities: null },
+              { slug: "my-custom", name: "My Custom", isCustom: true, capabilities: null },
+            ],
+          },
+        ];
+        const run = (review: ModelSelection) =>
+          OrchestratorMcpService.resolveLinkedDelegatedTaskModel({
+            role: "review",
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              providerInstances: { [codexInstanceId]: { driver: codexDriver } },
+              providerModelPreferences: {
+                [codexInstanceId]: {
+                  hiddenModels: ["gpt-6.1-terra", "my-custom"],
+                  modelOrder: [],
+                },
+              },
+              delegatedTaskModelSelections: { review },
+            },
+            projectId,
+            providers,
+            adapterIds: [codexInstanceId],
+          });
+        assert.isUndefined(yield* run(hiddenPin));
+        assert.deepEqual(yield* run(customPin), customPin);
+      }),
+  );
+
+  it.effect(
+    "rejects explicit hidden built-in delegation targets, skips hidden models on driver defaults, and keeps custom and inherited models (AB#22246)",
+    () =>
+      Effect.gen(function* () {
+        const codexDriver = ProviderDriverKind.make("codex");
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+        const claudeId = ProviderInstanceId.make("claudeAgent");
+        const makeEnv = (
+          hiddenModels: ReadonlyArray<string>,
+          extraSettings: Partial<typeof DEFAULT_SERVER_SETTINGS> = {},
+          parentSelection: ModelSelection = { instanceId: claudeId, model: "claude-opus-5-6" },
+        ) => {
+          const commands: Array<unknown> = [];
+          const codexProvider: ServerProvider = {
+            ...providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: codexDriver,
+              model: "gpt-6.1-terra",
+            }),
+            models: [
+              { slug: "gpt-6.1-terra", name: "GPT-6.1 Terra", isCustom: false, capabilities: null },
+              { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: null },
+              { slug: "custom-terra", name: "Custom Terra", isCustom: true, capabilities: null },
+            ],
+          };
+          const claudeProvider: ServerProvider = {
+            ...providerSnapshot({
+              instanceId: claudeId,
+              driver: claudeDriver,
+              model: "claude-opus-5-6",
+            }),
+            models: [
+              {
+                slug: "claude-opus-5-6",
+                name: "Claude Opus 5.6",
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          };
+          const task = {
+            id: taskId,
+            threadId: parentThreadId,
+            origin: "app_owned",
+            childThreadId,
+            providerInstanceId: codexInstanceId,
+            model: "gpt-6.3-astra",
+            status: "running",
+            result: null,
+          };
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadEventSequence: () => Effect.succeed(0),
+              hasReceipt: () => Effect.succeed(false),
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              getThreadRecords: (threadId) =>
+                Effect.succeed(
+                  threadId === parentThreadId
+                    ? parentProjection(commands.length > 0 ? [task] : [], parentSelection)
+                    : childProjection,
+                ),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  commands.push(command);
+                  return {
+                    sequence: 1,
+                    storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                  } as never;
+                }),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [codexInstanceId]: { driver: codexDriver, enabled: true },
+                [claudeId]: { driver: claudeDriver, enabled: true },
+              },
+              providerModelPreferences: {
+                [codexInstanceId]: { hiddenModels: [...hiddenModels], modelOrder: [] },
+              },
+              ...extraSettings,
+            }),
+            providerRegistryLayer([codexProvider, claudeProvider]),
+            adapterRegistryLayer([codexInstanceId, claudeId]),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(CommandRunner.CommandRunner)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+          return { commands, layer: layerOrchestratorService.pipe(Layer.provide(dependencies)) };
+        };
+
+        // 1. Explicit hidden built-in model fails with model_unavailable naming Settings and starts no child.
+        const explicitEnv = makeEnv(["gpt-6.1-terra", "custom-terra"]);
+        const explicitErr = yield* Effect.flatMap(
+          OrchestratorMcpService.OrchestratorMcpService,
+          (svc) =>
+            svc.delegateTask(scope, {
+              task: "Check explicit hidden target.",
+              target: { providerInstanceId: codexInstanceId, model: "gpt-6.1-terra" },
+              mode: "async",
+              clientRequestId: "ab22246-explicit-hidden",
+            }),
+        ).pipe(Effect.flip, Effect.provide(explicitEnv.layer));
+        assert.equal(explicitErr.code, "model_unavailable");
+        assert.include(explicitErr.message, "Settings");
+        assert.deepEqual(explicitEnv.commands, []);
+
+        // 2. Driver-only request skips the hidden first built-in and picks the visible second model.
+        const driverEnv = makeEnv(["gpt-6.1-terra"]);
+        yield* Effect.flatMap(OrchestratorMcpService.OrchestratorMcpService, (svc) =>
+          svc.delegateTask(scope, {
+            task: "Check driver-only hidden first model.",
+            target: { driverKind: codexDriver },
+            mode: "async",
+            clientRequestId: "ab22246-driver-default",
+          }),
+        ).pipe(Effect.provide(driverEnv.layer));
+        assert.equal(driverEnv.commands.length, 1);
+        assert.deepEqual((driverEnv.commands[0] as { modelSelection: unknown }).modelSelection, {
+          instanceId: codexInstanceId,
+          model: "gpt-6.3-astra",
+        });
+
+        // 3. Hiding every built-in model on the target provider fails when no custom/visible model exists.
+        const allHiddenEnv = makeEnv(["gpt-6.1-terra", "gpt-6.3-astra"]);
+        // Explicit hidden built-in still rejected even when custom exists.
+        const allHiddenErr = yield* Effect.flatMap(
+          OrchestratorMcpService.OrchestratorMcpService,
+          (svc) =>
+            svc.delegateTask(scope, {
+              task: "Check explicit hidden when both built-ins hidden.",
+              target: { providerInstanceId: codexInstanceId, model: "gpt-6.3-astra" },
+              mode: "async",
+              clientRequestId: "ab22246-all-hidden",
+            }),
+        ).pipe(Effect.flip, Effect.provide(allHiddenEnv.layer));
+        assert.equal(allHiddenErr.code, "model_unavailable");
+        assert.deepEqual(allHiddenEnv.commands, []);
+
+        // 4. Custom model remains eligible even when its slug is in hiddenModels.
+        const customEnv = makeEnv(["gpt-6.1-terra", "custom-terra"]);
+        yield* Effect.flatMap(OrchestratorMcpService.OrchestratorMcpService, (svc) =>
+          svc.delegateTask(scope, {
+            task: "Check custom model exemption.",
+            target: { providerInstanceId: codexInstanceId, model: "custom-terra" },
+            mode: "async",
+            clientRequestId: "ab22246-custom-allowed",
+          }),
+        ).pipe(Effect.provide(customEnv.layer));
+        assert.equal(customEnv.commands.length, 1);
+        assert.deepEqual((customEnv.commands[0] as { modelSelection: unknown }).modelSelection, {
+          instanceId: codexInstanceId,
+          model: "custom-terra",
+        });
+
+        // 5. Genuinely inherited parent model still works when no new model is chosen.
+        const inheritEnv = makeEnv(
+          ["gpt-6.1-terra"],
+          {},
+          {
+            instanceId: codexInstanceId,
+            model: "gpt-6.1-terra",
+          },
+        );
+        yield* Effect.flatMap(OrchestratorMcpService.OrchestratorMcpService, (svc) =>
+          svc.delegateTask(scope, {
+            task: "Check genuine parent inheritance.",
+            mode: "async",
+            clientRequestId: "ab22246-inherit-parent",
+          }),
+        ).pipe(Effect.provide(inheritEnv.layer));
+        assert.equal(inheritEnv.commands.length, 1);
+        assert.deepEqual((inheritEnv.commands[0] as { modelSelection: unknown }).modelSelection, {
+          instanceId: codexInstanceId,
+          model: "gpt-6.1-terra",
+        });
+
+        // 6. Hidden delegatedTaskModelSelections role pin falls back to parent rather than running the hidden model.
+        const roleEnv = makeEnv(["gpt-6.1-terra"], {
+          delegatedTaskModelSelections: {
+            research: { instanceId: codexInstanceId, model: "gpt-6.1-terra" },
+          },
+        });
+        yield* Effect.flatMap(OrchestratorMcpService.OrchestratorMcpService, (svc) =>
+          svc.delegateTask(scope, {
+            task: "Check hidden role pin.",
+            role: "research",
+            mode: "async",
+            clientRequestId: "ab22246-hidden-role-pin",
+          }),
+        ).pipe(Effect.provide(roleEnv.layer));
+        assert.equal(roleEnv.commands.length, 1);
+        assert.deepEqual((roleEnv.commands[0] as { modelSelection: unknown }).modelSelection, {
+          instanceId: claudeId,
+          model: "claude-opus-5-6",
+        });
+      }),
+  );
+
   it.effect("launches a linked Auto profile only while its accepted allowance still holds", () =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("thread:linked-launch");

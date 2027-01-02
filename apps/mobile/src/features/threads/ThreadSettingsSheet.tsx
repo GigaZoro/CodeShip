@@ -1094,6 +1094,11 @@ function ThreadSettingsOptionsItem(props: {
           isLast
         />
       </View>
+      <Text className="px-5 pt-2 text-xs text-foreground-muted">
+        {t(
+          "Hidden models are excluded from model pickers, Auto routing, and new delegation targets.",
+        )}
+      </Text>
     </View>
   );
 }

@@ -1239,6 +1239,64 @@ describe("Auto mode", () => {
     ).toEqual({ instanceId: "auto", model: "auto", quotaAwareAuto: true });
   });
 
+  it("skips hidden built-in models in autoModePick, falls back to auto when all built-ins are hidden, and keeps custom models", () => {
+    const firstId = ProviderInstanceId.make("claude_first");
+    const secondId = ProviderInstanceId.make("claude_second");
+    const multiSettings = {
+      ...settings,
+      providerInstances: {
+        ...settings.providerInstances,
+        [firstId]: { driver: claude, enabled: true },
+        [secondId]: { driver: claude, enabled: true },
+      },
+      providerModelPreferences: {
+        [firstId]: { hiddenModels: ["gpt-6.1-terra", "custom-model"], modelOrder: [] },
+        [secondId]: { hiddenModels: ["gpt-6.1-terra"], modelOrder: [] },
+      },
+    };
+    const allBuiltInsHiddenOnFirst = [
+      account(firstId, ["gpt-6.1-terra"]),
+      account(secondId, ["gpt-6.1-terra", "gpt-6.3-astra"]),
+    ];
+    expect(
+      autoModePick({
+        settings: multiSettings,
+        accounts: allBuiltInsHiddenOnFirst,
+        projectId: null,
+      }),
+    ).toEqual({
+      instanceId: secondId,
+      model: "gpt-6.3-astra",
+      quotaAwareAuto: true,
+    });
+
+    const onlyHiddenBuiltIns = [account(firstId, ["gpt-6.1-terra"])];
+    expect(
+      autoModePick({ settings: multiSettings, accounts: onlyHiddenBuiltIns, projectId: null }),
+    ).toEqual({
+      instanceId: "auto",
+      model: "auto",
+      quotaAwareAuto: true,
+    });
+
+    const customWithHiddenSlug = [
+      {
+        ...account(firstId, []),
+        models: [
+          { slug: "gpt-6.1-terra", name: "GPT-6.1 Terra", isCustom: false, capabilities: null },
+          { slug: "custom-model", name: "Custom", isCustom: true, capabilities: null },
+        ],
+      },
+    ];
+    expect(
+      autoModePick({ settings: multiSettings, accounts: customWithHiddenSlug, projectId: null }),
+    ).toEqual({
+      instanceId: firstId,
+      model: "custom-model",
+      quotaAwareAuto: true,
+    });
+  });
+
   it("turns Auto on both before and after the thread has run", () => {
     const selection = {
       instanceId: ProviderInstanceId.make("claude_main"),

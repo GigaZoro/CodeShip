@@ -143,6 +143,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   autoModePick,
   canAccountRun,
+  isModelHiddenForProvider,
   orderProviderInstancesForFailover,
 } from "@t3tools/shared/serverSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
@@ -824,6 +825,22 @@ export const withWorkspaceModels = (
 
 const withV = (version: string) => (version.startsWith("v") ? version : `v${version}`);
 
+const firstVisibleModel = (
+  provider: ServerProvider,
+  settings: Pick<ServerSettingsValue, "providerModelPreferences">,
+) =>
+  provider.models.find((model) => !isModelHiddenForProvider(settings, provider.instanceId, model))
+    ?.slug;
+
+const hiddenModelMessage = (instanceId: ProviderInstanceId, model: string) =>
+  `Model ${model} is hidden in Settings for provider ${instanceId}. Show it in Settings or choose another model.`;
+
+const allModelsHiddenMessage = (instanceId: ProviderInstanceId) =>
+  `All models on provider ${instanceId} are hidden in Settings. Show a model in Settings or choose another provider.`;
+
+const isHiddenModelFailure = (error: OrchestratorMcpFailure) =>
+  error.code === "model_unavailable" && error.message.includes("hidden in Settings");
+
 /** A provider that lists no models accepts any slug. */
 const requireAdvertisedModel = (provider: ServerProvider, model: string) => {
   if (provider.models.length === 0 || findAdvertisedModel(provider, model) !== undefined) {
@@ -929,7 +946,9 @@ export const requireAccountWithRoom = Effect.fn("OrchestratorMcpService.requireA
       return yield* failure(
         "auto_mode_unavailable",
         (route.kind === "unknown"
-          ? "Auto has no eligible provider for this launch, and the next available time is unknown. The thread was not created."
+          ? route.hiddenModelsBlocked
+            ? "Auto has no eligible route now because all eligible models are hidden in Settings. Show at least one eligible model. The thread was not created."
+            : "Auto has no eligible provider for this launch, and the next available time is unknown. The thread was not created."
           : route.kind === "usage_limited"
             ? "Auto has no eligible route now; every eligible provider is currently usage-limited and the next available time is unknown. The thread was not created."
             : `Auto has no eligible route now; the earliest ${route.kind} recovery is ${DateTime.formatIso(DateTime.makeUnsafe(route.atMs))}. The thread was not created.`) +
@@ -1059,6 +1078,9 @@ export const resolveLinkedDelegatedTaskModel = Effect.fn(
   }
   const model = findAdvertisedModel(provider, selection.model);
   if (model === undefined && provider.models.length > 0) return undefined;
+  if (isModelHiddenForProvider(settings, provider.instanceId, model ?? { slug: selection.model })) {
+    return undefined;
+  }
   const descriptors = model?.capabilities?.optionDescriptors;
   const given =
     explicitOptions === undefined
@@ -2558,7 +2580,9 @@ const make = Effect.gen(function* () {
       providers: withWorkspaceModels(input.providers, input.cwd),
     }).pipe(
       Effect.catchIf(
-        (error) => error.code === "provider_unavailable" || error.code === "model_unavailable",
+        (error) =>
+          !isHiddenModelFailure(error) &&
+          (error.code === "provider_unavailable" || error.code === "model_unavailable"),
         () =>
           recheckInstances(instanceIds, input.providers, recheckBy).pipe(
             Effect.flatMap(({ providers, checking }) =>
@@ -2693,16 +2717,26 @@ const make = Effect.gen(function* () {
         ...(inheritedCandidate === undefined ? [] : [inheritedCandidate]),
         ...healthyCandidates.filter((candidate) => candidate !== inheritedCandidate),
       ];
+      let firstEnabledInstanceId: ProviderInstanceId | undefined;
       for (const candidate of orderedCandidates) {
         const enabledForProject = yield* threadManagement.isProviderInstanceEnabledForProject({
           projectId: input.parent.thread.projectId,
           instanceId: candidate.instanceId,
         });
-        if (enabledForProject) {
-          instanceId = candidate.instanceId;
-          break;
+        if (!enabledForProject) continue;
+        firstEnabledInstanceId ??= candidate.instanceId;
+        if (
+          input.target?.model === undefined &&
+          candidate.instanceId !== input.parent.thread.modelSelection.instanceId &&
+          candidate.models.length > 0 &&
+          firstVisibleModel(candidate, settings) === undefined
+        ) {
+          continue;
         }
+        instanceId = candidate.instanceId;
+        break;
       }
+      instanceId ??= firstEnabledInstanceId;
       if (instanceId === undefined) {
         return yield* failure(
           "provider_unavailable",
@@ -2712,11 +2746,14 @@ const make = Effect.gen(function* () {
         );
       }
       const inherited = input.parent.thread.modelSelection;
+      const selectedCandidate = candidates.find((provider) => provider.instanceId === instanceId);
       driverModel =
         input.target?.model ??
         (instanceId === inherited.instanceId
           ? inherited.model
-          : candidates.find((provider) => provider.instanceId === instanceId)?.models[0]?.slug);
+          : selectedCandidate === undefined
+            ? undefined
+            : firstVisibleModel(selectedCandidate, settings));
       if (driverModel !== undefined && Option.isSome(accountRouting)) {
         const parentCanRun =
           instanceId === inherited.instanceId &&
@@ -2748,8 +2785,21 @@ const make = Effect.gen(function* () {
         if (!parentCanRun || parentRank > 0) {
           for (const candidate of withRoom) {
             if (parentCanRun && rank(candidate) >= parentRank) continue;
-            if (!healthyCandidates.some((provider) => provider.instanceId === candidate.instanceId))
+            const candidateProvider = healthyCandidates.find(
+              (provider) => provider.instanceId === candidate.instanceId,
+            );
+            if (candidateProvider === undefined) continue;
+            if (
+              isModelHiddenForProvider(
+                settings,
+                candidateProvider.instanceId,
+                findAdvertisedModel(candidateProvider, candidate.model) ?? {
+                  slug: candidate.model,
+                },
+              )
+            ) {
               continue;
+            }
             if (
               !(yield* threadManagement.isProviderInstanceEnabledForProject({
                 projectId: input.parent.thread.projectId,
@@ -2802,11 +2852,18 @@ const make = Effect.gen(function* () {
       requestedModel ??
       (instanceId === inheritedSelection.instanceId
         ? inheritedSelection.model
-        : provider.models[0]?.slug);
+        : firstVisibleModel(provider, settings));
     if (model === undefined) {
+      const allHidden =
+        provider.models.length > 0 &&
+        provider.models.every((candidate) =>
+          isModelHiddenForProvider(settings, provider.instanceId, candidate),
+        );
       return yield* failure(
         "model_unavailable",
-        `Provider ${instanceId} has no model available for inheritance.`,
+        allHidden
+          ? allModelsHiddenMessage(instanceId)
+          : `Provider ${instanceId} has no model available for inheritance.`,
       );
     }
     // t3_thread_launch keeps a selection as given, so an inherited model can be an alias, and its
@@ -2816,6 +2873,13 @@ const make = Effect.gen(function* () {
         ? findAdvertisedModel(provider, model)
         : yield* requireAdvertisedModel(provider, model)
       )?.slug ?? model;
+    const advertisedModel = findAdvertisedModel(provider, slug);
+    if (
+      (requestedModel !== undefined || input.validateInheritedModel === true) &&
+      isModelHiddenForProvider(settings, provider.instanceId, advertisedModel ?? { slug })
+    ) {
+      return yield* failure("model_unavailable", hiddenModelMessage(provider.instanceId, slug));
+    }
 
     const descriptors = provider.models.find((candidate) => candidate.slug === slug)?.capabilities
       ?.optionDescriptors;
@@ -5624,7 +5688,7 @@ const make = Effect.gen(function* () {
                           instanceId: candidate.instanceId,
                         });
                       if (!enabledForProject) continue;
-                      const model =
+                      const resolvedModel =
                         input.target?.model !== undefined
                           ? resolveSelectableModel(
                               candidate.driver,
@@ -5635,8 +5699,18 @@ const make = Effect.gen(function* () {
                               candidate.driver,
                               targetModel,
                               candidate.models,
-                            ) ?? candidate.models[0]?.slug);
-                      if (model !== null && model !== undefined) {
+                            ) ?? firstVisibleModel(candidate, settings));
+                      const model =
+                        resolvedModel !== null &&
+                        resolvedModel !== undefined &&
+                        !isModelHiddenForProvider(
+                          settings,
+                          candidate.instanceId,
+                          findAdvertisedModel(candidate, resolvedModel) ?? { slug: resolvedModel },
+                        )
+                          ? resolvedModel
+                          : undefined;
+                      if (model !== undefined) {
                         return yield* resolveDelegateTarget({
                           instanceId: candidate.instanceId,
                           model,

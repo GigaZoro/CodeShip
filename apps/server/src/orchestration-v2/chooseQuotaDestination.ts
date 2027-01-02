@@ -25,6 +25,7 @@ import {
   withLegacyThinkingLevelOption,
 } from "@t3tools/shared/model";
 import {
+  isModelHiddenForProvider,
   quotaAwareAutoModelVersion,
   quotaAwareAutoTierDistance,
   resolveQuotaAwareAutoProfiles,
@@ -107,7 +108,10 @@ interface DestinationOptions {
   readonly accepts?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
   /** The ways to go on with a started chat, best first, instead of `requiredOptions`. */
-  readonly continuation?: (provider: ServerProvider) => ReadonlyArray<AutoContinuationWay>;
+  readonly continuation?: (
+    provider: ServerProvider,
+    settings?: Pick<AutoQuotaCandidateContext["settings"], "providerModelPreferences">,
+  ) => ReadonlyArray<AutoContinuationWay>;
   readonly routingConstraints?: AutoRoutingConstraints | undefined;
 }
 
@@ -236,6 +240,7 @@ function selectionsForSeat(
   includeTierAlternatives = false,
   /** Models to find the choices of as if their funding were proven. */
   supposedlyFunded?: ReadonlySet<string>,
+  ignoreHidden = false,
 ) {
   const selections: ModelSelection[] = [];
   if (new Set(required.map((option) => option.id)).size !== required.length) return selections;
@@ -249,6 +254,8 @@ function selectionsForSeat(
     const funded = (slug: string) => {
       const model = models.get(slug);
       if (!model) return false;
+      if (!ignoreHidden && isModelHiddenForProvider(context.settings, account.instanceId, model))
+        return false;
       if (supposedlyFunded?.has(slug)) return true;
       if (account.auth.fundingScope !== "workspace")
         return (model.funding ?? account.auth.funding) === "included";
@@ -276,7 +283,7 @@ function selectionsForSeat(
           continue;
         const requested = new Map([...targetOptions, ...requiredOptions].map((o) => [o.id, o]));
         const options = [...requested.values()];
-        if (!base && !options.length && supposedlyFunded === undefined) continue;
+        if (!base && !options.length && supposedlyFunded === undefined && !ignoreHidden) continue;
         for (const profile of resolveQuotaAwareAutoProfiles(
           account,
           funded,
@@ -588,7 +595,9 @@ export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(f
       accepts: (provider, selection) =>
         (request.accepts?.(provider, selection) ?? true) && continues(provider, selection),
     });
-  const [best = NO_WAY, ...others] = context.providers.flatMap(continuation);
+  const [best = NO_WAY, ...others] = context.providers.flatMap((provider) =>
+    continuation(provider, context.settings),
+  );
   const first = yield* choose(best);
   if (first.kind === "selected") return first;
   for (const way of others) {
@@ -620,6 +629,7 @@ function requestSelections(
   seat: ProviderWorkflowParticipant | undefined,
   options: DestinationOptions,
   supposedlyFunded?: ReadonlySet<string>,
+  ignoreHidden = false,
 ) {
   const providers = new Map(context.providers.map((p) => [p.instanceId, p]));
   return selectionsForSeat(
@@ -628,6 +638,7 @@ function requestSelections(
     options.requiredOptions,
     asksForTier(options.routingConstraints),
     supposedlyFunded,
+    ignoreHidden,
   ).filter((selection) => allowsProfile(options, providers.get(selection.instanceId)!, selection));
 }
 
@@ -733,6 +744,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       kind: "unavailable" as const,
       recovery: { kind: "unknown" as const, selection: null },
       limited: undefined,
+      hiddenModelsBlocked: undefined,
       // No account could take a request whose workflow is refused.
       exclusions: routeExclusions(context, [], () => []),
       workflowRefusal: demand?.refusal,
@@ -1096,10 +1108,22 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
           );
     const limitedAccounts = [...new Set(limitedEntries.map((entry) => entry.instanceId))];
     const limitedDriver = limitedEntries[0]?.driver ?? null;
+    const hiddenModelsBlocked =
+      eligibleAccounts.every((account) => account.routes.length === 0) &&
+      requestSelections(context, seat, options, undefined, true).some((selection) => {
+        const provider = current.get(selection.instanceId);
+        if (!provider) return false;
+        const entitlement = {
+          driver: provider.driver,
+          key: autoQuotaEntitlementKey(provider, executable),
+        };
+        return seatRank(entitlement, selection) !== null;
+      });
     return {
       kind: "unavailable" as const,
       recovery,
       exclusions,
+      ...(hiddenModelsBlocked ? { hiddenModelsBlocked: true as const } : {}),
       workflowRefusal:
         claim && seat && eligibleAccounts.every((account) => account.routes.length === 0)
           ? workflowRefusal(
