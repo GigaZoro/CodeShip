@@ -346,10 +346,16 @@ it.effect("keeps previously published tool inputs available", () =>
           ...work,
         ]);
       } else if (name === "request_secret") {
-        const { properties } = inputSchema;
+        const published = withoutOptionalFields(inputSchema, [
+          "kind",
+          "host",
+          "account",
+          "ruledOut",
+        ]);
+        const { properties } = published;
         const fields = properties.fields as { items: PublishedInput };
         publishedSchema = {
-          ...inputSchema,
+          ...published,
           properties: {
             ...properties,
             fields: { ...fields, items: withoutOptionalFields(fields.items, ["optional"]) },

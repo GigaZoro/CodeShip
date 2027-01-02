@@ -15,6 +15,7 @@ import {
   secretRequestLink,
   secretRequestPrivacyNote,
   secretRequestSources,
+  secretRequestTarget,
 } from "./secretRequest.ts";
 
 describe("secretRequestDisplay", () => {
@@ -109,6 +110,17 @@ describe("secretRequestPrivacyNote", () => {
   it("does not promise to hide a value that the agent's commands can read", () => {
     expect(secretRequestPrivacyNote({})).toBe("Stored securely, never shown to the agent");
     expect(secretRequestPrivacyNote({ delivery: "file" })).not.toContain("never shown");
+  });
+});
+
+describe("secretRequestTarget", () => {
+  it.each([
+    { host: "github.com", account: "octocat", line: "github.com · octocat" },
+    { host: "github.com", line: "github.com" },
+    { account: "octocat", line: "octocat" },
+    { line: null },
+  ])("says $line for what the agent named", ({ line, ...item }) => {
+    expect(secretRequestTarget(item)).toBe(line);
   });
 });
 

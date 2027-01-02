@@ -2778,6 +2778,9 @@ const OrchestrationV2SecretRequestFields = {
   label: TrimmedNonEmptyString,
   reason: Schema.String,
   url: Schema.optional(Schema.String),
+  /** Website or machine the secret is for, and the account it belongs to. */
+  host: Schema.optional(Schema.String),
+  account: Schema.optional(Schema.String),
   placeholder: Schema.optional(Schema.String),
   delivery: Schema.optional(OrchestrationV2SecretRequestDelivery),
   fields: Schema.optional(Schema.Array(OrchestrationV2SecretRequestField)),
@@ -5394,6 +5397,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     label: TrimmedNonEmptyString,
     reason: Schema.String,
     url: Schema.optional(Schema.String),
+    host: Schema.optional(Schema.String),
+    account: Schema.optional(Schema.String),
     placeholder: Schema.optional(Schema.String),
     delivery: Schema.optional(OrchestrationV2SecretRequestDelivery),
     fields: Schema.optional(Schema.Array(OrchestrationV2SecretRequestField)),

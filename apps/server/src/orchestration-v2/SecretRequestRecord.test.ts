@@ -198,6 +198,8 @@ it.effect("closes a secret card recorded under an earlier root after a steering 
         turnItemId,
         label: "Booking details",
         reason: "To check the passenger in.",
+        host: "airline.acme.dev",
+        account: "a@acme.dev",
         secretStatus: "pending" as const,
       });
     const readCard = (id: TurnItemId) =>
@@ -217,6 +219,7 @@ it.effect("closes a secret card recorded under an earlier root after a steering 
     const opened = yield* readCard(cardId);
     assert.equal(opened?.secretStatus, "pending");
     assert.equal(opened?.providerTurnId, originalTurnId);
+    assert.include(opened, { host: "airline.acme.dev", account: "a@acme.dev" });
 
     // The user steers while the card waits: the run's root moves to a new attempt.
     yield* projections.apply({

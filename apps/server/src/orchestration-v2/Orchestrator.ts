@@ -17303,6 +17303,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             label: command.label,
             reason: command.reason,
             ...(command.url === undefined ? {} : { url: command.url }),
+            ...(command.host === undefined ? {} : { host: command.host }),
+            ...(command.account === undefined ? {} : { account: command.account }),
             ...(command.placeholder === undefined ? {} : { placeholder: command.placeholder }),
             ...(command.delivery === undefined ? {} : { delivery: command.delivery }),
             ...(command.fields === undefined ? {} : { fields: command.fields }),

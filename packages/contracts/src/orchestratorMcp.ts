@@ -65,7 +65,7 @@ import {
   ThreadPullRequestKey,
   ThreadPullRequestLinkSource,
 } from "./threadPullRequest.ts";
-import { SecretValue, secretRequestPageUrl } from "./secretRequest.ts";
+import { SecretRequestKind, SecretValue, secretRequestPageUrl } from "./secretRequest.ts";
 import { hasOnlyPairedSurrogates } from "./threadMetadataMcp.ts";
 import { LastThreadTitleRegeneration, ThreadTitleRegeneration } from "./threadTitle.ts";
 import {
@@ -2072,6 +2072,20 @@ const RequestSecretFields = Schema.Array(
   );
 
 export const OrchestratorMcpRequestSecretInput = Schema.Struct({
+  kind: Schema.optional(SecretRequestKind).annotate({
+    description: "Always give it. A device pairing code is `other`.",
+  }),
+  host: Schema.optional(TrimmedNonEmptyString).annotate({
+    description: "Website or machine it is for.",
+  }),
+  account: Schema.optional(TrimmedNonEmptyString).annotate({
+    description: "User name or email it belongs to.",
+  }),
+  ruledOut: Schema.optional(
+    Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(20)),
+  ).annotate({
+    description: "Ids of automatic ways an `automatic_way` refusal named and that do not fit.",
+  }),
   label: TrimmedNonEmptyString.pipe(
     Schema.annotateEncoded({
       description: "Card title, such as 'GitHub webhook secret'.",
@@ -2340,6 +2354,8 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "thread_not_sendable",
       "thread_not_interruptible",
       "invalid_request",
+      /** This machine has a way to the secret that needs no question; `message` holds the command. */
+      "automatic_way",
       "worktree_commit_unavailable",
       "orchestration_error",
       "thread_credential_required",

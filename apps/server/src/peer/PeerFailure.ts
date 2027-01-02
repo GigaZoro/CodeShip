@@ -72,6 +72,7 @@ const peerFailurePolicies = {
   review_round_limit: retryableRefusal,
   review_unchanged: retryableRefusal,
   auto_mode_unavailable: retryableRefusal,
+  automatic_way: refused,
   no_answer: { ...unavailable, postDispatchOutcomeUnknown: true },
   unreachable: unavailable,
   peer_offline: unavailable,

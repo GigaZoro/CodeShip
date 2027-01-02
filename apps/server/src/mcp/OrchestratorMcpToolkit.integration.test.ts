@@ -66,6 +66,7 @@ import {
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as CommandRunner from "../commandRunner/CommandRunner.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
@@ -424,6 +425,7 @@ const openRestrictedClaudeReview = Effect.fn("openRestrictedClaudeReview")(funct
       SecretRequests.layer.pipe(
         Layer.provide(layerMemorySecretStore),
         Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+        Layer.provide(Layer.mock(ProcessRunner.ProcessRunner)({})),
         Layer.provide(layerOrchestration),
       ),
     ),
@@ -725,6 +727,7 @@ describe("orchestrator MCP toolkit", () => {
           SecretRequests.layer.pipe(
             Layer.provide(layerMemorySecretStore),
             Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+            Layer.provide(Layer.mock(ProcessRunner.ProcessRunner)({})),
             Layer.provide(layerOrchestration),
           ),
         ),

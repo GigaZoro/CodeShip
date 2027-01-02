@@ -41,6 +41,7 @@ const cases = {
   review_round_limit: [false, false, true, "refused"],
   review_unchanged: [false, false, true, "refused"],
   auto_mode_unavailable: [false, false, true, "refused"],
+  automatic_way: [false, false, false, "refused"],
   no_answer: [true, false, true, "unavailable"],
   unreachable: [false, false, true, "unavailable"],
   peer_offline: [false, false, true, "unavailable"],

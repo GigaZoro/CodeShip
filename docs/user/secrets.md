@@ -27,6 +27,9 @@ Credential fields in Settings (provider env vars, source control tokens, usage k
 
 When an agent calls `request_secret`, T3.CodeShip displays a private card in the thread (web, desktop, and mobile) instead of asking you to paste into chat.
 
+Before it opens a card, T3.CodeShip looks for a way that needs nothing from you: on a server with the shared agent setup, a list of commands that run with the access the server already has. The agent gets those commands instead of a card. The card opens only when the agent reports that none of them fits.
+
+- The card names the website or server and the account it asks about, when the agent knows them.
 - Enter a value (or pick a 1Password reference if configured and permitted) and click **Save securely**, or **Decline**.
 - A field marked **(optional)** may stay empty. The agent is told that you gave no value for it.
 - Values never appear in conversation history. For T3 tools, the secret is passed directly without exposing it to the agent; for shell commands, the card tells you that the value is written to a private temporary file readable by the agent's commands for ~24 hours.

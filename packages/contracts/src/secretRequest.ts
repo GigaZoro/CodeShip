@@ -28,6 +28,22 @@ export const SecretValue = Schema.String.check(
   ),
 );
 
+/**
+ * What an agent asks for. All but the last two are the kinds of the shared agent setup's
+ * `credential-ways.mjs`, which knows what to do instead of asking.
+ */
+export const SecretRequestKind = Schema.Literals([
+  "administrator-password",
+  "one-time-code",
+  "threadpage-token",
+  "vault-token",
+  "cli-sign-in",
+  "api-key",
+  "login",
+  "other",
+]);
+export type SecretRequestKind = typeof SecretRequestKind.Type;
+
 /** Server stores the value under a one-use SecretRef; the thread learns only status. */
 export const SecretRequestAnswerInput = Schema.Struct({
   threadId: ThreadId,

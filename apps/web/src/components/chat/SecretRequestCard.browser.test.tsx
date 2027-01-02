@@ -27,6 +27,8 @@ it("sends a card whose optional field was left empty", async () => {
           secretStatus: "pending",
           label: "Partner portal sign-in",
           reason: "To download last month's payout report.",
+          host: "portal.acme.dev",
+          account: "a@acme.dev",
           fields: [
             { name: "email", label: "Email", secret: false },
             { name: "password", label: "Password" },
@@ -37,6 +39,7 @@ it("sends a card whose optional field was left empty", async () => {
     />,
   );
   const save = page.getByRole("button", { name: "Save securely" });
+  await expect.element(page.getByText("portal.acme.dev · a@acme.dev")).toBeVisible();
 
   await page.getByLabelText("Two-factor code (optional)", { exact: true }).fill("123456");
   await page.getByLabelText("Email", { exact: true }).fill("a@acme.dev");

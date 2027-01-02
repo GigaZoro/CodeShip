@@ -303,6 +303,7 @@ import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./t
 import { providerUsageFields, publishesUsage, usageLimitReason } from "./orchestratorUsage.ts";
 
 import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlToken.ts";
+import type { AutomaticWay } from "../secrets/automaticWays.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -482,6 +483,14 @@ export class OrchestratorMcpService extends Context.Service<
 >()("t3/mcp/OrchestratorMcpService") {}
 
 export const isThreadManagementError = Schema.is(ThreadManagementService.ThreadManagementError);
+
+/** What a `request_secret` call gets where this machine has a way that asks nobody. */
+const automaticWayMessage = (ways: ReadonlyArray<AutomaticWay>) =>
+  [
+    "No card opened: this machine has a way that needs nothing from the user.",
+    ...ways.map((way) => `- ${way.id}: \`${way.run}\` when ${way.when}`),
+    "Run the one that fits. If none does, call request_secret again with `ruledOut` set to their ids.",
+  ].join("\n");
 
 function failure(code: OrchestratorMcpFailure["code"], message: string): OrchestratorMcpFailure {
   return new OrchestratorMcpFailure({ code, message });
@@ -4492,6 +4501,16 @@ const make = Effect.gen(function* () {
         yield* Metrics.increment(Metrics.secretRequestsTotal, { status: "saved_pasted" });
         return { status: "saved" as const, file };
       }
+      if (input.kind !== undefined) {
+        const ways = (yield* secretRequests.automaticWays(input.kind)).filter(
+          (way) => input.ruledOut?.includes(way.id) !== true,
+        );
+        if (ways.length > 0) {
+          yield* Effect.annotateCurrentSpan({ "secret_request.status": "automatic_way" });
+          yield* Metrics.increment(Metrics.secretRequestsTotal, { status: "automatic_way" });
+          return yield* failure("automatic_way", automaticWayMessage(ways));
+        }
+      }
       const runId = run.id;
       const nodeId = run.rootNodeId;
       const key = `${runId}:${yield* requestKey(input.clientRequestId)}`;
@@ -4514,6 +4533,8 @@ const make = Effect.gen(function* () {
             label: input.label,
             reason: input.reason,
             ...(input.url === undefined ? {} : { url: input.url }),
+            ...(input.host === undefined ? {} : { host: input.host }),
+            ...(input.account === undefined ? {} : { account: input.account }),
             ...(input.placeholder === undefined ? {} : { placeholder: input.placeholder }),
             ...(delivery === "file" ? { delivery: "file" as const } : {}),
             ...(input.fields === undefined ? {} : { fields: input.fields }),

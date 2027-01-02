@@ -27,6 +27,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as SecretRequests from "./SecretRequests.ts";
 
 const threadId = ThreadId.make("thread-orchestrator");
@@ -112,6 +113,7 @@ const withService = <A, E>(
       NodeCrypto.layer,
       NodeServices.layer,
       options.resolver ?? fakeVault().layer,
+      Layer.mock(ProcessRunner.ProcessRunner)({}),
       Layer.succeed(
         ServerSecretStore.ServerSecretStore,
         ServerSecretStore.ServerSecretStore.of({
@@ -171,6 +173,8 @@ const withService = <A, E>(
                   label: "GitHub token",
                   reason: "Used as GH_TOKEN.",
                   url: "https://github.com/settings/tokens",
+                  host: "github.com",
+                  account: "octocat",
                   ...(options.delivery === undefined ? {} : { delivery: options.delivery }),
                   ...(options.fields === undefined ? {} : { fields: options.fields }),
                   secretStatus,
@@ -222,6 +226,8 @@ it.effect("a saved answer becomes a one-use ref, and the thread only learns it w
         type: "secret_request.record",
         secretStatus: "saved",
         url: "https://github.com/settings/tokens",
+        host: "github.com",
+        account: "octocat",
       });
       assert.notInclude(Object.values(dispatched[0] as object).map(String), "ghp_secret");
 

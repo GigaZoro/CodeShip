@@ -9,6 +9,7 @@ import {
   secretRequestPrivacyNote,
   secretRequestReference,
   secretRequestSources,
+  secretRequestTarget,
   secretRequestValue,
   type SecretRequestInput,
   type SecretRequestItem,
@@ -185,6 +186,8 @@ function PendingSecretRequestForm(props: {
     </Button>
   );
 
+  const target = secretRequestTarget(item);
+
   return (
     <form
       data-v2-item-type={item.type}
@@ -210,6 +213,7 @@ function PendingSecretRequestForm(props: {
             {item.label}
           </label>
         )}
+        {target !== null ? <p className="text-sm wrap-anywhere text-foreground">{target}</p> : null}
         {item.reason.trim() ? (
           <p className="text-sm wrap-anywhere text-muted-foreground">{item.reason}</p>
         ) : null}

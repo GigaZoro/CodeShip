@@ -33,6 +33,11 @@ export const secretRequestPrivacyNote = (
       : resolve(
           msg("Kept out of chat, in private files this agent's commands can read for 24 hours"),
         );
+
+/** What the secret is for, in one line, such as "github.com · octocat". Null when the agent named neither. */
+export const secretRequestTarget = (item: Pick<SecretRequestItem, "host" | "account">) =>
+  [item.host, item.account].filter((part) => part !== undefined && part !== "").join(" · ") || null;
+
 const SECRET_REQUEST_DEFAULT_PLACEHOLDER = msg("Paste the secret");
 
 export interface SecretRequestInput {

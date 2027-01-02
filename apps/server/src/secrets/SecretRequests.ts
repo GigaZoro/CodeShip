@@ -16,6 +16,7 @@ import type { SecretReference } from "@t3tools/contracts/secretReference";
 import {
   type SecretRequestAnswerInput,
   SecretRequestError,
+  type SecretRequestKind,
 } from "@t3tools/contracts/secretRequest";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 
@@ -35,6 +36,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as AutomaticWays from "./automaticWays.ts";
 
 const SECRET_REF_PREFIX = "secret-ref:";
 const storeName = (ref: SecretRef) => `secret-request-${ref.slice(SECRET_REF_PREFIX.length)}`;
@@ -79,6 +81,10 @@ function answerValues(
 export class SecretRequests extends Context.Service<
   SecretRequests,
   {
+    /** What an agent can do on this machine instead of asking the user, checked now. */
+    readonly automaticWays: (
+      kind: SecretRequestKind,
+    ) => Effect.Effect<ReadonlyArray<AutomaticWays.AutomaticWay>>;
     readonly answer: (input: SecretRequestAnswerInput) => Effect.Effect<void, SecretRequestError>;
     readonly savedRef: (input: {
       readonly threadId: ThreadId;
@@ -118,6 +124,7 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const resolver = yield* SecretResolver.SecretResolver;
+  const automaticWays = yield* AutomaticWays.make;
   // Beside the store's own files so the same owner-only directory and cleanup rules apply.
   const filesDir = store.directory === undefined ? undefined : path.join(store.directory, "files");
 
@@ -234,6 +241,8 @@ const make = Effect.gen(function* () {
         label: item.label,
         reason: item.reason,
         ...(item.url === undefined ? {} : { url: item.url }),
+        ...(item.host === undefined ? {} : { host: item.host }),
+        ...(item.account === undefined ? {} : { account: item.account }),
         ...(item.placeholder === undefined ? {} : { placeholder: item.placeholder }),
         ...(item.delivery === undefined ? {} : { delivery: item.delivery }),
         ...(item.fields === undefined ? {} : { fields: item.fields }),
@@ -467,7 +476,14 @@ const make = Effect.gen(function* () {
     Effect.forkScoped,
   );
 
-  return SecretRequests.of({ answer, savedRef, consume, saveToFile, savePasted });
+  return SecretRequests.of({
+    automaticWays,
+    answer,
+    savedRef,
+    consume,
+    saveToFile,
+    savePasted,
+  });
 });
 
 export const layer = Layer.effect(SecretRequests, make);
