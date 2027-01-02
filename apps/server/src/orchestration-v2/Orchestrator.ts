@@ -6529,6 +6529,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return stale.flatMap((run) => queuedRunCancellationEvents(roots, run, now));
   });
 
+  // The server writes the message of a run it continues, so the author is on the first run's. Only
+  // the links count: a result's server message after a typed turn starts work of its own. A restart
+  // in place replaces the run's message, and a wake opens with a notification that a typed steer
+  // joins, so only what opened the run names its author.
+  const startedByPerson = Effect.fn("Orchestrator.startedByPerson")(function* (
+    threadId: ThreadId,
+    run: OrchestrationV2Run,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    const source = continuationSource(run, { runs, messages: [] });
+    const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+      turnItemTypes: ["user_message", "notification"],
+      turnItemRunIds: [source.id],
+    });
+    const opening = turnItems[0];
+    return opening?.type === "user_message" && typedByPersonInClient(opening);
+  });
+
   // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
   // the server or scheduled tasks, or holds a restart placed, so a later completed run releases
   // those unless it was stopped. A send held for a slot follows only a turn it arrived before,
@@ -6536,6 +6554,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const releaseUnattendedHolds = Effect.fn("Orchestrator.releaseUnattendedHolds")(function* (
     threadId: ThreadId,
     completedRunId: RunId,
+    options?: { readonly slotHeldOnly: boolean },
   ) {
     const held = yield* projectionStore.getHeldQueuedRuns(threadId);
     if (held.length === 0) return;
@@ -6579,7 +6598,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadId,
       continues ? projection.runs.filter((run) => run.status === "cancelled") : [],
     );
-    const turnEndedAt = latest.status === "completed" ? latest.completedAt : null;
+    // A turn a person started never waited for a slot, so it has none to pass on.
+    const passesSlotOn =
+      latest.status === "completed" &&
+      held.some((run) => run.queueHeldByRepoCap === true) &&
+      !(yield* startedByPerson(threadId, latest, projection.runs));
+    const turnEndedAt = passesSlotOn ? latest.completedAt : null;
     const remainingHeld = held.filter((run) => !isSupersededResume(run, latest));
     const releasesNonRepoCap = (run: OrchestrationV2Run) =>
       run.queueHeldByRestart === true ||
@@ -6596,7 +6620,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? turnEndedAt !== null &&
           DateTime.isGreaterThan(turnEndedAt, run.requestedAt) &&
           !resultWaitsForSeat
-        : releasesNonRepoCap(run),
+        : options?.slotHeldOnly !== true && releasesNonRepoCap(run),
     );
     if (released.length === 0) return;
     yield* writeSystemEvents(
@@ -6799,6 +6823,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
     }
+  });
+
+  /**
+   * Does what the end of the last turn does, as a slot can free before the chat reacts to it; a hold
+   * from a later Stop stays. Answers whether a run was added or started, which voids the admission
+   * judged before. It reads that back, so a message that still waits never costs the held one its slot.
+   */
+  const settleQueueWithoutSlot = Effect.fn("Orchestrator.settleQueueWithoutSlot")(function* (
+    threadId: ThreadId,
+  ) {
+    const readQueue = projectionStore
+      .getThreadRecords(threadId, ["runs"])
+      .pipe(Effect.map(({ runs }) => ({ count: runs.length, latest: latestExecutedRun(runs) })));
+    const before = yield* readQueue;
+    if (before.latest?.status === "completed")
+      yield* releaseUnattendedHolds(threadId, before.latest.id, { slotHeldOnly: true });
+    yield* requeueUnreadSteers(threadId);
+    yield* startNextQueuedRun(threadId);
+    const after = yield* readQueue;
+    return after.count !== before.count || after.latest?.id !== before.latest?.id;
   });
 
   const resumeQueuedRuns = Effect.gen(function* () {
@@ -13319,11 +13363,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // At the repository's cap an agent's message waits, held, unless a run it queues behind holds a
     // slot. A failed worktree setup holds none, and its retry needs one; a setup the person
     // cancelled waits for them instead. Later agent messages join the line, in order.
+    const launchAwaitsSlot = awaitsRepoCapLaunch(projection.runs);
     const joinsRepoCapQueue =
       startsOrQueuesRun &&
       !sentByUserFromClient &&
       (joinsResultLine ||
-        (queueBehindRun === undefined && awaitsRepoCapLaunch(projection.runs)) ||
+        (queueBehindRun === undefined && launchAwaitsSlot) ||
         (!waitsForPerson &&
           !pendingRestartContinuation &&
           (resultBarrier?.kind === "repo_cap" || pendingClaimedResult) &&
@@ -13344,6 +13389,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (pendingRestartContinuation && (isResultMessage || !joinsRepoCapQueue)));
     const worktreeSetupUnresolved = worktreeSetupPending(projection);
     const releasesQueue = sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved;
+    // What a person types lifts a hold that waits for a person. A message held for a slot waits for
+    // none, so it stays in line behind the typed one, unless it is the launch the chat starts with.
+    const personLiftsHold = (run: OrchestrationV2Run) =>
+      releasesQueue &&
+      run.queueHeld === true &&
+      (run.queueHeldByRepoCap !== true || launchAwaitsSlot);
     const nowForQueue = yield* DateTime.now;
     const queueSettings =
       queueBehindRun === undefined && startsOrQueuesRun && latestRun?.status === "failed"
@@ -13359,7 +13410,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (
           run.status !== "queued" ||
           (run.queueHeld === true &&
-            (!releasesQueue || run.manualContinuationOfRunId !== undefined))
+            (!personLiftsHold(run) || run.manualContinuationOfRunId !== undefined))
         )
           return false;
         const waitsOn =
@@ -13414,12 +13465,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const heldRunsToRelease: Array<OrchestrationV2Run> = [];
     for (const run of projection.runs) {
       if (run.status !== "queued") continue;
-      const release = releasesQueue && run.queueHeld === true;
-      if (run.manualContinuationOfRunId !== undefined && (!shouldQueue || release)) {
+      if (
+        run.manualContinuationOfRunId !== undefined &&
+        (!shouldQueue || (releasesQueue && run.queueHeld === true))
+      ) {
         for (const event of queuedRunCancellationEvents(projection, run, nowForQueue)) {
           projection = applyToProjection(projection, yield* emit(events, command)(event));
         }
-      } else if (release) {
+      } else if (personLiftsHold(run)) {
         heldRunsToRelease.push(run);
       }
     }
@@ -13487,7 +13540,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       startsOrQueuesRun &&
       !worktreeSetupUnresolved &&
       shouldQueue &&
-      awaitsRepoCapLaunch(projection.runs);
+      launchAwaitsSlot;
     const existingPersonLaunchPickId = personQueuesOnHeldLaunch
       ? intendedQueuedRun(queuedRunsInDeliveryOrder(projection))?.id
       : undefined;
@@ -13652,12 +13705,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   }),
               ),
             );
-      // A result that waits for its seat holds back nothing else.
+      // A wait for a slot holds back only what joins that line, above. Any other message would take
+      // on a hold that no free slot lifts.
       const queueIsHeld = projection.runs.some(
         (candidate) =>
           candidate.status === "queued" &&
           candidate.queueHeld === true &&
-          !(candidate.deliversResult === true && candidate.queueHeldByRepoCap === true),
+          candidate.queueHeldByRepoCap !== true,
       );
       // Buffered wakes need a T3 run for output the CLI already started producing.
       // Stop still holds wakes that arrive before the active run settles: its runtime restart
@@ -13743,7 +13797,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       : {}),
                   }
                 : waitsForPerson ||
-                    (heldRunsToRelease.length === 0 &&
+                    (!releasesQueue &&
                       queueIsHeld &&
                       !wakeSkipsHold &&
                       !answersStop(abortRecovery, latestRun) &&
@@ -25516,6 +25570,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           };
         }
         if (committedOrResult.repoCapAdmitOutcome === "admit") {
+          if (yield* mapDispatchError(command)(settleQueueWithoutSlot(command.threadId))) {
+            return { ...committedOrResult.result, repoCapAdmitted: true };
+          }
           let deferredByUpdateDrain = false;
           let repoCapAdmitted = false;
           let repoCapRefusalSnapshot: BlockedResultSnapshot | undefined;

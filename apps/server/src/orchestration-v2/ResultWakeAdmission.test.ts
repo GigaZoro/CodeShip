@@ -250,6 +250,7 @@ const send = Effect.fn("test.resultWake.send")(function* (
   threadId: ThreadId,
   name: string,
   sender: "person" | "person queued" | "agent at a full machine" | "agent queued" | "server wake",
+  selection = modelSelection,
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   yield* orchestrator.dispatch({
@@ -263,7 +264,7 @@ const send = Effect.fn("test.resultWake.send")(function* (
       sender === "person" || sender === "agent at a full machine"
         ? { type: "start_immediately" }
         : { type: "queue_after_active" },
-    modelSelection,
+    modelSelection: selection,
     ...(sender === "person" || sender === "person queued"
       ? { createdBy: "user", creationSource: "web" }
       : sender === "server wake"
@@ -371,6 +372,54 @@ const endTurn = Effect.fn("test.resultWake.endTurn")(function* (
           startedAt: now,
           completedAt: status === "completed" ? now : null,
         },
+      },
+    ],
+  });
+});
+
+/** Ends the turn the chat runs on the usage limit of its account. */
+const endTurnOnLimit = Effect.fn("test.resultWake.endTurnOnLimit")(function* (threadId: ThreadId) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const sink = yield* EventSink.EventSinkV2;
+  const now = yield* DateTime.now;
+  const run = (yield* orchestrator.getThreadProjection(threadId)).runs.find(isActiveRun)!;
+  const source = { threadId, runId: run.id, occurredAt: now };
+  yield* sink.write({
+    events: [
+      {
+        ...source,
+        id: EventId.make(`event:limit:${run.id}`),
+        type: "turn-item.updated",
+        payload: {
+          id: TurnItemId.make(`item:limit:${run.id}`),
+          type: "error",
+          threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 2,
+          status: "failed",
+          title: "Usage limit reached",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          failure: {
+            class: "usage_limit",
+            message: "Plan limit reached.",
+            code: "usageLimitExceeded",
+            retryable: null,
+            resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })),
+          },
+        },
+      },
+      {
+        ...source,
+        id: EventId.make(`event:failed:${run.id}`),
+        type: "run.updated",
+        payload: { ...run, status: "failed", startedAt: now, completedAt: now },
       },
     ],
   });
@@ -977,6 +1026,49 @@ it.effect(
         [true],
       );
     }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect.each([
+  ["the turn that reached it", false],
+  ["a later turn on another account", true],
+] as const)(
+  "typed messages that wait for an account's limit after %s keep no seat from the results",
+  ([, worksOnAnotherAccount]) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const later = yield* chatWaitingForCommand("later");
+      const limited = yield* runningChat("limited");
+      yield* startCommand(limited, "limited");
+      if (worksOnAnotherAccount) {
+        yield* endTurnOnLimit(limited);
+        yield* send(limited, "other-account", "person", otherModelSelection);
+      }
+      yield* send(limited, "waits-for-limit", "person queued");
+      yield* send(limited, "behind-it", "person queued", otherModelSelection);
+      yield* worksOnAnotherAccount ? endTurn(limited) : endTurnOnLimit(limited);
+      yield* endCommand(limited);
+      yield* TestClock.adjust("1 millis");
+      yield* endCommand(later);
+      yield* orchestrator.resumeQueuedRuns;
+
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      // The chat's own result runs on its current account, which only the later turn changed.
+      assert.deepEqual(
+        yield* running([limited, later]),
+        worksOnAnotherAccount ? [limited, later] : [later],
+      );
+      const typed = (yield* orchestrator.getThreadProjection(limited)).runs.filter((run) =>
+        ["message:waits-for-limit", "message:behind-it"].includes(run.userMessageId),
+      );
+      assert.deepEqual(
+        typed.map((run) => [run.status, run.queueHeld]),
+        [
+          ["queued", undefined],
+          ["queued", undefined],
+        ],
+      );
+    }).pipe(Effect.provide(layerMachine(2)), withIsolatedMachineChecks),
 );
 
 it.effect("a person's message queued during a turn still starts ahead of a later result", () =>
@@ -3300,6 +3392,19 @@ it.effect(
       });
       // O(R^2) awaitsRepoCapLaunch inside reconcileQueuedDrainHolds reads startedAt > 625 times.
       assert.isAtMost(runStartedAtReads, totalRestartRuns * 8);
+
+      // Part 4: What a person types asks once whether the chat still waits for its launch.
+      const typedChat = yield* createChat("linear-typed-launch");
+      for (let i = 0; i <= siblingCount; i++) {
+        yield* send(typedChat, `typed-launch-${i}`, "agent at a full machine");
+      }
+      const totalTypedRuns = (yield* orchestrator.getThreadProjection(typedChat)).runs.length;
+      runStartedAtReads = 0;
+      counting = true;
+      yield* send(typedChat, "typed-launch-person", "person");
+      counting = false;
+      // O(R^2) awaitsRepoCapLaunch for each held run reads startedAt > 625 times.
+      assert.isAtMost(runStartedAtReads, totalTypedRuns * 12);
     }).pipe(Effect.provide(layerMachine(1, machine)), withIsolatedMachineChecks);
   },
 );

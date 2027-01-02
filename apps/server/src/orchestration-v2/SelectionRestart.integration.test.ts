@@ -47,6 +47,7 @@ import {
 } from "./RestartBackgroundNote.ts";
 import { limitFailoverCommand } from "./LimitRecoveryDecision.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import { queueSlotHeldMessage } from "./testkit/slotHeldMessage.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
@@ -1628,6 +1629,27 @@ it.live(
           );
           assert.isTrue(stillLimited.has(providerInstanceId));
           assert.isFalse(stillLimited.has(targetId));
+
+          // The server wrote the message of the moved turn, but a person started that turn.
+          const slotHeldRunId = yield* queueSlotHeldMessage(threadId);
+          const completedAt = DateTime.add(yield* DateTime.now, { seconds: 1 });
+          yield* (yield* EventSink.EventSinkV2).write({
+            events: [
+              {
+                id: EventId.make(`${name}:completed`),
+                type: "run.updated",
+                threadId,
+                runId: projection.runs[0]!.id,
+                occurredAt: completedAt,
+                payload: { ...projection.runs[0]!, status: "completed", completedAt },
+              },
+            ],
+          });
+          yield* orchestrator.resumeQueuedRuns;
+          const slotHeld = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id === slotHeldRunId,
+          );
+          assert.deepEqual([slotHeld?.status, slotHeld?.queueHeldByRepoCap], ["queued", true]);
         }).pipe(Effect.provide(ProviderReplayHarness.layerWithRegistry({ name }, layerRegistry)));
       }),
     ),

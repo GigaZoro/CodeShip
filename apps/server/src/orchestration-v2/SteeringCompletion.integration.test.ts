@@ -71,6 +71,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { delegatedCompletionUpdated } from "./testkit/DelegatedCompletionCohort.ts";
+import { queueSlotHeldMessage } from "./testkit/slotHeldMessage.ts";
 import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
 import { scratchWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -775,7 +776,9 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
     });
     return threadId;
   });
-  const startFirstTurnFrom = Effect.fn("startFirstTurnFrom")(function* (source: "web" | "mcp") {
+  const startFirstTurnFrom = Effect.fn("startFirstTurnFrom")(function* (
+    source: "web" | "mcp" | "notification",
+  ) {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
     const threadId = yield* createThread;
@@ -795,9 +798,18 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
       text: "first",
       attachments: [],
       modelSelection: runSelection,
-      dispatchMode: { type: "start_immediately" },
       createdBy: source === "web" ? "user" : "agent",
-      creationSource: source,
+      ...(source === "notification"
+        ? {
+            dispatchMode: { type: "queue_after_active" },
+            creationSource: "server",
+            notification: {
+              source: { kind: "monitor" },
+              outcome: "updated",
+              summary: "Checks passed",
+            },
+          }
+        : { dispatchMode: { type: "start_immediately" }, creationSource: source }),
     });
     yield* worker.drain();
     yield* Fiber.join(running);
@@ -2145,6 +2157,8 @@ it.effect.each(["complete", "stop-before-end", "deleted"] as const)(
 
 const declinedSteerTimings = [
   "complete",
+  "slot-held-sibling",
+  "slot-held-and-notification",
   "stop-before-decline",
   "stop-after-decline",
   "queued-model",
@@ -2191,6 +2205,23 @@ it.effect.each(declinedSteerTimings)(
           })
           .pipe(Effect.asVoid, Effect.orDie);
         if (timing === "stop-before-decline") beforeDecline = stop;
+        const slotHeldRunId =
+          timing === "slot-held-sibling" || timing === "slot-held-and-notification"
+            ? yield* queueSlotHeldMessage(threadId)
+            : undefined;
+        if (timing === "slot-held-and-notification") {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("notification"),
+            threadId,
+            messageId: MessageId.make("message:notification"),
+            text: "Checks passed",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+          });
+        }
         const steerSelection = { ...runSelection, model: "steer-model" };
         if (timing === "queued-model") {
           yield* orchestrator.dispatch({
@@ -2294,6 +2325,19 @@ it.effect.each(declinedSteerTimings)(
           );
           return;
         }
+        if (timing === "slot-held-and-notification") {
+          assert.deepEqual(
+            pending.runs
+              .filter((run) => run.status === "queued")
+              .map((run) => [run.userMessageId, run.queueHeld === true]),
+            [
+              [MessageId.make("message:slot-held"), true],
+              [MessageId.make("message:notification"), false],
+              [messageId, false],
+            ],
+          );
+          return;
+        }
         if (timing === "two-steers") {
           assert.deepEqual(
             pending.runs
@@ -2351,6 +2395,13 @@ it.effect.each(declinedSteerTimings)(
         assert.equal(started.length, 2);
         assert.equal(started[1]?.message.messageId, messageId);
         assert.equal(started[1]?.runId, queued?.id);
+        if (slotHeldRunId !== undefined) {
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            after.runs.find((run) => run.id === slotHeldRunId)?.queueHeldByRepoCap,
+            true,
+          );
+        }
       }).pipe(Effect.provide(layer));
     }),
 );
@@ -5665,12 +5716,74 @@ it.effect("starts a stop-and-send that arrives after the provider turn completed
     }),
   ),
 );
-it.effect("queues a steer the provider can only run as its own turn behind the running turn", () =>
+it.effect.each([
+  { label: "joined", canRestart: false },
+  { label: "restarted", canRestart: true },
+])("a notification's turn that a typed steer $label still passes its slot on", ({ canRestart }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const name = `steered-notification-${canRestart}`;
+      const { layer, startFirstTurnFrom } = yield* nextTurnSelectionHarness(
+        name,
+        canRestart,
+        !canRestart,
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const threadId = yield* startFirstTurnFrom("notification");
+        const slotHeldRunId = yield* queueSlotHeldMessage(threadId);
+        const turnOf = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+          runs.find((run) => run.id !== slotHeldRunId),
+        );
+        const steerId = MessageId.make("message:typed-steer");
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("typed-steer"),
+          threadId,
+          messageId: steerId,
+          text: "Also check the docs",
+          attachments: [],
+          dispatchMode: { type: "steer_active", targetRunId: (yield* turnOf)!.id },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        const steered = (yield* turnOf)!;
+        assert.equal(steered.userMessageId === steerId, canRestart);
+
+        const completedAt = DateTime.add(yield* DateTime.now, { seconds: 1 });
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            {
+              id: EventId.make(`${name}:completed`),
+              type: "run.updated",
+              threadId,
+              runId: steered.id,
+              occurredAt: completedAt,
+              payload: { ...steered, status: "completed", completedAt },
+            },
+          ],
+        });
+        yield* orchestrator.resumeQueuedRuns;
+
+        const slotHeld = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.id === slotHeldRunId,
+        );
+        assert.deepEqual([slotHeld?.status, slotHeld?.queueHeldByRepoCap], ["starting", undefined]);
+      }).pipe(Effect.provide(layer));
+    }),
+  ),
+);
+it.effect.each([
+  { label: "alone", besideSlotHeld: false },
+  { label: "beside a message that waits for a slot", besideSlotHeld: true },
+])("queues a steer the provider can only run as its own turn, $label", ({ besideSlotHeld }) =>
   Effect.scoped(
     Effect.gen(function* () {
       const { events, started, steered, layer, startFirstTurn, releaseSteer } =
         yield* nextTurnSelectionHarness(
-          "steering-requires-new-turn",
+          `steering-requires-new-turn-${besideSlotHeld}`,
           false,
           true,
           Effect.void,
@@ -5686,6 +5799,7 @@ it.effect("queues a steer the provider can only run as its own turn behind the r
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         const threadId = yield* startFirstTurn;
         const first = started[0]!;
+        if (besideSlotHeld) yield* queueSlotHeldMessage(threadId);
         const steerId = MessageId.make("message:skill");
         yield* orchestrator.dispatch({
           type: "message.dispatch",

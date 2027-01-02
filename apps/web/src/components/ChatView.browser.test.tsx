@@ -1326,6 +1326,44 @@ it("Enter on an empty prompt resumes an interrupted thread", async () => {
   );
 });
 
+/** A turn runs while another chat's message waits for a repository slot, as after a typed "status?". */
+function threadWorkingPastWaitingMessage(name: string) {
+  const working = threadWorking(name);
+  const waiting = {
+    ...runningRun(working.id, `${name}-run-waiting`, 3, `${name}-user-waiting`),
+    status: "queued" as const,
+    startedAt: null,
+    queueHeld: true,
+    queueHeldByRepoCap: true,
+  };
+  return { ...working, runs: [...working.runs, waiting] };
+}
+
+it("offers Stop, not Resume, on an empty prompt while a turn runs past a waiting message", async () => {
+  const thread = threadWorkingPastWaitingMessage("waiting-stop");
+  using _environment = installFakeEnvironment([thread]);
+  await using _app = await openSendTest(thread.id);
+  await expect.element(page.getByText("Waiting for repository slot")).toBeVisible();
+
+  await expect.element(page.getByRole("button", { name: "Stop agent" })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Resume thread" })).not.toBeInTheDocument();
+});
+
+it("Enter on an empty prompt during a turn does not release a waiting message", async () => {
+  const thread = threadWorkingPastWaitingMessage("waiting-enter");
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  await using _app = await openSendTest(thread.id);
+  await expect.element(page.getByText("Waiting for repository slot")).toBeVisible();
+
+  await userEvent.click(page.getByTestId("composer-editor"));
+  await userEvent.keyboard("{Enter}");
+  // A command the empty Enter sent would come before this message's.
+  await userEvent.keyboard("status?{Enter}");
+
+  await vi.waitFor(() => expect(sentMessages()).toHaveLength(1));
+  expect(dispatchedCommands().map((command) => command.type)).not.toContain("queue.resume");
+});
+
 it("opening a thread or returning to the window on a touch tablet does not focus the composer", async () => {
   const realMatchMedia = window.matchMedia.bind(window);
   using _touch = vi

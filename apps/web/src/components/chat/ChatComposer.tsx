@@ -1428,8 +1428,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
     : null;
   const hasMessageToSend = composerSendState.hasSendableContent || messageHasPreparingImages;
+  // A running turn keeps Stop here: a message that waits for a slot holds the queue meanwhile.
   const showResumeAction =
     canResume &&
+    !canInterrupt &&
     !composerDraftHasUserContent(composerDraft) &&
     !messageHasPreparingImages &&
     !isEditingQueuedMessage;

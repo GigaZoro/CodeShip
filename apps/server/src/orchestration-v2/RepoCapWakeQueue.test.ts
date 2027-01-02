@@ -17,6 +17,8 @@ import {
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import {
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2LinkedSender,
   type OrchestrationV2Run,
   orchestrationV2RunAwaitsMemory,
@@ -150,17 +152,54 @@ const agentSend = Effect.fn("test.repoCapWakeQueue.agentSend")(function* (
   return runs.filter((run) => run.userMessageId === MessageId.make(`message:${name}`));
 });
 
+/** What a person types into the chat, as the web client sends it, or a message `sentAs` another. */
+const personSend = Effect.fn("test.repoCapWakeQueue.personSend")(function* (
+  threadId: ThreadId,
+  name: string,
+  sentAs: MessageAuthor & Pick<OrchestrationV2ConversationMessage, "notification"> = typedByPerson,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const messageId = MessageId.make(`message:${name}`);
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make(`command:msg:${name}`),
+    threadId,
+    messageId,
+    text: "status?",
+    attachments: [],
+    dispatchMode: { type: "queue_after_active" },
+    ...sentAs,
+    modelSelection,
+  });
+  const { runs } = yield* orchestrator.getThreadProjection(threadId);
+  return runs.find((run) => run.userMessageId === messageId)!;
+});
+
 const runsOf = (threadId: ThreadId) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     return (yield* orchestrator.getThreadProjection(threadId)).runs;
   });
 
+const typedByPerson = { createdBy: "user", creationSource: "web" } as const;
+const sentByAgent = { createdBy: "agent", creationSource: "mcp" } as const;
+/** The messages the server writes to continue a turn a restart or a lost connection cut. */
+const resumedAfterRestart = { createdBy: "agent", creationSource: "server" } as const;
+const resumedAfterDisconnect = { createdBy: "user", creationSource: "server" } as const;
+const notification = {
+  createdBy: "agent",
+  creationSource: "server",
+  notification: { source: { kind: "monitor" }, outcome: "updated", summary: "Checks passed" },
+} as const;
+type MessageAuthor = Pick<OrchestrationV2ConversationMessage, "createdBy" | "creationSource">;
+
 const writeCompletedRun = (input: {
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly ordinal: number;
   readonly text: string;
+  readonly author?: MessageAuthor;
+  readonly run?: Pick<OrchestrationV2Run, "automaticContinuationOfRunId">;
 }) =>
   Effect.gen(function* () {
     const eventSink = yield* EventSink.EventSinkV2;
@@ -221,6 +260,27 @@ const writeCompletedRun = (input: {
             completedAt: now,
             checkpointId: null,
             contextHandoffId: null,
+            ...input.run,
+          },
+        },
+        {
+          id: EventId.make(`${input.runId}:message-event`),
+          type: "message.updated",
+          threadId: input.threadId,
+          runId: input.runId,
+          occurredAt: now,
+          payload: {
+            id: messageId,
+            threadId: input.threadId,
+            runId: input.runId,
+            nodeId: null,
+            role: "user" as const,
+            text: input.text,
+            attachments: [],
+            streaming: false,
+            ...(input.author ?? typedByPerson),
+            createdAt: now,
+            updatedAt: now,
           },
         },
         {
@@ -250,8 +310,7 @@ const writeCompletedRun = (input: {
             inputIntent: "turn_start" as const,
             text: input.text,
             attachments: [],
-            createdBy: "user" as const,
-            creationSource: "web" as const,
+            ...(input.author ?? typedByPerson),
           },
         },
       ],
@@ -575,10 +634,13 @@ it.effect("a later agent send joins the line behind the held one instead of star
 
 /**
  * Two agent sends held for the cap, then a turn of the chat's own that ends after both arrived,
- * and a third send held once the chat was idle again.
+ * and a third send held once the chat was idle again. With `continuedAuthor`, that turn carries
+ * on one this author started.
  */
 const holdAroundOwnTurn = Effect.fn("test.repoCapWakeQueue.holdAroundOwnTurn")(function* (
   name: string,
+  author: MessageAuthor = sentByAgent,
+  continuedAuthor?: MessageAuthor,
 ) {
   const sink = yield* EventSink.EventSinkV2;
   const threadId = yield* createIdleThread(name);
@@ -587,7 +649,25 @@ const holdAroundOwnTurn = Effect.fn("test.repoCapWakeQueue.holdAroundOwnTurn")(f
   const [second] = yield* agentSend(threadId, `${name}-2`, true);
   yield* TestClock.adjust("1 second");
   const runId = RunId.make(`run:${name}-own-turn`);
-  yield* writeCompletedRun({ threadId, runId, ordinal: 3, text: "Own turn" });
+  const continuedRunId = RunId.make(`run:${name}-continued-turn`);
+  if (continuedAuthor !== undefined)
+    yield* writeCompletedRun({
+      threadId,
+      runId: continuedRunId,
+      ordinal: 3,
+      text: "Continued turn",
+      author: continuedAuthor,
+    });
+  yield* writeCompletedRun({
+    threadId,
+    runId,
+    ordinal: continuedAuthor === undefined ? 3 : 4,
+    text: "Own turn",
+    author,
+    ...(continuedAuthor === undefined
+      ? {}
+      : { run: { automaticContinuationOfRunId: continuedRunId } }),
+  });
   const ownTurn = (yield* runsOf(threadId)).find((run) => run.id === runId)!;
   yield* TestClock.adjust("1 second");
   return {
@@ -624,10 +704,21 @@ const holdsOf = (threadId: ThreadId, ids: ReadonlyArray<RunId>) =>
     ),
   );
 
-it.effect("sends held for the cap follow the chat's own turn when it ends, oldest first", () =>
+it.effect.each([
+  { turn: "own turn", author: sentByAgent, continuedAuthor: undefined },
+  {
+    turn: "continuation of an agent's turn",
+    author: resumedAfterDisconnect,
+    continuedAuthor: sentByAgent,
+  },
+])("sends held for the cap follow the chat's $turn when it ends, oldest first", (turn) =>
   Effect.gen(function* () {
     const sink = yield* EventSink.EventSinkV2;
-    const { threadId, before, updateOwnTurn } = yield* holdAroundOwnTurn("own-turn");
+    const { threadId, before, updateOwnTurn } = yield* holdAroundOwnTurn(
+      "own-turn",
+      turn.author,
+      turn.continuedAuthor,
+    );
     yield* updateOwnTurn("completed");
 
     const started = yield* sink.stream({ threadId }).pipe(
@@ -665,12 +756,27 @@ it.effect("a restart releases only the sends held before the chat's last turn en
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect.each(["interrupted", "cancelled"] as const)(
-  "sends held for the cap stay held after a turn of the chat's own that was %s",
-  (status) =>
+// A turn a person started took no slot, so its end passes none on.
+it.effect.each([
+  { ended: "was interrupted", status: "interrupted", author: sentByAgent },
+  { ended: "was cancelled", status: "cancelled", author: sentByAgent },
+  { ended: "a person started", status: "completed", author: typedByPerson },
+  {
+    ended: "a restart cut after a person started it",
+    status: "completed",
+    author: resumedAfterRestart,
+    continuedAuthor: typedByPerson,
+  },
+] as const)(
+  "sends held for the cap stay held after a turn of the chat's own that $ended",
+  ({ status, author, ...turn }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const { threadId, before, updateOwnTurn } = yield* holdAroundOwnTurn(`own-${status}`);
+      const { threadId, before, updateOwnTurn } = yield* holdAroundOwnTurn(
+        `own-${status}`,
+        author,
+        "continuedAuthor" in turn ? turn.continuedAuthor : undefined,
+      );
       yield* updateOwnTurn(status);
 
       yield* orchestrator.resumeQueuedRuns;
@@ -4008,26 +4114,301 @@ it.effect.each([
   }).pipe(Effect.provide(Layer.merge(layerTest, restartRecovery(layerReplay, UpdateDrain.layer)))),
 );
 
-it.effect("a person's own send starts the held one: app messages are never held back", () =>
+it.effect("a person's own send starts the held launch of a chat that never ran", () =>
   Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
     const threadId = yield* createIdleThread("person-first");
     const [held] = yield* agentSend(threadId, "person-first-agent", true);
+    yield* personSend(threadId, "person-first-user");
+    assert.deepEqual(yield* holdsOf(threadId, [held!.id]), [["starting", false, false]]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("what a person types runs at once and leaves a send held for the cap in line", () =>
+  Effect.gen(function* () {
+    const threadId = yield* createStartedThread("person-passes");
+    const [held] = yield* agentSend(threadId, "person-passes-agent", true);
+    const typed = yield* personSend(threadId, "person-passes-status");
+    assert.deepEqual(yield* holdsOf(threadId, [typed.id, held!.id]), [
+      ["starting", false, false],
+      ["queued", true, true],
+    ]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  { next: "what a person types", sentAs: typedByPerson },
+  { next: "a notification", sentAs: notification },
+  {
+    next: "an answer to the agent's question",
+    sentAs: { createdBy: "user", creationSource: "server" },
+  },
+] as const)("$next during a turn waits for that turn only, not for a slot", ({ sentAs }) =>
+  Effect.gen(function* () {
+    const threadId = yield* createStartedThread("person-follows");
+    const [held] = yield* agentSend(threadId, "person-follows-agent", true);
+    yield* personSend(threadId, "person-follows-1");
+    const next = yield* personSend(threadId, "person-follows-2", sentAs);
+    assert.deepEqual(yield* holdsOf(threadId, [held!.id, next.id]), [
+      ["queued", true, true],
+      ["queued", false, false],
+    ]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+/** Stores events without publishing them, so a free slot is offered before the chat reacts to them. */
+const storeQuietly = Effect.fn("test.repoCapWakeQueue.storeQuietly")(function* (
+  events: ReadonlyArray<OrchestrationV2DomainEvent>,
+) {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  yield* Effect.forEach(events, (event) => store.apply(event), { discard: true });
+});
+
+const runStored = (run: OrchestrationV2Run, occurredAt: DateTime.Utc) => ({
+  id: EventId.make(`event:${run.id}:${run.status}:stored`),
+  type: "run.updated" as const,
+  threadId: run.threadId,
+  runId: run.id,
+  providerInstanceId: instanceId,
+  occurredAt,
+  payload: run,
+});
+
+type SteerRequest = Extract<
+  EffectOutbox.OrchestrationEffectRequestV2,
+  { readonly type: "provider-turn.steer" }
+>;
+
+/** A steer the run's agent never read, as one it dropped mid-turn is stored. */
+const storeUnreadSteer = Effect.fn("test.repoCapWakeQueue.storeUnreadSteer")(function* (
+  run: OrchestrationV2Run,
+  messageId: MessageId,
+  author: MessageAuthor,
+  sentWith: Pick<SteerRequest, "deliversResult" | "steerFollowUpAfterRunOrdinal"> = {},
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const { messages, turnItems } = yield* orchestrator.getThreadProjection(run.threadId);
+  const message = messages.find((candidate) => candidate.id === run.userMessageId)!;
+  const item = turnItems.find(
+    (candidate) => candidate.type === "user_message" && candidate.runId === run.id,
+  )!;
+  const source = {
+    threadId: run.threadId,
+    runId: run.id,
+    providerInstanceId: instanceId,
+    occurredAt: yield* DateTime.now,
+  };
+  yield* storeQuietly([
+    {
+      ...source,
+      id: EventId.make(`event:${messageId}:message`),
+      type: "message.updated",
+      payload: { ...message, ...author, id: messageId },
+    },
+    {
+      ...source,
+      id: EventId.make(`event:${messageId}:item`),
+      type: "turn-item.updated",
+      payload: {
+        ...item,
+        ...author,
+        id: TurnItemId.make(`item:${messageId}`),
+        ordinal: item.ordinal + 1,
+        status: "pending",
+        messageId,
+        inputIntent: "steer",
+      } as typeof item,
+    },
+  ]);
+  yield* (yield* EffectOutbox.EffectOutboxV2).enqueue([
+    {
+      id: `effect:${messageId}:steer`,
+      commandId: CommandId.make(`command:${messageId}:steer`),
+      threadId: run.threadId,
+      request: {
+        type: "provider-turn.steer",
+        providerSessionId: ProviderSessionId.make(`session:${messageId}`),
+        providerThreadId: run.providerThreadId!,
+        providerTurnId: ProviderTurnId.make(`provider-turn:${messageId}`),
+        messageId,
+        ...sentWith,
+      },
+    },
+  ]);
+});
+
+it.effect.each([
+  { next: "a typed message that waited for an update's drain", waiting: "drain" },
+  { next: "a typed message that waited for the turn before it", waiting: "turn" },
+  { next: "a typed steer that turn never read", waiting: "steer", author: typedByPerson },
+  { next: "a server's steer that turn never read", waiting: "steer", author: resumedAfterRestart },
+  {
+    next: "a result that turn never read",
+    waiting: "steer",
+    author: resumedAfterRestart,
+    sentWith: { deliversResult: true },
+  },
+  {
+    next: "an older agent's message, promoted into that turn and never read,",
+    waiting: "steer",
+    author: sentByAgent,
+    sentWith: { steerFollowUpAfterRunOrdinal: 1 },
+  },
+] as const)("a free slot starts $next ahead of the held send", ({ waiting, ...next }) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const queue = yield* RepoCapWakeQueue.make;
+    const threadId = yield* createStartedThread("own-queue-first");
+    const [held] = yield* agentSend(threadId, "own-queue-first-agent", true);
+    const turn = yield* personSend(threadId, "own-queue-first-turn");
+    const messageId = MessageId.make("message:own-queue-first-next");
+    const now = yield* DateTime.now;
+    if ("author" in next) {
+      yield* storeUnreadSteer(
+        turn,
+        messageId,
+        next.author,
+        "sentWith" in next ? next.sentWith : undefined,
+      );
+    } else {
+      const typed = yield* personSend(threadId, "own-queue-first-next");
+      if (waiting === "drain")
+        yield* storeQuietly([runStored({ ...typed, queueHeldByUpdateDrain: true }, now)]);
+    }
+    yield* storeQuietly([runStored({ ...turn, status: "completed", completedAt: now }, now)]);
+
     yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("command:msg:person-first-user"),
+      type: "run.repo-cap-admit",
+      commandId: CommandId.make("command:admit:own-queue-first"),
       threadId,
-      messageId: MessageId.make("message:person-first-user"),
-      text: "Go ahead",
-      attachments: [],
-      dispatchMode: { type: "queue_after_active" },
-      createdBy: "user",
-      creationSource: "web",
-      modelSelection,
+      runId: held!.id,
     });
-    const run = (yield* runsOf(threadId)).find((candidate) => candidate.id === held?.id);
-    assert.equal(run?.queueHeldByRepoCap, undefined);
-    assert.notEqual(run?.queueHeld, true);
+    yield* queue.queueChanged;
+
+    const nextRun = (yield* runsOf(threadId)).find((run) => run.userMessageId === messageId);
+    assert.deepEqual(
+      [nextRun?.status, ...(yield* holdsOf(threadId, [held!.id]))],
+      ["starting", ["queued", true, true]],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(
+  ([true, false] as const).flatMap((slotFreesFirst) =>
+    [
+      { next: "a notification", sentAs: notification },
+      { next: "what a person typed", sentAs: typedByPerson },
+    ].map((sent) => ({
+      ...sent,
+      slotFreesFirst,
+      when: slotFreesFirst ? "a slot frees before the chat reacts" : "the chat reacts first",
+    })),
+  ),
+)(
+  "after a notification's turn the older held send starts ahead of $next, when $when",
+  ({ sentAs, slotFreesFirst }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const threadId = yield* createStartedThread("wake-turn-order");
+      const [held] = yield* agentSend(threadId, "wake-turn-order-held", true);
+      const turn = yield* personSend(threadId, "wake-turn-order-turn", notification);
+      const next = yield* personSend(threadId, "wake-turn-order-next", sentAs);
+      assert.deepEqual(yield* holdsOf(threadId, [held!.id, turn.id, next.id]), [
+        ["queued", true, true],
+        ["starting", false, false],
+        ["queued", false, false],
+      ]);
+
+      yield* TestClock.adjust("1 second");
+      const now = yield* DateTime.now;
+      const ended = [runStored({ ...turn, status: "completed", completedAt: now }, now)];
+      if (slotFreesFirst) {
+        yield* storeQuietly(ended);
+        yield* orchestrator.dispatch({
+          type: "run.repo-cap-admit",
+          commandId: CommandId.make("command:admit:wake-turn-order"),
+          threadId,
+          runId: held!.id,
+        });
+      } else {
+        yield* sink.write({ events: ended });
+        yield* orchestrator.resumeQueuedRuns;
+      }
+
+      assert.deepEqual(yield* holdsOf(threadId, [held!.id, next.id]), [
+        ["starting", false, false],
+        ["queued", false, false],
+      ]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a free slot starts the send held for it and leaves the one Stop holds", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = yield* createStartedThread("stop-then-slot");
+    const [stopped] = yield* agentSend(threadId, "stop-then-slot-1", true);
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("command:stop:stop-then-slot"),
+      threadId,
+    });
+    const [held] = yield* agentSend(threadId, "stop-then-slot-2", true);
+    const before = yield* holdsOf(threadId, [stopped!.id, held!.id]);
+
+    yield* orchestrator.dispatch({
+      type: "run.repo-cap-admit",
+      commandId: CommandId.make("command:admit:stop-then-slot"),
+      threadId,
+      runId: held!.id,
+    });
+
+    assert.deepEqual(
+      [before, yield* holdsOf(threadId, [stopped!.id, held!.id])],
+      [
+        [
+          ["queued", true, false],
+          ["queued", true, true],
+        ],
+        [
+          ["queued", true, false],
+          ["starting", false, false],
+        ],
+      ],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a send a person's message passed starts from the line once that turn has ended", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const queue = yield* RepoCapWakeQueue.make;
+    const threadId = yield* createStartedThread("person-then-line");
+    const [held] = yield* agentSend(threadId, "person-then-line-agent", true);
+    const typed = yield* personSend(threadId, "person-then-line-status");
+    yield* queue.queueChanged;
+    const duringTurn = yield* holdsOf(threadId, [held!.id]);
+
+    yield* TestClock.adjust("1 second");
+    const now = yield* DateTime.now;
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("event:person-then-line:ended"),
+          type: "run.updated",
+          threadId,
+          runId: typed.id,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: { ...typed, status: "completed", completedAt: now },
+        },
+      ],
+    });
+    yield* queue.queueChanged;
+
+    assert.deepEqual(
+      [duringTurn, yield* holdsOf(threadId, [held!.id])],
+      [[["queued", true, true]], [["starting", false, false]]],
+    );
   }).pipe(Effect.provide(layerTest)),
 );
 

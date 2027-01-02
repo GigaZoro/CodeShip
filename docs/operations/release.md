@@ -236,7 +236,7 @@ A result for a plan, review, research, design or brainstorm chat needs no seat, 
 
 A queued message to a chat that already holds a slot competes only with running work. The journal marks these decisions `continues: true`.
 A message to a chat waiting for its own command uses the slot that chat holds, so it starts even when the repository is over its limit, but it needs a free seat.
-A message held for a slot also starts once a turn of its chat that ended after it arrived has completed, as one sent during that turn does. A failed or stopped turn leaves it held.
+A message held for a slot also starts once a turn of its chat that ended after it arrived has completed, as one sent during that turn does. A failed or stopped turn leaves it held. So does a turn a person started: it never waited for a slot, so the one it frees goes to the front of the line.
 
 A chat at its project's root can run its commands in another repository's checkout. Its automatic wake then also waits for that repository, so its first command is not refused right after the turn starts.
 The wake looks at the last finished turn that started commands and at any checkout refused since. In enforce mode it follows the main of the repositories it works in, not the one of the root it starts from.

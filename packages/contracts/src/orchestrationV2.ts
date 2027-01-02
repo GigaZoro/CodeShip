@@ -1366,7 +1366,8 @@ export const OrchestrationV2Run = Schema.Struct({
   /**
    * Held by the repository concurrency cap, not a person: an agent woke an idle implementation
    * thread while its repository was full. The repo-cap queue releases it, in order, when a slot
-   * frees; a person's message or Send now still starts it at once.
+   * frees; a person's Send now or Resume starts it at once. What they type goes ahead of it, but
+   * starts it too when it is the message a chat that never ran was launched with.
    */
   queueHeldByRepoCap: Schema.optional(Schema.Boolean),
   /**

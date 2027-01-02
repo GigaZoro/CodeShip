@@ -334,14 +334,20 @@ without sending a new prompt. If the provider does not support it, send a messag
 instead. If the original request never reached the provider, Resume sends that request again.
 
 Sending a new message also resumes the queue, unless it steers a turn that is already
-running. You can edit or remove held messages without starting them.
+running. Messages that wait for a repository slot keep waiting. You can edit or remove held
+messages without starting them.
 
 A message another chat sends to an idle chat shows **Waiting for repository slot** when as many
 chats are working as the machine or the repository allows, or when the machine is short of memory.
-It starts when there is room, or as soon as the chat completes a turn of its own in the meantime.
+It starts when there is room, or as soon as a turn another chat or a schedule started in this chat
+completes in the meantime. What you type runs first and leaves it waiting. To start it at once,
+press **Send now** on it, or **Resume**.
 A chat that only waits for a background command or a delegated task leaves its place on the machine
 to others. If the machine is full when the result arrives, the result waits the same way and starts
-ahead of the waiting messages. Send any message yourself to start the waiting ones at once.
+ahead of the waiting messages.
+
+The first message of a new chat can wait for a slot too, before its agent has started. Sending a
+message there starts the chat with that first message, and yours follows it.
 
 When a turn stops because the machine lost its internet connection, T3.CodeShip resumes it on
 its own once the connection is back, for failures up to a day old. A new thread whose worktree
