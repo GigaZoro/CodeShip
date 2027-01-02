@@ -44,6 +44,7 @@ import * as Tracer from "effect/Tracer";
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import * as Deferred from "effect/Deferred";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -1283,10 +1284,10 @@ it.effect("a task that follows the default runs the scheduled tasks model and ke
       ...DEFAULT_SERVER_SETTINGS,
       defaultModelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-new" },
     });
-    const settingsChanges = yield* Queue.unbounded<ServerSettingsValue>();
+    const settingsChanges = yield* PubSub.unbounded<ServerSettingsValue>();
     const setSettings = (patch: Partial<ServerSettingsValue>) =>
       Ref.updateAndGet(settingsRef, (current) => ({ ...current, ...patch })).pipe(
-        Effect.flatMap((next) => Queue.offer(settingsChanges, next)),
+        Effect.flatMap((next) => PubSub.publish(settingsChanges, next)),
       );
     const launched = yield* Ref.make<ModelSelection | null>(null);
     const layer = ScheduledTaskService.layer.pipe(
@@ -1294,7 +1295,7 @@ it.effect("a task that follows the default runs the scheduled tasks model and ke
         Layer.mergeAll(
           Layer.mock(ServerSettings.ServerSettingsService)({
             getSettings: Ref.get(settingsRef),
-            streamChanges: Stream.fromQueue(settingsChanges),
+            streamChanges: Stream.fromPubSub(settingsChanges),
           }),
           ManagedPolicy.layerTest(),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
