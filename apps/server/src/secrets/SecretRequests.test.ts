@@ -2,6 +2,7 @@ import { ProjectId, SecretRef, ThreadId, TurnItemId } from "@t3tools/contracts/b
 import type { OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpRequestSecretInput } from "@t3tools/contracts/orchestratorMcp";
 import { SecretProviderId } from "@t3tools/contracts/secretReference";
+import { SecretRequestAnswerInput } from "@t3tools/contracts/secretRequest";
 import { SecretProviderKind } from "@t3tools/contracts/settings";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -33,6 +34,12 @@ const turnItemId = TurnItemId.make("turn-item:secret-request:1");
 const projectId = ProjectId.make("project-1");
 const decodeSecretInput = Schema.decodeUnknownEffect(OrchestratorMcpRequestSecretInput);
 const decodeSecretInputExit = Schema.decodeUnknownExit(OrchestratorMcpRequestSecretInput);
+const answerCodec = Schema.toCodecJson(SecretRequestAnswerInput);
+/** An answer as the server gets it from a card: sent and decoded by the contract. */
+const sentAnswer = (answer: SecretRequestAnswerInput["answer"]) =>
+  Schema.encodeEffect(answerCodec)({ threadId, turnItemId, answer }).pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(answerCodec)),
+  );
 
 const FAKE_KIND = SecretProviderKind.make("fake");
 const vault = SecretProviderId.make("vault");
@@ -211,6 +218,16 @@ it.effect("a saved answer becomes a one-use ref, and the thread only learns it w
       assert.isFalse(valuesOf(stored).some((value) => value.includes("ghp_secret")));
       const again = yield* service.consume({ ref, projectId }).pipe(Effect.flip);
       assert.include(again.message, "already used");
+    }),
+  ),
+);
+
+it.effect("a typed value with outer spaces is read back exactly as typed", () =>
+  withService(({ service }) =>
+    Effect.gen(function* () {
+      yield* service.answer(yield* sentAnswer({ type: "save", secret: " a b " }));
+      const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+      assert.equal(yield* service.consume({ ref, projectId }), " a b ");
     }),
   ),
 );
@@ -485,11 +502,11 @@ it.effect("a file request moves its value to an owner-only file, once", () =>
           yield* service.answer({
             threadId,
             turnItemId,
-            answer: { type: "save", secret: "cf_token'$(id)" },
+            answer: { type: "save", secret: " cf_token'$(id) " },
           });
           assert.include(dispatched[0] as object, { secretStatus: "saved", delivery: "file" });
           const file = singleFile(yield* service.saveToFile({ threadId, turnItemId }));
-          assert.equal(yield* fs.readFileString(file), "cf_token'$(id)");
+          assert.equal(yield* fs.readFileString(file), " cf_token'$(id) ");
           assert.deepEqual(valuesOf(stored), []);
           if ((yield* HostProcess.Platform) !== "win32") {
             assert.equal((yield* fs.stat(file)).mode & 0o777, 0o600);
@@ -792,12 +809,17 @@ it.effect("a pasted secret keeps its exact bytes from the tool input to the file
       value: pasted,
     });
     assert.equal(input.value, pasted);
-    const empty = decodeSecretInputExit({
-      label: "Staging password",
-      reason: "Signs in the QA account.",
-      value: "",
-    });
-    assert.isTrue(Exit.isFailure(empty));
+    for (const value of ["", "  "]) {
+      assert.isTrue(
+        Exit.isFailure(
+          decodeSecretInputExit({
+            label: "Staging password",
+            reason: "Signs in the QA account.",
+            value,
+          }),
+        ),
+      );
+    }
     for (const url of ["https://?state=x", "javascript:alert(1)"]) {
       assert.isTrue(
         Exit.isFailure(decodeSecretInputExit({ label: "Code", reason: "Sign in.", url })),

@@ -65,7 +65,7 @@ import {
   ThreadPullRequestKey,
   ThreadPullRequestLinkSource,
 } from "./threadPullRequest.ts";
-import { secretRequestPageUrl } from "./secretRequest.ts";
+import { SecretValue, secretRequestPageUrl } from "./secretRequest.ts";
 import { hasOnlyPairedSurrogates } from "./threadMetadataMcp.ts";
 import { LastThreadTitleRegeneration, ThreadTitleRegeneration } from "./threadTitle.ts";
 import {
@@ -2049,11 +2049,6 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
 export type OrchestratorMcpUpdateScheduledTaskInput =
   typeof OrchestratorMcpUpdateScheduledTaskInput.Type;
 
-// Not trimmed: whitespace in a password matters. The check stays out of the advertised schema.
-const PastedSecretValue = Schema.String.check(
-  Schema.makeFilter((value: string) => value.length > 0, { expected: "a non-empty string" }),
-);
-
 const RequestSecretFields = Schema.Array(
   Schema.Struct({
     name: TrimmedNonEmptyString.check(Schema.isPattern(/^[A-Za-z][A-Za-z0-9_]{0,31}$/)),
@@ -2101,7 +2096,7 @@ export const OrchestratorMcpRequestSecretInput = Schema.Struct({
     description:
       'Values only the user has, in one card, e.g. email + password, with delivery "file". Returns `files` by name.',
   }),
-  value: Schema.optional(PastedSecretValue).annotate({
+  value: Schema.optional(SecretValue).annotate({
     description: "Pasted in this thread; no card.",
   }),
   /** Default 10 minutes. */

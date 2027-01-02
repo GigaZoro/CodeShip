@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import { ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
+import { ThreadId, TurnItemId } from "./baseSchemas.ts";
 import { DEFAULT_SECRET_READ_HINT, SecretReference } from "./secretReference.ts";
 
 /** The http(s) page a secret card may open, or null for anything else. */
@@ -14,16 +14,30 @@ export function secretRequestPageUrl(value: string): URL | null {
   }
 }
 
+/** Room for a pasted key file; a card's value is one line. */
+export const SECRET_VALUE_MAX_LENGTH = 65_536;
+
+/**
+ * A secret's own text. Never trimmed, unlike names and labels: an outer space can be part of a
+ * password. Not in a tool's advertised schema, where the limits would only cost tokens.
+ */
+export const SecretValue = Schema.String.check(
+  Schema.makeFilter(
+    (value: string) => value.length <= SECRET_VALUE_MAX_LENGTH && value.trim().length > 0,
+    { expected: `a non-blank secret of at most ${SECRET_VALUE_MAX_LENGTH} characters` },
+  ),
+);
+
 /** Server stores the value under a one-use SecretRef; the thread learns only status. */
 export const SecretRequestAnswerInput = Schema.Struct({
   threadId: ThreadId,
   turnItemId: TurnItemId,
   answer: Schema.Union([
-    Schema.Struct({ type: Schema.Literal("save"), secret: TrimmedNonEmptyString }),
+    Schema.Struct({ type: Schema.Literal("save"), secret: SecretValue }),
     /** A request with `fields`: one value per field name. */
     Schema.Struct({
       type: Schema.Literal("save"),
-      values: Schema.Record(Schema.String, TrimmedNonEmptyString),
+      values: Schema.Record(Schema.String, SecretValue),
     }),
     Schema.Struct({ type: Schema.Literal("decline") }),
     /** Read once through a configured secret provider; only servers advertising `secretRequestReferences` accept it. */
