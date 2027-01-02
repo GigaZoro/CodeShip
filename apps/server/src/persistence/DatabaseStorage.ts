@@ -221,6 +221,7 @@ const make = Effect.gen(function* () {
         : writeFileStringAtomically({
             filePath: growthWarningPath,
             contents: encodeGrowthWarning(next),
+            replaces: "any",
           }).pipe(
             Effect.provideService(FileSystem.FileSystem, fs),
             Effect.provideService(Path.Path, path),
