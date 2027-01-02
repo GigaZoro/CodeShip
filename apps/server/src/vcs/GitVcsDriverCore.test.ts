@@ -484,7 +484,7 @@ it.effect.each([
   },
 ] as const)("when every remote call times out, $name", (testCase) =>
   Effect.gen(function* () {
-    const remoteStarts = yield* Queue.unbounded<void>();
+    const remoteLimits = yield* Queue.unbounded<Duration.Duration>();
     const spawner = ChildProcessSpawner.make((command) =>
       Effect.gen(function* () {
         if (!ChildProcess.isStandardCommand(command))
@@ -495,7 +495,12 @@ it.effect.each([
           command.options.env?.GIT_TRACE2_EVENT !== undefined ||
           command.args.some((arg) => arg === "fetch" || arg === "ls-remote");
         if (isRemote) {
-          yield* Queue.offer(remoteStarts, undefined);
+          yield* Queue.offer(
+            remoteLimits,
+            command.args.includes("fetch")
+              ? Duration.minutes(5)
+              : Duration.millis(GitVcsDriver.DEFAULT_COMMAND_TIMEOUT_MS),
+          );
           return ChildProcessSpawner.makeHandle({
             ...makeNonRepositoryHandle(),
             exitCode: Effect.never,
@@ -512,12 +517,8 @@ it.effect.each([
         return makeNonRepositoryHandle();
       }),
     );
-    // The fetch limit for every command: a jump that went on past the remote call's own limit would
-    // also time out the local read after it, which waits for real I/O.
-    const remoteLimit = Duration.minutes(5);
     const driver = yield* makeGitVcsDriverCore().pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.provideService(GitVcsDriver.DefaultCommandTimeout, remoteLimit),
     );
     const cwd = yield* makeTmpDir();
     const { logger, warnings } = collectWarnings();
@@ -531,13 +532,15 @@ it.effect.each([
       .pipe(Effect.result, Effect.provide(Logger.layer([logger])), Effect.forkChild);
     let remoteCalls = 0;
     for (;;) {
-      const started = yield* Effect.raceFirst(
-        Queue.take(remoteStarts).pipe(Effect.as(true)),
-        Fiber.await(lookup).pipe(Effect.as(false)),
+      const limit = yield* Effect.raceFirst(
+        Queue.take(remoteLimits),
+        Fiber.await(lookup).pipe(Effect.as(null)),
       );
-      if (!started) break;
+      if (limit === null) break;
       remoteCalls += 1;
-      yield* TestClock.adjust(remoteLimit);
+      // A jump past the call's own limit would also time out the local read after it, which waits
+      // for real I/O.
+      yield* TestClock.adjust(limit);
     }
     const outcome = yield* Fiber.join(lookup);
 
