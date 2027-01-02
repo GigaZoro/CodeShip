@@ -92,8 +92,8 @@ Read-Host '1Password service account token' -AsSecureString | ConvertFrom-Secure
    Moving or copying an item can change both the vault ID and the item ID.
    Match each key to its own account before changing a reference.
 3. Use the check button beside the reference, then **Refresh**. A failed
-   service-account read never opens the 1Password desktop app. Check the
-   server's CLI location, OS credential, vault permissions and field reference.
+   service-account read never opens the 1Password desktop app. The message says
+   what to do, and the server log names the source and the reason.
 
 CodeShip checks for changes hourly on eligible idle providers. Refresh after
 rotating a credential to pick it up sooner. To switch back, edit the source,

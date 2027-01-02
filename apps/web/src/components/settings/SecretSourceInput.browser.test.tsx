@@ -5,24 +5,25 @@ import {
   SecretProviderKind,
   type UnifiedSettings,
 } from "@t3tools/contracts";
+import { configuredSecretSources } from "@t3tools/client-runtime/secret-request";
 import type { ComponentProps } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { render, type Screen } from "../../../test/render";
-import { SecretSourceInput, type SecretSource, useSecretSources } from "./SecretSourceInput";
+import { SecretSourceInput, useSecretSources } from "./SecretSourceInput";
 
 const personal = SecretProviderId.make("personal");
 const work = SecretProviderId.make("work");
-const sources = [
-  {
-    id: personal,
-    kind: SecretProviderKind.make("one_password"),
-    label: "Personal",
-    auth: "desktop",
-  },
-  { id: work, kind: SecretProviderKind.make("one_password"), label: "Work", auth: "desktop" },
-] as const satisfies ReadonlyArray<SecretSource>;
+const onePassword = (label: string, config: unknown) => ({
+  kind: SecretProviderKind.make("one_password"),
+  label,
+  config,
+});
+const sources = configuredSecretSources({
+  [personal]: onePassword("Personal", { account: "personal" }),
+  [work]: onePassword("Work", { account: "work" }),
+});
 
 vi.mock(import("../../state/server"), async () => {
   const { Atom } = await import("effect/reactivity");
@@ -62,17 +63,9 @@ vi.mock(import("../../hooks/useSettings"), () => ({
     select({
       ...DEFAULT_UNIFIED_SETTINGS,
       secretProviders: {
-        [personal]: { kind: sources[0].kind, label: "Personal", config: { account: "personal" } },
-        [SecretProviderId.make("machine")]: {
-          kind: sources[1].kind,
-          label: "Machine",
-          config: { auth: "service-account" },
-        },
-        [work]: {
-          kind: sources[1].kind,
-          label: "Work",
-          config: { auth: "linux-service-account" },
-        },
+        [personal]: onePassword("Personal", { account: "personal" }),
+        [SecretProviderId.make("machine")]: onePassword("Machine", { auth: "service-account" }),
+        [work]: onePassword("Work", { auth: "linux-service-account" }),
       },
     })) as never,
 }));
@@ -234,7 +227,9 @@ describe("SecretSourceInput", () => {
         <SecretSourceInput
           aria-label="API key"
           value={{ provider: personal, reference: "op://Private/OpenAI/credential" }}
-          sources={[{ ...sources[0], auth: "linux-service-account" }]}
+          sources={configuredSecretSources({
+            [personal]: onePassword("Personal", { auth: "linux-service-account" }),
+          })}
           onCommit={() => {}}
           onSecretChange={onSecretChange}
         />,

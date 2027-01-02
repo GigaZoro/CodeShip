@@ -3,6 +3,7 @@ import type {
   ProviderInstanceConfig,
   ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
+import type { SecretReference } from "@t3tools/contracts/secretReference";
 import {
   AntigravitySettings,
   ClaudeSettings,
@@ -171,6 +172,39 @@ export function mapSettingsSecretValues(
     }
     return next;
   });
+}
+
+export interface StoredSecretReference {
+  readonly secretName: string;
+  readonly reference: SecretReference;
+  readonly providerInstanceId?: string;
+  readonly environmentVariable?: string;
+}
+
+/**
+ * Every secret reference in `settings`, with the secret name of its slot. Two variables of one
+ * provider can have the same name, and so the same slot.
+ */
+export function settingsSecretReferences(
+  settings: ServerSettings,
+): ReadonlyArray<StoredSecretReference> {
+  const references: Array<StoredSecretReference> = [];
+  mapSettingsSecretValues(settings, (value, secretName) => {
+    if (isSecretReference(value)) references.push({ secretName, reference: value });
+    return value;
+  });
+  for (const [providerInstanceId, { environment }] of Object.entries(settings.providerInstances)) {
+    for (const { name, value } of environment ?? []) {
+      if (!isSecretReference(value)) continue;
+      references.push({
+        secretName: providerEnvironmentSecretName(providerInstanceId, name),
+        reference: value,
+        providerInstanceId,
+        environmentVariable: name,
+      });
+    }
+  }
+  return references;
 }
 
 function mapSecretFieldGroups(

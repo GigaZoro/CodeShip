@@ -146,9 +146,10 @@ codeship-host-user ALL=(codeship-op) NOPASSWD: NOSETENV: NOLOG_INPUT: NOLOG_OUTP
 
 List each allowed reference as a separate exact command in the alias. Use stable
 vault, item, section, or field IDs when the names contain spaces or punctuation
-the source does not accept. Escape the colon in sudoers as shown and enter the
-ordinary `op://` reference in T3.CodeShip. Keep this grant free of shell
-wildcards, extra flags, and `SETENV`.
+the source does not accept. T3.CodeShip refuses to save a reference for this
+source that holds a space or a query such as `?attribute=otp`. Escape the colon
+in sudoers as shown and enter the ordinary `op://` reference in T3.CodeShip.
+Keep this grant free of shell wildcards, extra flags, and `SETENV`.
 
 To let a new secret in the dedicated vault work without another sudoers edit,
 sudo 1.9.10 or later can allow every field of that one vault with an anchored
