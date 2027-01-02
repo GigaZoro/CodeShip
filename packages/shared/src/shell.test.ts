@@ -2819,6 +2819,26 @@ effectIt.layer(NodeServices.layer)("findBrokenCommandSymlink", (it) => {
         ),
     );
 
+    it.effect("tells a working directory that is busy from one that is not a folder", () =>
+      Effect.gen(function* () {
+        const cause = Object.assign(new Error("EBUSY: resource busy"), { code: "EBUSY" });
+        const stat = yield* Effect.acquireRelease(
+          Effect.sync(() => vi.spyOn(NodeFS.promises, "stat")),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+        stat.mockRejectedValueOnce(cause);
+
+        const error = yield* Effect.flip(requireSpawnDirectory("busy-folder"));
+
+        expect(error.reason).toMatchObject({
+          _tag: "Busy",
+          pathOrDescriptor: "busy-folder",
+          description: "EBUSY: resource busy",
+          cause,
+        });
+      }),
+    );
+
     it.effect.skipIf(isWindowsHost)(
       "preserves ENOTDIR and ELOOP causes when opening the working directory fails",
       () =>

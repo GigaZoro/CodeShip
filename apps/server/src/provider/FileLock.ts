@@ -1,7 +1,6 @@
+import { fileSystemFailure } from "@t3tools/shared/systemErrorTag";
 import * as Effect from "effect/Effect";
 import { lock, type LockOptions } from "proper-lockfile";
-
-import { fileSystemFailure } from "./fileSystemFailure.ts";
 
 export interface FileLockOptions extends Omit<LockOptions, "onCompromised"> {
   readonly onCompromised: (error: Error) => Effect.Effect<void>;
