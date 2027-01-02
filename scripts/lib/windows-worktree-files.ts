@@ -100,7 +100,7 @@ public static class WorktreeFiles {
   const uint ShareNone = 0, ShareRead = 1, ShareReadWrite = 3, ShareDelete = 4;
   const uint OpenExisting = 3;
   const uint FileOpen = 1, FileOpenIf = 3;
-  const uint FileAttributeNormal = 0x80;
+  const uint FileAttributeNormal = 0x80, FileAttributeReadOnly = 1, WriteAttributes = 0x100;
   const uint BackupSemanticsAndOpenReparse = 0x02200000;
   const uint ObjCaseInsensitive = 0x40;
   const uint FileDirectoryFile = 0x1, FileSynchronousIoNonalert = 0x20, FileNonDirectoryFile = 0x40;
@@ -161,6 +161,15 @@ public static class WorktreeFiles {
   static extern bool GetFileInformationByHandle(SafeFileHandle h, out FileInformation info);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool SetFileInformationByHandle(SafeFileHandle h, int kind, ref uint flags, int length);
+  [StructLayout(LayoutKind.Sequential)]
+  struct BasicInformation {
+    public long Created, Accessed, Written, Changed;
+    public uint Attributes;
+  }
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetFileInformationByHandle(SafeFileHandle h, int kind, ref BasicInformation info, int length);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern SafeFileHandle ReOpenFile(SafeFileHandle original, uint access, uint share, uint flags);
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
   static extern bool GetVolumeInformationByHandleW(SafeFileHandle h, IntPtr volumeName, int volumeNameSize,
     out uint volumeSerial, out uint maxComponentLength, out uint fileSystemFlags,
@@ -1114,6 +1123,16 @@ public static class WorktreeFiles {
     }
 
     uint ReadAttributesAndTag(WorkerState worker, SafeFileHandle handle, out uint tag) {
+      // FAT can report attributes but rejects FileAttributeTagInfo. A reparse
+      // point still needs a known tag before we may treat it as a leaf.
+      if (OrdinaryTree) {
+        FileInformation info;
+        Require(GetFileInformationByHandle(handle, out info), "read-attributes", Marshal.GetLastWin32Error());
+        if ((info.Attributes & Reparse) == 0) {
+          tag = 0;
+          return info.Attributes;
+        }
+      }
       Require(GetFileInformationByHandleEx(handle, FileAttributeTagInfo, worker.Buffer, 8),
         "read-attributes", Marshal.GetLastWin32Error());
       tag = BitConverter.ToUInt32(worker.Buffer, 4);
@@ -1303,16 +1322,37 @@ public static class WorktreeFiles {
       return false;
     }
 
+    static void SetAttributes(SafeFileHandle handle, uint attributes) {
+      var info = new BasicInformation { Attributes = attributes == 0 ? FileAttributeNormal : attributes };
+      Require(SetFileInformationByHandle(handle, FileBasicInfo, ref info, Marshal.SizeOf(info)),
+        "remove-entry", Marshal.GetLastWin32Error());
+    }
+
     void DeleteHandle(WorkerState worker, SafeFileHandle handle, string relative) {
       worker.CurrentPath = relative;
       uint flags = DispositionDelete | PosixSemantics | IgnoreReadOnly;
       if (SetFileInformationByHandle(handle, FileDispositionInfoEx, ref flags, 4)) return;
       int error = Marshal.GetLastWin32Error();
-      // Older filesystems support delete-on-close on this same handle, without POSIX flags.
-      if (OrdinaryTree && (error == 1 || error == 50 || error == 87)) {
-        flags = DispositionDelete;
+      Require(OrdinaryTree && (error == 1 || error == 50 || error == 87 || error == 120),
+        "remove-entry", error);
+      flags = DispositionDelete;
+      FileInformation info;
+      Require(GetFileInformationByHandle(handle, out info), "read-attributes", Marshal.GetLastWin32Error());
+      if ((info.Attributes & FileAttributeReadOnly) == 0) {
+        Require(SetFileInformationByHandle(handle, FileDispositionInfo, ref flags, 4),
+          "remove-entry", Marshal.GetLastWin32Error());
+        return;
+      }
+      // Plain delete lacks IgnoreReadOnly. Only change an unshared entry, and
+      // obtain attribute access to the pinned file without resolving its path again.
+      Require(info.Links == 1, "remove-entry", 5);
+      using (var writable = ReOpenFile(handle, WriteAttributes, ShareReadWrite | ShareDelete,
+        BackupSemanticsAndOpenReparse)) {
+        Require(!writable.IsInvalid, "remove-entry", Marshal.GetLastWin32Error());
+        SetAttributes(writable, info.Attributes & ~FileAttributeReadOnly);
         if (SetFileInformationByHandle(handle, FileDispositionInfo, ref flags, 4)) return;
         error = Marshal.GetLastWin32Error();
+        SetAttributes(writable, info.Attributes);
       }
       Require(false, "remove-entry", error);
     }

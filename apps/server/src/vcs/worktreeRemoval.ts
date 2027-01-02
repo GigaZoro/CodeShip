@@ -622,6 +622,7 @@ const removalIntent = Schema.Struct({
   cwd: Schema.String,
   worktreePath: Schema.String,
   adminDir: Schema.String,
+  adminIdentity: Schema.String,
   registration: Schema.String,
   backlink: Schema.String,
   lock: Schema.String,
@@ -639,8 +640,21 @@ const writeSynced = (file: string, contents: Uint8Array, flag: "wx" | "w") =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const handle = yield* fs.open(file, { flag });
-      yield* handle.writeAll(contents);
-      yield* handle.sync;
+      const write = handle.writeAll(contents).pipe(Effect.andThen(handle.sync));
+      if (flag !== "wx") return yield* write;
+      yield* write.pipe(
+        Effect.onError(() =>
+          Effect.gen(function* () {
+            // Compare while the descriptor is live. A replacement at this name
+            // belongs to someone else even if our write or sync failed.
+            const opened = yield* handle.stat;
+            const current = yield* fs.lstat(file);
+            const ino = Option.getOrUndefined(opened.ino);
+            if (ino && current.dev === opened.dev && Option.getOrUndefined(current.ino) === ino)
+              yield* fs.remove(file);
+          }).pipe(Effect.ignore({ log: true })),
+        ),
+      );
     }),
   );
 
@@ -957,18 +971,15 @@ export const resumeOrdinaryRemovals = Effect.fn("WorktreeRemoval.resumeOrdinary"
         )
           return yield* changedRemoval(intent);
         const exists = yield* directoryEntryExists(worktreePath);
-        if (exists && (yield* checkoutDirectoryIdentity(worktreePath)) === directory) {
-          if (
-            (yield* directoryEntryExists(stage)) ||
-            (yield* gitFileIdentity(NodePath.join(worktreePath, ".git"))) !== intent.pointer
-          )
-            return yield* changedRemoval(intent);
-          yield* verifyRegistration(intent);
-          yield* removalLock(intent).release;
-          yield* fs.remove(record);
-          return;
-        }
-        if (!(yield* directoryEntryExists(stage)) && !(yield* directoryEntryExists(adminDir))) {
+        const staged = yield* directoryEntryExists(stage);
+        // After Git unregisters, a new checkout can reuse both names before
+        // the next sweep. The completed record only owns the old registration.
+        if (
+          !staged &&
+          (!(yield* directoryEntryExists(adminDir)) ||
+            (record.endsWith(".complete") &&
+              (yield* checkoutDirectoryIdentity(adminDir)) !== intent.adminIdentity))
+        ) {
           yield* fs.remove(record);
           if (exists)
             held.push({
@@ -976,6 +987,17 @@ export const resumeOrdinaryRemovals = Effect.fn("WorktreeRemoval.resumeOrdinary"
               cwd,
               reason: "Interrupted removal left a replacement checkout intact",
             });
+          return;
+        }
+        if (exists && (yield* checkoutDirectoryIdentity(worktreePath)) === directory) {
+          if (
+            staged ||
+            (yield* gitFileIdentity(NodePath.join(worktreePath, ".git"))) !== intent.pointer
+          )
+            return yield* changedRemoval(intent);
+          yield* verifyRegistration(intent);
+          yield* removalLock(intent).release;
+          yield* fs.remove(record);
           return;
         }
         const common = gitOutputLine((yield* git(["rev-parse", "--git-common-dir"])).stdout);
@@ -1290,6 +1312,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       worktreePath,
       adminDir,
       directory,
+      adminIdentity: yield* checkoutDirectoryIdentity(adminDir).pipe(Effect.mapError(inspectError)),
       registration: yield* registrationStamp(adminDir).pipe(Effect.mapError(inspectError)),
       backlink: yield* gitFileIdentity(NodePath.join(adminDir, "gitdir")).pipe(
         Effect.mapError(inspectError),
