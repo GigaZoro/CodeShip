@@ -6,8 +6,8 @@ import {
   SETUP_STEP_LIMIT_MS,
   SETUP_TOTAL_LIMIT_MS,
   setupCheck,
+  setupOptionalDeadline,
   setupOptionalLimit,
-  setupOptionalRemainingMs,
   setupStep,
   setupTotalLimit,
   setupTotalRemainingMs,
@@ -128,8 +128,13 @@ it("bounds remaining setup work within the total setup time limit", async () => 
   expect(over.reason).toMatchObject({ name: "TimeoutError" });
   expect(setupTotalRemainingMs(SETUP_TOTAL_LIMIT_MS - 20)).toBe(20);
   expect(setupTotalRemainingMs(SETUP_TOTAL_LIMIT_MS)).toBe(0);
-  expect(setupOptionalRemainingMs(SETUP_TOTAL_LIMIT_MS - SETUP_OPTIONAL_RESERVE_MS - 20)).toBe(20);
-  expect(setupOptionalRemainingMs(SETUP_TOTAL_LIMIT_MS)).toBe(0);
+  const optional = setupOptionalDeadline(60_000);
+  expect(optional.deadlineMs).toBe(60_000 + SETUP_STEP_LIMIT_MS);
+  expect(optional.remainingMs(60_000 + SETUP_STEP_LIMIT_MS - 1_000)).toBe(1_000);
+  expect(optional.remainingMs(60_000 + SETUP_STEP_LIMIT_MS)).toBe(0);
+  const lateOptional = setupOptionalDeadline(SETUP_TOTAL_LIMIT_MS - SETUP_OPTIONAL_RESERVE_MS - 20);
+  expect(lateOptional.remainingMs(SETUP_TOTAL_LIMIT_MS - SETUP_OPTIONAL_RESERVE_MS - 20)).toBe(20);
+  expect(setupOptionalDeadline(SETUP_TOTAL_LIMIT_MS).remainingMs(SETUP_TOTAL_LIMIT_MS)).toBe(0);
 });
 
 it("reads a check that failed on its own as changed files", async () => {

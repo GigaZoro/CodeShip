@@ -48,24 +48,42 @@ export const cancelSetupSteps = (reason: string) => cancelled.abort(new Error(re
 /** Aborts when the setup is cancelled. */
 export const setupCancelSignal: AbortSignal = cancelled.signal;
 
-/** Milliseconds left for optional setup steps (proof or store check), or 0 once reached. */
-export const setupOptionalRemainingMs = (elapsedMs = performance.now()) => {
+const setupOptionalBudgetMs = (elapsedMs = performance.now()) => {
   const left = SETUP_TOTAL_LIMIT_MS - SETUP_OPTIONAL_RESERVE_MS - elapsedMs;
   return left > 0 ? Math.ceil(Math.min(SETUP_STEP_LIMIT_MS, left)) : 0;
 };
 
 /**
  * Bounds work that a worktree can do without, its proof or the store check: one step at most, and never
+ * so long that the setup reaches its total limit. Captures the absolute deadline so later sub-steps
+ * (such as file-holder diagnostics before a retry) compute remaining time against the same signal.
+ */
+export const setupOptionalDeadline = (elapsedMs = performance.now()) => {
+  const left = setupOptionalBudgetMs(elapsedMs);
+  const deadlineMs = elapsedMs + left;
+  const signal =
+    left > 0
+      ? AbortSignal.timeout(left)
+      : AbortSignal.abort(
+          new DOMException("The setup has no time left for this optional step.", "TimeoutError"),
+        );
+  return {
+    signal,
+    deadlineMs,
+    remainingMs: (nowMs = performance.now()) => {
+      if (signal.aborted) return 0;
+      const remaining = deadlineMs - nowMs;
+      return remaining > 0 ? Math.ceil(remaining) : 0;
+    },
+  };
+};
+
+/**
+ * Bounds work that a worktree can do without, its proof or the store check: one step at most, and never
  * so long that the setup reaches its total limit. The time counts from the start of its own process.
  */
-export const setupOptionalLimit = (elapsedMs = performance.now()) => {
-  const left = setupOptionalRemainingMs(elapsedMs);
-  return left > 0
-    ? AbortSignal.timeout(left)
-    : AbortSignal.abort(
-        new DOMException("The setup has no time left for this optional step.", "TimeoutError"),
-      );
-};
+export const setupOptionalLimit = (elapsedMs = performance.now()) =>
+  setupOptionalDeadline(elapsedMs).signal;
 
 /** Milliseconds left inside CodeShip's total setup time limit, or 0 once reached. */
 export const setupTotalRemainingMs = (elapsedMs = performance.now()) => {

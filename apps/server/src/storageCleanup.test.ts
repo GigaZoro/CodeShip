@@ -4345,10 +4345,15 @@ describe("Windows worktree setup reruns", () => {
       | undefined;
     readonly clockOffsetMinutes?: number | undefined;
     readonly fixedRemainingMs?: number | undefined;
+    readonly initialClockMs?: number | undefined;
+    readonly optionalTimeoutMs?: number | undefined;
+    readonly lateSealAdvanceMs?: number | undefined;
+    readonly advanceOnInPlaceInspectMs?: number | undefined;
     readonly stallHolder?: boolean | undefined;
     readonly firstSpawnError?: "sync" | "async" | undefined;
     readonly descendantHoldPipe?: string | undefined;
     readonly triggerDeadlineOnDescendant?: boolean | undefined;
+    readonly failTreeStop?: "attempt-1" | "attempt-2" | undefined;
   }
 
   const createSetupRerunFixture = (options: SetupRerunFixtureOptions = {}) =>
@@ -4388,6 +4393,7 @@ describe("Windows worktree setup reruns", () => {
       const sealLog = NodePath.join(binDir, "seal.log");
       const cleanupLog = NodePath.join(binDir, "cleanup.log");
       const attemptFile = NodePath.join(binDir, "attempts.txt");
+      const readySocket = NodePath.join(binDir, "ready.sock");
       yield* fs.writeFileString(
         NodePath.join(binDir, "install.mjs"),
         String.raw`import * as childProcess from "node:child_process";
@@ -4422,7 +4428,12 @@ if (attempt === 2 && process.env.T3_TEST_DESCENDANT_HOLD_PIPE) {
     'process.on("SIGTERM", () => {});',
     'const pipe = net.connect(process.env.T3_TEST_DESCENDANT_HOLD_PIPE, () => {',
     '  pipe.write(String(process.pid));',
-    '  process.stdout.write("descendant-ready:" + process.pid + "\\n");',
+    '  if (process.env.T3_TEST_DESCENDANT_READY_PIPE) {',
+    '    const ready = net.connect(process.env.T3_TEST_DESCENDANT_READY_PIPE, () => {',
+    '      ready.write("descendant-ready\\n");',
+    '    });',
+    '    ready.on("error", () => {});',
+    '  }',
     '});',
     'pipe.on("error", () => {});',
     'pipe.on("close", () => process.exit(1));',
@@ -4506,18 +4517,57 @@ fs.writeFileSync(
       if (options.fixedRemainingMs !== undefined) {
         preludeParts.push(`performance.now = () => 30 * 60_000 - ${options.fixedRemainingMs};`);
       }
+      if (options.initialClockMs !== undefined) {
+        preludeParts.push(`
+let _simClockMs = ${options.initialClockMs};
+performance.now = () => _simClockMs;
+globalThis.__t3AdvanceClock = (deltaMs) => { _simClockMs += deltaMs; };
+`);
+      }
+      if (options.optionalTimeoutMs !== undefined) {
+        preludeParts.push(`
+const _realOptionalTimeout = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = (ms) =>
+  ms === 10 * 60_000 ? _realOptionalTimeout(${options.optionalTimeoutMs}) : _realOptionalTimeout(ms);
+`);
+      }
       if (options.triggerDeadlineOnDescendant && options.fixedRemainingMs !== undefined) {
         preludeParts.push(`
+const _readyNet = process.getBuiltinModule("node:net");
 const _realTimeout = AbortSignal.timeout.bind(AbortSignal);
 let _retryDeadlineController = null;
-let _descendantPid = null;
+let _descendantReady = false;
+let _descendantSocketClosed = false;
 let _attempt2StdoutClosed = false;
 let _attempt2Closed = false;
 const _maybeTriggerDeadline = () => {
-  if (_retryDeadlineController && _descendantPid !== null) {
+  if (_retryDeadlineController && _descendantReady) {
     _retryDeadlineController.abort(new DOMException("The setup has no time left.", "TimeoutError"));
   }
 };
+const _readyServer = _readyNet.createServer((socket) => {
+  let lineBuffer = "";
+  socket.setEncoding("utf8");
+  socket.on("data", (chunk) => {
+    lineBuffer += chunk;
+    const parts = lineBuffer.split("\\n");
+    lineBuffer = parts.pop() ?? "";
+    for (const line of parts) {
+      if (line.replace(/\\r$/, "") === "descendant-ready") {
+        _descendantReady = true;
+        _maybeTriggerDeadline();
+      }
+    }
+  });
+  socket.once("close", () => {
+    _descendantSocketClosed = true;
+  });
+});
+await new Promise((resolve, reject) => {
+  _readyServer.once("error", reject);
+  _readyServer.listen(process.env.T3_TEST_DESCENDANT_READY_PIPE, resolve);
+});
+_readyServer.unref();
 AbortSignal.timeout = (ms) => {
   if (ms === ${options.fixedRemainingMs}) {
     _retryDeadlineController = new AbortController();
@@ -4552,7 +4602,11 @@ _mod.registerHooks({
           "export class WindowsWorktreeInspectionError extends Error {",
           "  constructor(check) { super(check); this.check = check; }",
           "}",
-          "export const checkWindowsWorktreeFiles = async () => {};",
+          "export const checkWindowsWorktreeFiles = async (_root, opts) => {",
+          "  if (process.env.T3_TEST_ADVANCE_INPLACE_INSPECT_MS && opts?.modules && typeof globalThis.__t3AdvanceClock === 'function') {",
+          "    globalThis.__t3AdvanceClock(Number(process.env.T3_TEST_ADVANCE_INPLACE_INSPECT_MS));",
+          "  }",
+          "};",
           "export const removeWindowsDependencyStage = async (stage) => {",
           "  if (process.env.T3_TEST_CLEANUP_LOG && typeof globalThis.__t3RecordCleanup === 'function') {",
           "    globalThis.__t3RecordCleanup();",
@@ -4565,17 +4619,12 @@ _mod.registerHooks({
     return nextLoad(url, context);
   },
 });
-if (typeof _descendantPid !== "undefined") {
+if (typeof _readyServer !== "undefined") {
   globalThis.__t3RecordCleanup = () => {
-    let descendantDead = false;
-    try {
-      process.kill(_descendantPid, 0);
-    } catch (error) {
-      descendantDead = Boolean(error && error.code === "ESRCH");
-    }
+    _readyServer.close();
     _fs.appendFileSync(
       process.env.T3_TEST_CLEANUP_LOG,
-      (_attempt2StdoutClosed && _attempt2Closed && descendantDead ? "drained" : "open") + "\n",
+      (_attempt2StdoutClosed && _attempt2Closed && _descendantSocketClosed ? "drained" : "open") + "\n",
     );
   };
 }
@@ -4605,14 +4654,7 @@ _cp.spawn = function (command, args, opts) {
   if (_isInstallSpawn(command, args)) {
     _vpSpawnCount++;
     const child = _realSpawn.call(this, command, args, opts);
-    if (_vpSpawnCount === 2 && typeof _maybeTriggerDeadline === "function") {
-      child.stdout?.on("data", (chunk) => {
-        const match = /descendant-ready:(\d+)/.exec(chunk.toString("utf8"));
-        if (match) {
-          _descendantPid = Number(match[1]);
-          _maybeTriggerDeadline();
-        }
-      });
+    if (_vpSpawnCount === 2 && typeof _readyServer !== "undefined") {
       child.stdout?.once("end", () => {
         _attempt2StdoutClosed = true;
       });
@@ -4678,6 +4720,38 @@ _cp.spawn = function (command, args, opts) {
   return _realSpawn.call(this, command, args, opts);
 };
 _mod.syncBuiltinESMExports();
+if (process.env.T3_TEST_FAIL_TREE_STOP) {
+  const _ptRequire = _mod.createRequire(import.meta.url);
+  const _ptMod = _ptRequire("./.github/scripts/process-tree.cjs");
+  const _realSpawnTree = _ptMod.spawnTree;
+  let _treeAttempt = 0;
+  _ptMod.spawnTree = function (command, args, opts) {
+    _treeAttempt++;
+    const tree = _realSpawnTree.call(this, command, args, opts);
+    const shouldFail =
+      (process.env.T3_TEST_FAIL_TREE_STOP === "attempt-1" && _treeAttempt === 1) ||
+      (process.env.T3_TEST_FAIL_TREE_STOP === "attempt-2" && _treeAttempt === 2);
+    if (!shouldFail) return tree;
+    let rejectDone;
+    const done = new Promise((resolve, reject) => {
+      rejectDone = reject;
+      tree.done.then(resolve, reject);
+    });
+    tree.done.catch(() => {});
+    return {
+      child: tree.child,
+      group: tree.group,
+      done,
+      stop: () => {
+        rejectDone(
+          new Error(
+            "could not stop the processes of " + tree.child.pid + ": powershell.exe unavailable",
+          ),
+        );
+      },
+    };
+  };
+}
 `);
       }
       if (sealErrors.length > 0 || sealWorktreeErrors.length > 0 || options.hangHolderPipe) {
@@ -4705,6 +4779,13 @@ _wt.Worker = function WrappedWorker(filename, workerOptions) {
         ? _sealWorktreeErrors[_worktreeSealIndex++]
         : undefined;
     if (injected) {
+      if (
+        process.env.T3_TEST_LATE_SEAL_ADVANCE_MS &&
+        ((isStage && _stageSealIndex === 1) || (!isStage && _worktreeSealIndex === 1)) &&
+        typeof globalThis.__t3AdvanceClock === "function"
+      ) {
+        globalThis.__t3AdvanceClock(Number(process.env.T3_TEST_LATE_SEAL_ADVANCE_MS));
+      }
       const fake = new _wtEvents.EventEmitter();
       fake.terminate = async () => 0;
       setImmediate(() => {
@@ -4747,6 +4828,14 @@ _wtMod.syncBuiltinESMExports();
         T3_TEST_STALL_HOLDER: options.stallHolder ? "1" : "",
         T3_TEST_FIRST_SPAWN_ERROR: options.firstSpawnError ?? "",
         T3_TEST_DESCENDANT_HOLD_PIPE: options.descendantHoldPipe ?? "",
+        T3_TEST_DESCENDANT_READY_PIPE: options.triggerDeadlineOnDescendant ? readySocket : "",
+        T3_TEST_FAIL_TREE_STOP: options.failTreeStop ?? "",
+        T3_TEST_LATE_SEAL_ADVANCE_MS:
+          options.lateSealAdvanceMs !== undefined ? String(options.lateSealAdvanceMs) : "",
+        T3_TEST_ADVANCE_INPLACE_INSPECT_MS:
+          options.advanceOnInPlaceInspectMs !== undefined
+            ? String(options.advanceOnInPlaceInspectMs)
+            : "",
         T3CODE_PROJECT_ROOT: repo,
         PATH: binDir + NodePath.delimiter + hostPath,
       };
@@ -4761,6 +4850,8 @@ _wtMod.syncBuiltinESMExports();
       const done = NodePath.join(worktree, ".t3/setup-done");
       const failed = NodePath.join(worktree, ".t3/setup-failed");
       const inPlaceMarker = NodePath.join(worktree, ".t3/setup-install-in-place");
+      const stageDir = NodePath.join(worktree, ".t3/setup-stage");
+      const stageReceipt = NodePath.join(worktree, ".t3/setup-stage-cleanup");
       const proof = (yield* command(worktree, [
         "rev-parse",
         "--path-format=absolute",
@@ -4794,6 +4885,8 @@ _wtMod.syncBuiltinESMExports();
         done,
         failed,
         inPlaceMarker,
+        stageDir,
+        stageReceipt,
         proof,
         runSetup,
       };
@@ -5195,6 +5288,139 @@ _wtMod.syncBuiltinESMExports();
               expect(yield* f.fs.exists(f.done)).toBe(false);
               expect(yield* f.fs.readFileString(f.failed)).toContain("reached its time limit");
               expect((yield* f.fs.readFileString(f.cleanupLog)).trim()).toBe("drained");
+            }),
+          ),
+      );
+
+      it.live.each(["private-copy", "in-place"] as const)(
+        "preserves ownership when tree termination fails on retry deadline during %s install",
+        (mode) =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              const descendantPipe = yield* processPipe;
+              const f = yield* createSetupRerunFixture({
+                dirtyPnpmfile: mode === "in-place",
+                failAttempts: 1,
+                firstError: "first transient failure",
+                fixedRemainingMs: 1_234,
+                descendantHoldPipe: descendantPipe.path,
+                triggerDeadlineOnDescendant: true,
+                failTreeStop: "attempt-2",
+              });
+              const result = yield* f.runSetup();
+              yield* descendantPipe.ended;
+              expect(result.success, result.output).toBe(false);
+              const expectedEntry = mode === "in-place" ? "install\n" : "stage\n";
+              expect(yield* f.fs.readFileString(f.installLog)).toBe(expectedEntry.repeat(2));
+              expect(yield* f.fs.exists(f.done)).toBe(false);
+              const failedText = yield* f.fs.readFileString(f.failed);
+              expect(failedText).toContain("reached its time limit");
+              expect(failedText).toContain("could not confirm");
+              if (mode === "in-place") {
+                expect(yield* f.fs.exists(f.inPlaceMarker)).toBe(true);
+              } else {
+                expect(yield* f.fs.exists(f.stageDir)).toBe(true);
+                expect((yield* f.fs.readFileString(f.stageReceipt)).startsWith("keep ")).toBe(true);
+                expect(yield* f.fs.exists(f.cleanupLog)).toBe(false);
+              }
+            }),
+          ),
+      );
+
+      it.live.each(["private-copy", "in-place"] as const)(
+        "preserves ownership when tree termination fails on cancellation during %s install",
+        (mode) =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              const gate = yield* processPipe;
+              const f = yield* createSetupRerunFixture({
+                dirtyPnpmfile: mode === "in-place",
+                hangInstallPipe: gate.path,
+                failTreeStop: "attempt-1",
+              });
+              const running = yield* Effect.acquireRelease(
+                Effect.sync(() =>
+                  NodeChildProcess.spawn(process.execPath, f.nodeArgs, {
+                    cwd: f.worktree,
+                    detached: true,
+                    env: f.env,
+                    stdio: ["ignore", "pipe", "pipe"],
+                  }),
+                ),
+                (child) => Effect.sync(() => ownProcessGroup(child, undefined).signal("SIGKILL")),
+              );
+              let output = "";
+              const read = (chunk: Buffer) => (output += chunk.toString("utf8"));
+              running.stdout.on("data", read);
+              running.stderr.on("data", read);
+              const closed = new Promise<number | null>((resolve, reject) => {
+                running.once("error", reject);
+                running.once("close", resolve);
+              });
+              yield* Effect.raceFirst(
+                gate.started,
+                Effect.promise(() => closed).pipe(
+                  Effect.flatMap((code) =>
+                    Effect.die(
+                      new Error(
+                        `Setup exited (${code}) before reaching ${mode} install:\n${output}`,
+                      ),
+                    ),
+                  ),
+                ),
+              );
+              ownProcessGroup(running, undefined).signal("SIGTERM");
+              const code = yield* Effect.promise(() => closed);
+              yield* gate.ended;
+              expect(code, output).not.toBe(0);
+              expect(output).toContain("Cancelled by SIGTERM");
+              expect(output).toContain("could not confirm");
+              expect(yield* f.fs.exists(f.done)).toBe(false);
+              expect(yield* f.fs.readFileString(f.installLog)).toBe(
+                mode === "in-place" ? "install\n" : "stage\n",
+              );
+              if (mode === "in-place") {
+                expect(yield* f.fs.exists(f.inPlaceMarker)).toBe(true);
+              } else {
+                expect(yield* f.fs.exists(f.stageDir)).toBe(true);
+                expect((yield* f.fs.readFileString(f.stageReceipt)).startsWith("keep ")).toBe(true);
+              }
+            }),
+          ),
+      );
+
+      it.live.each(["private-copy", "in-place"] as const)(
+        "measures sealing diagnostics against the existing optional step deadline during %s sealing",
+        (mode) =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              const busyFile =
+                mode === "in-place"
+                  ? String.raw`C:\worktree\node_modules\late-busy.js`
+                  : String.raw`C:\worktree\.t3\setup-stage\payload\node_modules\late-busy.js`;
+              const errors = [
+                {
+                  code: "EBUSY",
+                  path: busyFile,
+                  message: `EBUSY: resource busy or locked, open '${busyFile}'`,
+                },
+              ];
+              const f = yield* createSetupRerunFixture({
+                dirtyPnpmfile: mode === "in-place",
+                ...(mode === "in-place"
+                  ? { sealWorktreeErrors: errors, advanceOnInPlaceInspectMs: 599_000 }
+                  : { sealStageErrors: errors, lateSealAdvanceMs: 599_000 }),
+                initialClockMs: 60_000,
+                optionalTimeoutMs: 3_000,
+                stallHolder: true,
+              });
+              const result = yield* f.runSetup();
+              expect(result.success, result.output).toBe(true);
+              const expectedSealKind = mode === "in-place" ? "worktree" : "stage";
+              expect(yield* f.fs.readFileString(f.sealLog)).toBe(`${expectedSealKind}\n`.repeat(2));
+              expect(yield* f.fs.exists(f.holderLog)).toBe(false);
+              expect(yield* f.fs.exists(f.done)).toBe(true);
+              expect(yield* f.fs.exists(f.proof)).toBe(true);
             }),
           ),
       );

@@ -16,8 +16,7 @@ import {
 } from "./windows-worktree-files.ts";
 import {
   setupCancelSignal,
-  setupOptionalLimit,
-  setupOptionalRemainingMs,
+  setupOptionalDeadline,
   setupStep,
   setupStepSignal,
 } from "./worktree-setup-progress.ts";
@@ -244,6 +243,14 @@ export const windowsInstallTargetsSafe = async (cwd: string, verified: ReadonlyS
 };
 
 // @effect-diagnostics-next-line extendsNativeError:off -- Setup runs before workspace dependencies are installed.
+export class InstallerTerminationError extends Error {
+  constructor(message: string, cause: unknown) {
+    super(message, { cause });
+    this.name = "InstallerTerminationError";
+  }
+}
+
+// @effect-diagnostics-next-line extendsNativeError:off -- Setup runs before workspace dependencies are installed.
 export class SealRetryExhaustedError extends Error {
   constructor(cause: unknown) {
     super(cause instanceof Error ? cause.message : String(cause), { cause });
@@ -263,6 +270,7 @@ const sealWithWindowsBusyRetry = async (
   root: string,
   modules: readonly string[],
   signal: AbortSignal,
+  remainingMs: () => number,
   stagingPath?: string,
 ) => {
   try {
@@ -273,7 +281,7 @@ const sealWithWindowsBusyRetry = async (
     if (setupCancelSignal.aborted) throw setupCancelSignal.reason;
     process.stderr.write(`Dependencies could not be sealed (${error.message}).\n`);
     const retrySignal = AbortSignal.any([setupCancelSignal, signal]);
-    const diagnosticTimeoutMs = windowsHolderLookupBudgetMs(setupOptionalRemainingMs());
+    const diagnosticTimeoutMs = windowsHolderLookupBudgetMs(remainingMs());
     const paths = busyFileErrorPaths(error);
     if (paths.length > 0 && diagnosticTimeoutMs > 0) {
       await logWindowsFileHolders(paths, { signal: retrySignal, timeoutMs: diagnosticTimeoutMs });
@@ -305,9 +313,9 @@ export const inspectWindowsInPlaceModules = async (cwd: string) => {
   setupStep("Checking the installed dependencies");
   // The in-place install already published these files and only their proof makes them releasable,
   // so a cancelled setup still finishes this check.
-  const signal = setupOptionalLimit();
-  await checkWindowsWorktreeFiles(cwd, { modules, targets: modules, signal });
-  return sealWithWindowsBusyRetry(cwd, modules, signal);
+  const optional = setupOptionalDeadline();
+  await checkWindowsWorktreeFiles(cwd, { modules, targets: modules, signal: optional.signal });
+  return sealWithWindowsBusyRetry(cwd, modules, optional.signal, optional.remainingMs);
 };
 
 const canRunPreparePrivately = async (cwd: string, manifests: readonly string[]) => {
@@ -500,7 +508,7 @@ export const installWorktreeDependencies = async (
   staging: string,
   owner: string,
   install: (cwd: string) => Promise<void>,
-  deferCleanup?: (stage: { ino: bigint; birthtimeNs: bigint }) => void,
+  deferCleanup?: (stage: { ino: bigint; birthtimeNs: bigint }, action?: "keep" | "remove") => void,
 ) => {
   if (
     !cleanSetupInputs(setupStatus(worktree)) ||
@@ -525,6 +533,7 @@ export const installWorktreeDependencies = async (
   // A dead setup leaves at most one private copy, inside its worktree. It may still have an installer.
   await NodeFSP.mkdir(staging, { mode: 0o700 });
   const stage = windowsSetupHost ? await NodeFSP.lstat(staging, { bigint: true }) : undefined;
+  let keepStage = false;
   try {
     const cwd = NodePath.join(staging, "repo");
     setupStep("Copying the checkout for a private install");
@@ -594,12 +603,14 @@ export const installWorktreeDependencies = async (
     // Running out of time says nothing against the install, and on Windows every link in it was just
     // resolved and moved. It is published without a proof, which only keeps the checkout from release.
     // Elsewhere the seal is the only check of the links, so it keeps its full step.
-    const limit = windowsSetupHost ? setupOptionalLimit() : setupStepSignal();
+    const optional = windowsSetupHost ? setupOptionalDeadline() : undefined;
+    const limit = optional ? optional.signal : setupStepSignal();
     let outOfTime = false;
     const seal = await sealWithWindowsBusyRetry(
       payload,
       modules,
       AbortSignal.any([setupCancelSignal, limit]),
+      optional ? optional.remainingMs : () => 0,
       staging,
     ).catch((error) => {
       if (error instanceof SealRetryExhaustedError) throw error;
@@ -624,10 +635,15 @@ export const installWorktreeDependencies = async (
       await NodeFSP.rename(NodePath.join(payload, name), NodePath.join(worktree, name));
     }
     return { seal };
+  } catch (error) {
+    if (error instanceof InstallerTerminationError) keepStage = true;
+    throw error;
   } finally {
     // The setup owner defers Windows cleanup so a lock cannot mask the install result.
-    if (stage && deferCleanup) deferCleanup(stage);
-    else if (stage) {
+    if (stage && deferCleanup) deferCleanup(stage, keepStage ? "keep" : "remove");
+    else if (keepStage) {
+      // Preserve the stage while an installer process could not be confirmed stopped.
+    } else if (stage) {
       await removeWindowsDependencyStage(staging, stage.ino, undefined, {
         expectedVolumeSerial: stage.dev,
       });

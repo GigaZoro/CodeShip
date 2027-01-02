@@ -14,6 +14,7 @@ import {
 } from "../packages/shared/src/processStartTime.ts";
 import {
   hasSetupEntry,
+  InstallerTerminationError,
   installWorktreeDependencies,
   inspectWindowsInPlaceModules,
   SealRetryExhaustedError,
@@ -324,30 +325,54 @@ const installOnce = async (
       output = (output + chunk).slice(-8_000);
     });
   }
-  const onDeadline = () => tree.stop();
-  stopActiveInstall = tree.stop;
+  let stopRequested = false;
+  let stopError: unknown;
+  let closed = false;
+  tree.child.once("close", () => {
+    closed = true;
+  });
+  const requestStop = () => {
+    if (stopRequested) return;
+    stopRequested = true;
+    try {
+      tree.stop();
+    } catch (error) {
+      stopError = error;
+    }
+  };
+  const onDeadline = () => requestStop();
+  stopActiveInstall = requestStop;
   deadline?.addEventListener("abort", onDeadline, { once: true });
-  if (cancelSignal || deadline?.aborted) tree.stop();
+  if (cancelSignal || deadline?.aborted) requestStop();
+  let result: Awaited<typeof tree.done>;
   try {
-    const result = await tree.done;
-    await requireActive();
-    if (deadline?.aborted) {
-      throw new Error("The setup reached its time limit while retrying the dependency install.");
-    }
-    if (result.code !== 0) {
-      const detail =
-        output.trimEnd().split("\n").slice(-30).join("\n") ||
-        (result.signal
-          ? `Dependency install ended by signal ${result.signal}.`
-          : `Dependency install exited with code ${result.code ?? "unknown"}.`);
-      return {
-        error: new Error(detail),
-        output,
-      };
-    }
-    return undefined;
+    result = await tree.done;
   } catch (error) {
-    await requireActive();
+    // Allow any pending process signal to be delivered before classifying the tree.done rejection.
+    await NodeTimersPromises.setImmediate();
+    await NodeTimersPromises.setImmediate();
+    const terminationUnconfirmed =
+      tree.child.pid !== undefined && (stopRequested || stopError !== undefined || !closed);
+    if (terminationUnconfirmed) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (cancelSignal) {
+        throw new InstallerTerminationError(
+          `Cancelled by ${cancelSignal}, but could not confirm the dependency installer stopped: ${detail}`,
+          error,
+        );
+      }
+      if (deadline?.aborted) {
+        throw new InstallerTerminationError(
+          `The setup reached its time limit while retrying the dependency install, and could not confirm the installer stopped: ${detail}`,
+          error,
+        );
+      }
+      throw new InstallerTerminationError(
+        `Could not confirm the dependency installer stopped: ${detail}`,
+        error,
+      );
+    }
+    if (cancelSignal) throw new Error(`Cancelled by ${cancelSignal}.`, { cause: error });
     if (deadline?.aborted) {
       throw new Error("The setup reached its time limit while retrying the dependency install.", {
         cause: error,
@@ -361,6 +386,29 @@ const installOnce = async (
     deadline?.removeEventListener("abort", onDeadline);
     stopActiveInstall = undefined;
   }
+  if (stopError !== undefined && tree.child.pid !== undefined) {
+    const detail = stopError instanceof Error ? stopError.message : String(stopError);
+    throw new InstallerTerminationError(
+      `Could not confirm the dependency installer stopped: ${detail}`,
+      stopError,
+    );
+  }
+  await requireActive();
+  if (deadline?.aborted) {
+    throw new Error("The setup reached its time limit while retrying the dependency install.");
+  }
+  if (result.code !== 0) {
+    const detail =
+      output.trimEnd().split("\n").slice(-30).join("\n") ||
+      (result.signal
+        ? `Dependency install ended by signal ${result.signal}.`
+        : `Dependency install exited with code ${result.code ?? "unknown"}.`);
+    return {
+      error: new Error(detail),
+      output,
+    };
+  }
+  return undefined;
 };
 
 const install = async (cwd: string) => {
@@ -397,11 +445,17 @@ const installInPlace = async (verified: ReadonlySet<string>) => {
   if (isWindows && !(await windowsInstallTargetsSafe(worktree, verified)))
     throw new Error("Existing dependency files could not be verified. Keeping them in place.");
   await NodeFSP.writeFile(inPlaceMarker, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
+  let keepInPlaceMarker = false;
   try {
     setupStep("Installing dependencies in place");
     await install(worktree);
+  } catch (error) {
+    if (error instanceof InstallerTerminationError) keepInPlaceMarker = true;
+    throw error;
   } finally {
-    if (readMarker(inPlaceMarker, 32) === `${process.pid}\n`) await NodeFSP.unlink(inPlaceMarker);
+    if (!keepInPlaceMarker && readMarker(inPlaceMarker, 32) === `${process.pid}\n`) {
+      await NodeFSP.unlink(inPlaceMarker);
+    }
   }
 };
 
@@ -544,10 +598,10 @@ const setup = async () => {
   const ownClaim = isWindows ? NodeFS.lstatSync(claim, { bigint: true }) : undefined;
   let running = false;
   let deferredStage: StageIdentity | undefined;
-  const deferCleanup = (stage: StageIdentity) => {
+  const deferCleanup = (stage: StageIdentity, action: "keep" | "remove" = "remove") => {
     try {
-      recordStage(stage, "remove");
-      deferredStage = stage;
+      recordStage(stage, action);
+      if (action === "remove") deferredStage = stage;
     } catch (error) {
       stageWarning(error);
     }
