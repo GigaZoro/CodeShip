@@ -135,6 +135,8 @@ it("stops a Codex login whose usage is exhausted or not allowed, naming the rese
 });
 
 describe("a Codex login that cannot be used", () => {
+  // The messages hold stack paths, so a plain word such as "secret" can also come from the checkout's folder.
+  const PRIVATE_TEXT = "codex-private-5f1c9e07";
   const HOME = NodePath.resolve("/homes/eval-login");
   const directories: Array<string> = [];
   afterEach(() => {
@@ -205,9 +207,9 @@ describe("a Codex login that cannot be used", () => {
     Effect.gen(function* () {
       const messages = yield* stops();
       expectReason(messages, "the evals do not support its sign-in method, personalAccessToken");
-      for (const message of messages) assert.notInclude(message, "secret");
+      for (const message of messages) assert.notInclude(message, PRIVATE_TEXT);
     }).pipe(
-      signedInAs({ authMethod: "personalAccessToken", authToken: "secret-token" }),
+      signedInAs({ authMethod: "personalAccessToken", authToken: `${PRIVATE_TEXT}-token` }),
       Effect.provide(NodeServices.layer),
     ),
   );
@@ -220,7 +222,7 @@ describe("a Codex login that cannot be used", () => {
         "that folder does not exist. Create it, then run codex login with CODEX_HOME set to it",
       );
     }).pipe(
-      running((directory) => writeExitingAppServer(directory, "secret stderr")),
+      running((directory) => writeExitingAppServer(directory, PRIVATE_TEXT)),
       Effect.provide(NodeServices.layer),
     ),
   );
@@ -235,7 +237,7 @@ describe("a Codex login that cannot be used", () => {
         const messages = yield* stops("codex", home);
         expectReason(messages, reason, NodePath.resolve(home));
       }).pipe(
-        running((directory) => writeExitingAppServer(directory, "secret stderr")),
+        running((directory) => writeExitingAppServer(directory, PRIVATE_TEXT)),
         Effect.provide(NodeServices.layer),
       ),
   );
@@ -248,9 +250,9 @@ describe("a Codex login that cannot be used", () => {
       const home = temporaryDirectory();
       const messages = yield* stops("codex", home);
       expectReason(messages, `codex could not read its account (${tag})`, home);
-      for (const message of messages) assert.notInclude(message, "secret");
+      for (const message of messages) assert.notInclude(message, PRIVATE_TEXT);
     }).pipe(
-      running((directory) => write(directory, "secret text")),
+      running((directory) => write(directory, PRIVATE_TEXT)),
       Effect.provide(NodeServices.layer),
     ),
   );
@@ -284,13 +286,13 @@ describe("a Codex login that cannot be used", () => {
         messages,
         "codex could not be started (ENOTDIR). Check CODEX_BIN, or the codex on your PATH",
       );
-      for (const message of messages) assert.notInclude(message, "secret");
+      for (const message of messages) assert.notInclude(message, PRIVATE_TEXT);
     }).pipe(
       Effect.provideService(
         ChildProcessSpawner.ChildProcessSpawner,
         ChildProcessSpawner.make(() =>
           Effect.callback(() => {
-            throw Object.assign(new Error("spawn secret ENOTDIR"), { code: "ENOTDIR" });
+            throw Object.assign(new Error(`spawn ${PRIVATE_TEXT} ENOTDIR`), { code: "ENOTDIR" });
           }),
         ),
       ),
@@ -341,11 +343,11 @@ describe("a Codex login that cannot be used", () => {
     Effect.gen(function* () {
       const messages = yield* stops();
       expectReason(messages, "its token names no ChatGPT account");
-      for (const message of messages) assert.notInclude(message, "secret");
+      for (const message of messages) assert.notInclude(message, PRIVATE_TEXT);
     }).pipe(
       signedInAs({
         authMethod: "chatgpt",
-        authToken: `header.${Buffer.from("secret-claims").toString("base64url")}.secret-signature`,
+        authToken: `header.${Buffer.from(`${PRIVATE_TEXT}-claims`).toString("base64url")}.${PRIVATE_TEXT}-signature`,
       }),
       Effect.provide(NodeServices.layer),
     ),
