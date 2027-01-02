@@ -457,6 +457,7 @@ const launchRegistration = (fields: Schema.Struct.Fields) =>
 /** A box that cannot match remotes, distinguish inherited options or pick a role's model. */
 const {
   inheritedOptionIds: _inheritedOptionIds,
+  inheritedModelSelection: _inheritedModelSelection,
   matchedRemote: _matchedRemote,
   delegatedTaskRole: _delegatedTaskRole,
   ...olderLaunchFields
@@ -2429,6 +2430,94 @@ it.effect.each([
       });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "explicit linked delegation rejects models hidden on the destination while untargeted inheritance stays allowed (AB#22246)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, boxProjects, {
+          settings: {
+            providerInstances: {
+              ...boxCodexOn.providerInstances,
+              [instanceId]: { driver, enabled: true },
+            },
+            providerModelPreferences: {
+              [instanceId]: { hiddenModels: [modelSelection.model], modelOrder: [] },
+              [boxCodex]: { hiddenModels: ["gpt-5.4"], modelOrder: [] },
+            },
+          },
+          providers: [
+            ...boxProviders.map((provider) =>
+              provider.instanceId === boxCodex
+                ? { ...provider, models: boxModelsWithOptions }
+                : provider,
+            ),
+            {
+              ...readyProvider,
+              instanceId,
+              driver,
+              models: [
+                ...boxModelsWithOptions,
+                {
+                  slug: modelSelection.model,
+                  name: modelSelection.model,
+                  isCustom: false,
+                  capabilities: null,
+                },
+              ],
+            } as unknown as ServerProvider,
+          ],
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* a.remote.start();
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a, ProjectId.make("project:laptop"), modelSelection);
+
+        // Explicit remote target naming a model hidden on the destination fails with model_unavailable.
+        const explicitOther = yield* a.call("delegate_task", {
+          task: "Run hidden model explicitly on boxCodex.",
+          clientRequestId: "ab22246-explicit-box-hidden",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: boxCodex,
+            model: "gpt-5.4",
+          },
+        });
+        expect(explicitOther.isError).toBe(true);
+        expect(JSON.stringify(explicitOther.content)).toContain("hidden in Settings");
+        expect(b.launches.size).toBe(0);
+
+        // Naming the parent's own model explicitly still validates destination preferences.
+        const explicitSame = yield* a.call("delegate_task", {
+          task: "Run parent model explicitly when hidden on box.",
+          clientRequestId: "ab22246-explicit-same-hidden",
+          target: {
+            environmentId: box.environmentId,
+            model: modelSelection.model,
+          },
+        });
+        expect(explicitSame.isError).toBe(true);
+        expect(JSON.stringify(explicitSame.content)).toContain("hidden in Settings");
+        expect(b.launches.size).toBe(0);
+
+        // Genuine untargeted inheritance preserves the parent's selection.
+        const inherited = yield* a.call("delegate_task", {
+          task: "Inherit parent model without naming one.",
+          clientRequestId: "ab22246-untargeted-inherit",
+          target: { environmentId: box.environmentId },
+        });
+        expect(inherited.isError, JSON.stringify(inherited.content)).toBe(false);
+        expect((yield* Ref.get(thread.launched))?.modelSelection).toEqual(modelSelection);
+        expect(b.launches.size).toBe(1);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect.each([

@@ -66,7 +66,7 @@ import { makeKeyedGate } from "../../../keyedGate.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as DateTime from "effect/DateTime";
 import { pinnedModelSelection } from "@t3tools/shared/model";
-import { autoModePick } from "@t3tools/shared/serverSettings";
+import { autoModePick, isModelHiddenForProvider } from "@t3tools/shared/serverSettings";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import {
   resolveProjectFileBackedSetting,
@@ -699,16 +699,16 @@ const launchThread =
               ),
             }
           : input.workspaceStrategy;
+      const rawSettings = replaying
+        ? undefined
+        : yield* ServerSettings.ServerSettingsService.pipe(
+            Effect.flatMap((settings) => settings.getSettings),
+            Effect.mapError(unavailable),
+          );
       const projectSettings =
-        replaying || project === undefined
+        rawSettings === undefined || project === undefined
           ? undefined
-          : yield* ServerSettings.ServerSettingsService.pipe(
-              Effect.flatMap((settings) => settings.getSettings),
-              Effect.mapError(unavailable),
-              Effect.map(
-                (settings) => resolveProjectSettings(settings, projectId, project).settings,
-              ),
-            );
+          : resolveProjectSettings(rawSettings, projectId, project).settings;
       // A caller outside a thread has nothing to inherit, so it starts with the
       // project's effective defaults, as the composer does. Its mode stays
       // within the ceiling it was approved with.
@@ -783,16 +783,13 @@ const launchThread =
           ? undefined
           : input.delegatedTaskRole;
       const roleSelection =
-        replaying || delegatedRole === undefined
+        replaying || delegatedRole === undefined || rawSettings === undefined
           ? undefined
           : yield* OrchestrationMcp.resolveLinkedDelegatedTaskModel({
               role: delegatedRole.role,
               explicitOptions: delegatedRole.options,
               auto: delegatedRole.auto,
-              settings: yield* ServerSettings.ServerSettingsService.pipe(
-                Effect.flatMap((settings) => settings.getSettings),
-                Effect.mapError(unavailable),
-              ),
+              settings: rawSettings,
               projectId,
               providers: yield* (yield* ProviderRegistry.ProviderRegistry).getProviders,
               adapterIds: yield* (yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2).list(),
@@ -817,6 +814,8 @@ const launchThread =
                 input.inheritedOptionIds ??
                   (requestedSelection.options ?? []).map((option) => option.id),
               );
+        const allowHiddenInherited =
+          delegatedFrom !== undefined && input.inheritedModelSelection === true;
         const validateSelection = Effect.fn("mcp.validateLaunchModelSelection")(function* (
           providers: ReadonlyArray<ServerProvider>,
         ): Effect.fn.Return<ModelSelection, OrchestratorMcpFailure> {
@@ -833,20 +832,38 @@ const launchThread =
                 ? caller.modelSelection.options
                 : undefined,
           });
-          return yield* OrchestrationMcp.requireRegisteredModelSelection(
+          const validated = yield* OrchestrationMcp.requireRegisteredModelSelection(
             provider === undefined ? [] : [provider],
             requestedSelection,
             inheritedIds,
             inheritedIds !== undefined &&
               requestedSelection.options?.some((option) => !inheritedIds.has(option.id)) === true,
           );
+          if (
+            !allowHiddenInherited &&
+            isModelHiddenForProvider(
+              rawSettings,
+              validated.instanceId,
+              provider?.models.find((candidate) => candidate.slug === validated.model) ?? {
+                slug: validated.model,
+              },
+            )
+          ) {
+            return yield* OrchestrationMcp.hiddenModelFailure(
+              validated.instanceId,
+              validated.model,
+            );
+          }
+          return validated;
         });
         const checked = validateSelection(yield* registry.getProviders);
         namedSelection = yield* cwd === undefined
           ? checked
           : checked.pipe(
               Effect.catchIf(
-                (error) => error.code === "model_unavailable",
+                (error) =>
+                  error.code === "model_unavailable" &&
+                  !OrchestrationMcp.isHiddenModelFailure(error),
                 () =>
                   Project.ProjectService.pipe(
                     Effect.flatMap((projects) => projects.workspaceScanDirectory(cwd)),
@@ -1017,6 +1034,7 @@ const launchThread =
           delegatedFrom: _delegatedFrom,
           launchId: _launchId,
           inheritedOptionIds: _inheritedOptionIds,
+          inheritedModelSelection: _inheritedModelSelection,
           matchedRemote: _matchedRemote,
           delegatedRole: _delegatedRole,
           delegatedTaskRole: _delegatedTaskRole,

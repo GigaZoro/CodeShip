@@ -837,6 +837,7 @@ const make = Effect.gen(function* () {
       // The merge would keep one of two values given for an option; the call names it instead.
       yield* requireOfferedOptions({ instanceId, model, options: target.options }, undefined);
       const inherits = instanceId === inherited.instanceId && model === parentModel;
+      const inheritsSelection = !namedDestinationModel && inherits;
       // Both sides are read as the parent's model runs them before the merge, as for a task here,
       // so a given effort keeps the Ultracode that an inherited legacy effort carries.
       const descriptors = inherits
@@ -973,6 +974,7 @@ const make = Effect.gen(function* () {
         "matchedRemote",
         "capExemption",
         "delegatedRole",
+        "inheritedModelSelection",
         ...(target.options === undefined ? ["inheritedOptionIds"] : []),
         ...(input.role === undefined ? ["delegatedTaskRole"] : []),
       ];
@@ -1257,7 +1259,11 @@ const make = Effect.gen(function* () {
                         binding,
                       },
                     }
-                  : { modelSelection, inheritedOptionIds }),
+                  : {
+                      modelSelection,
+                      inheritedOptionIds,
+                      ...(inheritsSelection ? { inheritedModelSelection: true as const } : {}),
+                    }),
                 ...(delegatedTaskRole === undefined ? {} : { delegatedTaskRole }),
                 ...(runtimeMode === undefined ? {} : { runtimeMode }),
                 ...(interactionMode === undefined ? {} : { interactionMode }),

@@ -3561,5 +3561,48 @@ it.effect(
         },
       );
       expect(customPinned.kind).toBe("selected");
+
+      // F5a: An expired login with empty hiddenModels must NOT falsely report hiddenModelsBlocked.
+      const expiredCodex: ServerProvider = {
+        ...codexHidden,
+        auth: {
+          ...codexHidden.auth,
+          loginExpiresAt: DateTime.formatIso(DateTime.makeUnsafe(now - 60_000)),
+        },
+      };
+      const expiredResult = yield* runWith([expiredCodex], {});
+      expect(expiredResult.kind).toBe("unavailable");
+      if (expiredResult.kind === "unavailable") {
+        expect(expiredResult.hiddenModelsBlocked).toBeUndefined();
+      }
+
+      // F5b: A workspace-funded account whose only models are hidden (and therefore unprobed) MUST report hiddenModelsBlocked.
+      const workspaceOnlyHidden: ServerProvider = {
+        ...codexHidden,
+        auth: {
+          status: "authenticated",
+          fundingScope: "workspace",
+          workspaceId: "ws-all-hidden",
+        },
+        models: [
+          makeModel("gpt-6.3-astra", "reasoningEffort"),
+          makeModel("gpt-6.1-terra", "reasoningEffort"),
+        ],
+      };
+      const workspaceAllHiddenResult = yield* runWith(
+        [workspaceOnlyHidden],
+        {
+          [codexHiddenId]: {
+            hiddenModels: ["gpt-6.3-astra", "gpt-6.1-terra"],
+            modelOrder: [],
+          },
+        },
+        { routingConstraints: standardFloor },
+      );
+      expect(workspaceAllHiddenResult.kind).toBe("unavailable");
+      if (workspaceAllHiddenResult.kind === "unavailable") {
+        expect(workspaceAllHiddenResult.recovery.kind).toBe("unknown");
+        expect(workspaceAllHiddenResult.hiddenModelsBlocked).toBe(true);
+      }
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

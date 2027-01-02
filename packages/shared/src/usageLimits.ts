@@ -32,6 +32,7 @@ import * as DateTime from "effect/DateTime";
 import {
   canAccountRun,
   isAccountReady,
+  isModelHiddenForProvider,
   orderProviderInstancesForFailover,
   resolveFallbackProviderDriver,
   supportsAccountFailover,
@@ -776,6 +777,11 @@ export function resolveNewThreadModelSelection(input: {
           background: input.background,
         })
       : isAccountReady(entry)) &&
+    !isModelHiddenForProvider(
+      input.settings,
+      entry.instanceId,
+      entry.models.find((candidate) => candidate.slug === model) ?? { slug: model },
+    ) &&
     hasAutomaticUsageRoom(entry, input.now, model);
   // A fallback can only take the thread on an included account that lists the model.
   const anyAccountUsable = (driver: ServerProvider["driver"], model: string) =>
@@ -822,11 +828,13 @@ export function resolveNewThreadModelSelection(input: {
   const namedFallback = input.providers.find(
     (entry) => entry.instanceId === fallbackSelection.instanceId,
   );
-  if (namedFallback && usable(namedFallback, fallbackSelection.model)) {
+  if (namedFallback) {
     const resolvedModel =
       resolveSelectableModel(namedFallback.driver, fallbackSelection.model, namedFallback.models) ??
       fallbackSelection.model;
-    return adaptFallback(namedFallback, resolvedModel, fallbackSelection);
+    if (usable(namedFallback, resolvedModel)) {
+      return adaptFallback(namedFallback, resolvedModel, fallbackSelection);
+    }
   }
   const fallbackDriver = resolveFallbackProviderDriver({
     instanceId: fallbackSelection.instanceId,

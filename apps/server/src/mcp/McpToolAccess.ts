@@ -602,12 +602,14 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
           delegatedFrom: _claimed,
           delegatedRole: _claimedRole,
           delegatedTaskRole: _claimedTaskRole,
+          inheritedModelSelection: _claimedInheritedModel,
           capPriority: _capPriority,
           ...safeParams
         } = params as {
           delegatedFrom?: unknown;
           delegatedRole?: unknown;
           delegatedTaskRole?: unknown;
+          inheritedModelSelection?: unknown;
           capPriority?: unknown;
         };
         const result = yield* forwarding.value.call(

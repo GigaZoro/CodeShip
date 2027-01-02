@@ -3937,8 +3937,9 @@ export const layer = Layer.effect(
         const routeFailure = isThreadLaunchError(failure) ? failure.cause : failure;
         if (
           webhook === undefined &&
-          hasVendorExclusions(active.routingConstraints) &&
-          isAutoRouteUnavailable(routeFailure)
+          isAutoRouteUnavailable(routeFailure) &&
+          (hasVendorExclusions(active.routingConstraints) ||
+            routeFailure.hiddenModelsBlocked === true)
         ) {
           yield* sql.withTransaction(
             Effect.gen(function* () {
@@ -4784,7 +4785,24 @@ export const layer = Layer.effect(
                   cachedModelsOnly: options.cachedOnly,
                 })
               : ({ kind: "stay", selection: owner } as const);
-          if (routed.kind === "reroute") {
+          if (routed.kind === "dropped" && accountRouting.value.autoContinuation !== undefined) {
+            const judged = yield* accountRouting.value.autoContinuation({
+              selection: owner,
+              projectId: boundAutoThread.projectId,
+              ...(boundAutoThread.worktreePath == null
+                ? {}
+                : { cwd: boundAutoThread.worktreePath }),
+              requesterThreadId: boundAutoThread.id,
+              ...(task.routingConstraints == null
+                ? {}
+                : { routingConstraints: task.routingConstraints }),
+              cachedOnly: options.cachedOnly,
+            });
+            if (judged.kind === "refused" && judged.hiddenModelsBlocked === true) {
+              return { autoRouteUnavailable: judged.detail };
+            }
+          }
+          if (routed.kind === "reroute" || routed.kind === "dropped") {
             checkAutoAvailability = true;
             autoRequiredOptions = undefined;
           }
@@ -4838,11 +4856,13 @@ export const layer = Layer.effect(
       if (
         recovery.kind === "unknown" &&
         block === null &&
-        hasVendorExclusions(task.routingConstraints)
+        (recovery.hiddenModelsBlocked === true || hasVendorExclusions(task.routingConstraints))
       ) {
         return {
           autoRouteUnavailable:
-            "Auto has no eligible provider available for this scheduled task." +
+            (recovery.hiddenModelsBlocked === true
+              ? "Auto has no eligible route now because all eligible models are hidden in Settings. Show at least one eligible model."
+              : "Auto has no eligible provider available for this scheduled task.") +
             describeAutoRouteExclusions(exclusions),
         };
       }
@@ -9547,6 +9567,22 @@ export const layer = Layer.effect(
         Effect.forkIn(serviceScope),
       );
     }
+
+    // Unhiding models in Settings can unblock one-time scheduled Auto tasks waiting on auto_route_unavailable.
+    yield* serverSettings.streamChanges.pipe(
+      Stream.map((settings) => JSON.stringify(settings.providerModelPreferences)),
+      Stream.changes,
+      Stream.runForEach(() =>
+        readmitUsageWaits().pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Could not readmit schedule tasks after model preference change", {
+              cause,
+            }),
+          ),
+        ),
+      ),
+      Effect.forkIn(serviceScope),
+    );
 
     // Following tasks list the model settings resolve for them, so default changes re-send it.
     yield* serverSettings.streamChanges.pipe(

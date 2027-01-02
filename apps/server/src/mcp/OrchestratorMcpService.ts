@@ -832,14 +832,28 @@ const firstVisibleModel = (
   provider.models.find((model) => !isModelHiddenForProvider(settings, provider.instanceId, model))
     ?.slug;
 
-const hiddenModelMessage = (instanceId: ProviderInstanceId, model: string) =>
-  `Model ${model} is hidden in Settings for provider ${instanceId}. Show it in Settings or choose another model.`;
+const hiddenModelFailures = new WeakSet<OrchestratorMcpFailure>();
 
-const allModelsHiddenMessage = (instanceId: ProviderInstanceId) =>
-  `All models on provider ${instanceId} are hidden in Settings. Show a model in Settings or choose another provider.`;
+export const hiddenModelFailure = (instanceId: ProviderInstanceId, model: string) => {
+  const err = failure(
+    "model_unavailable",
+    `Model ${model} is hidden in Settings for provider ${instanceId}. Show it in Settings or choose another model.`,
+  );
+  hiddenModelFailures.add(err);
+  return err;
+};
 
-const isHiddenModelFailure = (error: OrchestratorMcpFailure) =>
-  error.code === "model_unavailable" && error.message.includes("hidden in Settings");
+const allModelsHiddenFailure = (instanceId: ProviderInstanceId) => {
+  const err = failure(
+    "model_unavailable",
+    `All models on provider ${instanceId} are hidden in Settings. Show a model in Settings or choose another provider.`,
+  );
+  hiddenModelFailures.add(err);
+  return err;
+};
+
+export const isHiddenModelFailure = (error: OrchestratorMcpFailure) =>
+  hiddenModelFailures.has(error);
 
 /** A provider that lists no models accepts any slug. */
 const requireAdvertisedModel = (provider: ServerProvider, model: string) => {
@@ -2859,12 +2873,12 @@ const make = Effect.gen(function* () {
         provider.models.every((candidate) =>
           isModelHiddenForProvider(settings, provider.instanceId, candidate),
         );
-      return yield* failure(
-        "model_unavailable",
-        allHidden
-          ? allModelsHiddenMessage(instanceId)
-          : `Provider ${instanceId} has no model available for inheritance.`,
-      );
+      return yield* allHidden
+        ? allModelsHiddenFailure(instanceId)
+        : failure(
+            "model_unavailable",
+            `Provider ${instanceId} has no model available for inheritance.`,
+          );
     }
     // t3_thread_launch keeps a selection as given, so an inherited model can be an alias, and its
     // options values its model no longer offers.
@@ -2878,7 +2892,7 @@ const make = Effect.gen(function* () {
       (requestedModel !== undefined || input.validateInheritedModel === true) &&
       isModelHiddenForProvider(settings, provider.instanceId, advertisedModel ?? { slug })
     ) {
-      return yield* failure("model_unavailable", hiddenModelMessage(provider.instanceId, slug));
+      return yield* hiddenModelFailure(provider.instanceId, slug);
     }
 
     const descriptors = provider.models.find((candidate) => candidate.slug === slug)?.capabilities
@@ -5652,7 +5666,7 @@ const make = Effect.gen(function* () {
                     if (routed.failover?.reason === "usageLimit") {
                       prefailoverCrossProviderFrom = routed.failover.crossProviderFrom;
                     }
-                    return yield* resolveDelegateTarget(routed.selection);
+                    return yield* resolveDelegateTarget(routed.selection, true);
                   }
                 } else {
                   const inheritedProvider = providers.find(
@@ -5711,10 +5725,13 @@ const make = Effect.gen(function* () {
                           ? resolvedModel
                           : undefined;
                       if (model !== undefined) {
-                        return yield* resolveDelegateTarget({
-                          instanceId: candidate.instanceId,
-                          model,
-                        });
+                        return yield* resolveDelegateTarget(
+                          {
+                            instanceId: candidate.instanceId,
+                            model,
+                          },
+                          true,
+                        );
                       }
                     }
                   }

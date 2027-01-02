@@ -13440,21 +13440,251 @@ describe("OrchestratorMcpService provider resolution", () => {
           model: "gpt-6.3-astra",
         });
 
-        // 3. Hiding every built-in model on the target provider fails when no custom/visible model exists.
-        const allHiddenEnv = makeEnv(["gpt-6.1-terra", "gpt-6.3-astra"]);
-        // Explicit hidden built-in still rejected even when custom exists.
+        // 3. Driver-only exhaustion when a built-in-only provider hides every built-in model fails with Settings guidance and zero dispatches.
+        const builtInOnlyCodexId = ProviderInstanceId.make("codex_builtin_only");
+        const visibleSiblingCodexId = ProviderInstanceId.make("codex_visible_sibling");
+        const builtInOnlyCodex: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: builtInOnlyCodexId,
+            driver: codexDriver,
+            model: "gpt-6.1-terra",
+          }),
+          models: [
+            { slug: "gpt-6.1-terra", name: "GPT-6.1 Terra", isCustom: false, capabilities: null },
+            { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: null },
+          ],
+        };
+        const visibleSiblingCodex: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: visibleSiblingCodexId,
+            driver: codexDriver,
+            model: "gpt-6.1-terra",
+          }),
+          models: [
+            { slug: "gpt-6.1-terra", name: "GPT-6.1 Terra", isCustom: false, capabilities: null },
+            { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: null },
+          ],
+        };
+        const makeDriverOnlyEnv = (
+          codexProviders: ReadonlyArray<ServerProvider>,
+          prefs: (typeof DEFAULT_SERVER_SETTINGS)["providerModelPreferences"],
+        ) => {
+          const cmds: Array<unknown> = [];
+          const claudeProv: ServerProvider = {
+            ...providerSnapshot({
+              instanceId: claudeId,
+              driver: claudeDriver,
+              model: "claude-opus-5-6",
+            }),
+            models: [
+              {
+                slug: "claude-opus-5-6",
+                name: "Claude Opus 5.6",
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          };
+          const instances: (typeof DEFAULT_SERVER_SETTINGS)["providerInstances"] = {
+            [claudeId]: { driver: claudeDriver, enabled: true },
+            ...Object.fromEntries(
+              codexProviders.map((p) => [p.instanceId, { driver: codexDriver, enabled: true }]),
+            ),
+          };
+          const taskRow = {
+            id: taskId,
+            threadId: parentThreadId,
+            origin: "app_owned",
+            childThreadId,
+            providerInstanceId: visibleSiblingCodexId,
+            model: "gpt-6.3-astra",
+            status: "running",
+            result: null,
+          };
+          const deps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadEventSequence: () => Effect.succeed(0),
+              hasReceipt: () => Effect.succeed(false),
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              getThreadRecords: (threadId) =>
+                Effect.succeed(
+                  threadId === parentThreadId
+                    ? parentProjection(cmds.length > 0 ? [taskRow] : [], {
+                        instanceId: claudeId,
+                        model: "claude-opus-5-6",
+                      })
+                    : childProjection,
+                ),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  cmds.push(command);
+                  return {
+                    sequence: 1,
+                    storedEvents: [{ event: { type: "subagent.updated", payload: taskRow } }],
+                  } as never;
+                }),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: instances,
+              providerModelPreferences: prefs,
+            }),
+            providerRegistryLayer([...codexProviders, claudeProv]),
+            adapterRegistryLayer([...codexProviders.map((p) => p.instanceId), claudeId]),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(CommandRunner.CommandRunner)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+          return { commands: cmds, layer: layerOrchestratorService.pipe(Layer.provide(deps)) };
+        };
+
+        const allHiddenDriverEnv = makeDriverOnlyEnv([builtInOnlyCodex], {
+          [builtInOnlyCodexId]: {
+            hiddenModels: ["gpt-6.1-terra", "gpt-6.3-astra"],
+            modelOrder: [],
+          },
+        });
         const allHiddenErr = yield* Effect.flatMap(
           OrchestratorMcpService.OrchestratorMcpService,
           (svc) =>
             svc.delegateTask(scope, {
-              task: "Check explicit hidden when both built-ins hidden.",
-              target: { providerInstanceId: codexInstanceId, model: "gpt-6.3-astra" },
+              task: "Check driver-only refusal when every built-in model is hidden.",
+              target: { driverKind: codexDriver },
               mode: "async",
               clientRequestId: "ab22246-all-hidden",
             }),
-        ).pipe(Effect.flip, Effect.provide(allHiddenEnv.layer));
+        ).pipe(Effect.flip, Effect.provide(allHiddenDriverEnv.layer));
         assert.equal(allHiddenErr.code, "model_unavailable");
-        assert.deepEqual(allHiddenEnv.commands, []);
+        assert.include(allHiddenErr.message, "Settings");
+        assert.deepEqual(allHiddenDriverEnv.commands, []);
+
+        // 3b. Driver-only skips an account whose models are all hidden and picks a visible sibling account.
+        const siblingDriverEnv = makeDriverOnlyEnv([builtInOnlyCodex, visibleSiblingCodex], {
+          [builtInOnlyCodexId]: {
+            hiddenModels: ["gpt-6.1-terra", "gpt-6.3-astra"],
+            modelOrder: [],
+          },
+          [visibleSiblingCodexId]: { hiddenModels: ["gpt-6.1-terra"], modelOrder: [] },
+        });
+        yield* Effect.flatMap(OrchestratorMcpService.OrchestratorMcpService, (svc) =>
+          svc.delegateTask(scope, {
+            task: "Check driver-only picks visible sibling account.",
+            target: { driverKind: codexDriver },
+            mode: "async",
+            clientRequestId: "ab22246-driver-visible-sibling",
+          }),
+        ).pipe(Effect.provide(siblingDriverEnv.layer));
+        assert.equal(siblingDriverEnv.commands.length, 1);
+        assert.deepEqual(
+          (siblingDriverEnv.commands[0] as { modelSelection: unknown }).modelSelection,
+          {
+            instanceId: visibleSiblingCodexId,
+            model: "gpt-6.3-astra",
+          },
+        );
+
+        // 3c. Background-disallowed parent failover to a sibling that hides the parent's model must NOT be treated as inheritance.
+        const claudeDisallowedId = ProviderInstanceId.make("claude_interactive_only");
+        const claudeHidesOpusId = ProviderInstanceId.make("claude_hides_opus");
+        const claudeDisallowed: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: claudeDisallowedId,
+            driver: claudeDriver,
+            model: "claude-opus-5-6",
+          }),
+          models: [
+            {
+              slug: "claude-opus-5-6",
+              name: "Claude Opus 5.6",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        };
+        const claudeHidesOpus: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: claudeHidesOpusId,
+            driver: claudeDriver,
+            model: "claude-opus-5-6",
+          }),
+          models: [
+            {
+              slug: "claude-opus-5-6",
+              name: "Claude Opus 5.6",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        };
+        const bgFailoverCommands: Array<unknown> = [];
+        const bgFailoverDeps = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            hasReceipt: () => Effect.succeed(false),
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection([], {
+                      instanceId: claudeDisallowedId,
+                      model: "claude-opus-5-6",
+                    })
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                bgFailoverCommands.push(command);
+                return { sequence: 1, storedEvents: [] } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            providerInstances: {
+              [claudeDisallowedId]: {
+                driver: claudeDriver,
+                enabled: true,
+                allowBackground: false,
+              },
+              [claudeHidesOpusId]: { driver: claudeDriver, enabled: true },
+            },
+            providerModelPreferences: {
+              [claudeHidesOpusId]: { hiddenModels: ["claude-opus-5-6"], modelOrder: [] },
+            },
+          }),
+          Layer.mock(AccountRouting.AccountRouting)({
+            failoverLaunch: () =>
+              Effect.succeed({
+                selection: { instanceId: claudeHidesOpusId, model: "claude-opus-5-6" },
+                failover: { reason: "usageLimit" as const },
+              }),
+          }),
+          providerRegistryLayer([claudeDisallowed, claudeHidesOpus]),
+          adapterRegistryLayer([claudeDisallowedId, claudeHidesOpusId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        const bgFailoverErr = yield* Effect.flatMap(
+          OrchestratorMcpService.OrchestratorMcpService,
+          (svc) =>
+            svc.delegateTask(scope, {
+              task: "Untargeted delegation must not accept a hidden failover destination as inheritance.",
+              mode: "async",
+              clientRequestId: "ab22246-bg-failover-hidden",
+            }),
+        ).pipe(
+          Effect.flip,
+          Effect.provide(layerOrchestratorService.pipe(Layer.provide(bgFailoverDeps))),
+        );
+        assert.equal(bgFailoverErr.code, "model_unavailable");
+        assert.include(bgFailoverErr.message, "Settings");
+        assert.deepEqual(bgFailoverCommands, []);
 
         // 4. Custom model remains eligible even when its slug is in hiddenModels.
         const customEnv = makeEnv(["gpt-6.1-terra", "custom-terra"]);

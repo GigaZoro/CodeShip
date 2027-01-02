@@ -45,6 +45,7 @@ import {
   autoFundingEvidence,
   automaticAccountEligibility,
   type AutoQuotaCandidateContext,
+  isExplicitWorkspaceFundingReading,
   listedModel,
   usageStanding,
 } from "./AccountRouting.ts";
@@ -1110,14 +1111,62 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     const limitedDriver = limitedEntries[0]?.driver ?? null;
     const hiddenModelsBlocked =
       eligibleAccounts.every((account) => account.routes.length === 0) &&
-      requestSelections(context, seat, options, undefined, true).some((selection) => {
-        const provider = current.get(selection.instanceId);
-        if (!provider) return false;
+      executable.some((provider) => {
+        const hiddenModels = provider.models.filter((model) =>
+          isModelHiddenForProvider(context.settings, provider.instanceId, model),
+        );
+        if (hiddenModels.length === 0) return false;
+        const unprobedHiddenWorkspace =
+          provider.auth.fundingScope === "workspace"
+            ? new Set(
+                hiddenModels
+                  .filter(
+                    (model) =>
+                      model.funding !== "metered" &&
+                      model.funding !== "unknown" &&
+                      !isExplicitWorkspaceFundingReading(provider, model.slug, context),
+                  )
+                  .map((model) => model.slug),
+              )
+            : undefined;
         const entitlement = {
           driver: provider.driver,
           key: autoQuotaEntitlementKey(provider, executable),
         };
-        return seatRank(entitlement, selection) !== null;
+        return requestSelections(
+          {
+            ...context,
+            providers: [provider],
+            executableInstanceIds: new Set([provider.instanceId]),
+          },
+          seat,
+          options,
+          unprobedHiddenWorkspace?.size ? unprobedHiddenWorkspace : undefined,
+          true,
+        ).some((selection) => {
+          if (
+            !isModelHiddenForProvider(
+              context.settings,
+              provider.instanceId,
+              listedModel(provider, selection.model),
+            ) ||
+            seatRank(entitlement, selection) === null
+          ) {
+            return false;
+          }
+          const assumedWorkspaceFunding = unprobedHiddenWorkspace?.has(selection.model)
+            ? new Map([[provider.instanceId, new Map([[selection.model, "included" as const]])]])
+            : context.workspaceFundingByModel;
+          const admission = automaticAccountEligibility(provider, {
+            ...context,
+            ...(assumedWorkspaceFunding === undefined
+              ? {}
+              : { workspaceFundingByModel: assumedWorkspaceFunding }),
+            model: selection.model,
+            allowHidden: true,
+          });
+          return admission.kind === "eligible" || admission.kind === "usage_limited";
+        });
       });
     return {
       kind: "unavailable" as const,
