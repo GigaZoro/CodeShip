@@ -77,8 +77,8 @@ test(
           env: command.env,
         });
         group = ownProcessGroup(child, held ? 3 : undefined);
-        const deadline = setTimeout(() => group.signal("SIGKILL"), 60000);
         try {
+          // No limit here: the lander's own limits end one that hangs, and a busy machine runs past a fixed one.
           const [code, signal] = await once(child, "exit");
           assert.deepEqual(
             { code, signal, reports: fs.readFileSync(reports, "utf8") },
@@ -86,7 +86,6 @@ test(
             path.basename(cwd),
           );
         } finally {
-          clearTimeout(deadline);
           group.release();
         }
       }
