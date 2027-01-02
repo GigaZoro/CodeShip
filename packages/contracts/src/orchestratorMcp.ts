@@ -1165,9 +1165,9 @@ export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
 export type OrchestratorMcpCapabilitiesInput = typeof OrchestratorMcpCapabilitiesInput.Type;
 
 export const OrchestratorMcpUsageMeter = Schema.Struct({
-  /** The provider's id, with legacy aliases for Claude and Codex session and weekly meters. */
+  /** Normalized id for account/model-scoped session and weekly meters (`session`, `weekly_all`, `weekly_scoped:<model>`), else the provider's window id. */
   id: Schema.String,
-  /** The provider's id when `id` is a legacy alias. */
+  /** The provider's window id when `id` was normalized to a scope-based alias. */
   nativeId: Schema.optional(Schema.String),
   /** The model or family the provider named, if given. */
   model: Schema.NullOr(Schema.String),

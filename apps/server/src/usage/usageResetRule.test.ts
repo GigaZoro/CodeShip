@@ -6,11 +6,13 @@ import type {
   ServerProviderUsageWindow,
 } from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import { assert, describe, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 
 import {
   decideUsageReset,
+  isRateLimit,
   providerResetDecisions,
   type UsageResetDecision,
 } from "./usageResetRule.ts";
@@ -653,6 +655,166 @@ describe("providerResetDecisions", () => {
         maxWaitHours: 48,
       }),
       [claim("full", "synthetic-account-driver", 72, "reset-too-far")],
+    );
+  });
+
+  it("counts durationless monthly pools and unfamiliar-period pools in agreement with routing blockers", () => {
+    const cursor = provider("cursor", {
+      checkedAt: iso(NOW),
+      windows: [
+        {
+          id: "totalPercentUsed",
+          kind: "monthly",
+          label: "Overall",
+          usedPercent: 100,
+          resetsAt: at(24),
+        },
+        {
+          id: "autoPercentUsed",
+          kind: "monthly",
+          label: "Auto",
+          usedPercent: 40,
+          resetsAt: at(24),
+        },
+        {
+          id: "apiPercentUsed",
+          kind: "monthly",
+          label: "API",
+          usedPercent: 100,
+          resetsAt: at(24),
+        },
+      ],
+    });
+    assert.equal(exhaustedUsageWindow(cursor, NOW, "claude-opus-5-5")?.id, "apiPercentUsed");
+    assert.equal(exhaustedUsageWindow(cursor, NOW, "auto"), undefined);
+    assert.deepEqual(providerResetDecisions(cursor, { nowMs: NOW, maxWaitHours: 48 }), [
+      run("plan-available", "cursor-auto"),
+      wait("plan-resets-soon", 24, null, "cursor-api"),
+    ]);
+
+    const opencode = provider("opencode", {
+      checkedAt: iso(NOW),
+      windows: [
+        {
+          id: "go_rolling",
+          kind: "session",
+          label: "Go · Session",
+          usedPercent: 10,
+          windowDurationMins: 300,
+          resetsAt: at(2),
+        },
+        {
+          id: "go_weekly",
+          kind: "weekly",
+          label: "Go · Weekly",
+          usedPercent: 20,
+          windowDurationMins: 10_080,
+          resetsAt: at(72),
+        },
+        {
+          id: "go_monthly",
+          kind: "monthly",
+          label: "Go · Monthly",
+          usedPercent: 100,
+          resetsAt: at(120),
+        },
+      ],
+    });
+    assert.equal(exhaustedUsageWindow(opencode, NOW, "opencode-go/model")?.id, "go_monthly");
+    assert.deepEqual(providerResetDecisions(opencode, { nowMs: NOW, maxWaitHours: 48 }), [
+      wait("no-reset", 120, null, "opencode-go"),
+    ]);
+
+    const antigravityOtherPeriod = provider("antigravity", {
+      checkedAt: iso(NOW),
+      source: "antigravity-acp",
+      windows: [
+        {
+          id: "gemini-custom",
+          kind: "other",
+          scope: "gemini-default",
+          label: "Gemini Models · Custom",
+          usedPercent: 100,
+          resetsAt: at(10),
+        },
+      ],
+    });
+    assert.equal(
+      exhaustedUsageWindow(antigravityOtherPeriod, NOW, "gemini-4-neon")?.id,
+      "gemini-custom",
+    );
+    assert.deepEqual(
+      providerResetDecisions(antigravityOtherPeriod, { nowMs: NOW, maxWaitHours: 48 }),
+      [wait("plan-resets-soon", 10, null, "gemini-default")],
+    );
+
+    const syntheticPool = { models: ["acme/alpha"] } as const;
+    assert.equal(
+      isRateLimit(
+        { id: "pool-other", kind: "other", label: "Pool", usedPercent: 100, scope: syntheticPool },
+        syntheticPool,
+      ),
+      true,
+    );
+    assert.equal(
+      isRateLimit(
+        { id: "monthly_spend", kind: "monthly", label: "Monthly spend", usedPercent: 100 },
+        "spending-cap",
+      ),
+      false,
+    );
+    assert.equal(
+      isRateLimit(
+        {
+          id: "unknown-group",
+          kind: "weekly",
+          label: "Unknown",
+          usedPercent: 100,
+          windowDurationMins: 10_080,
+          scope: "unknown",
+        },
+        "unknown",
+      ),
+      false,
+    );
+  });
+
+  it("returns unmeasured wait rather than plan-available when only unknown quota windows exist", () => {
+    const unknownOnly: ServerProviderUsageLimits = {
+      checkedAt: iso(NOW),
+      source: "antigravity-acp",
+      windows: [
+        {
+          id: "mystery-weekly",
+          kind: "weekly",
+          scope: "unknown",
+          label: "Mystery · Weekly",
+          usedPercent: 100,
+          resetsAt: at(10),
+          windowDurationMins: 10_080,
+        },
+      ],
+    };
+    assert.deepEqual(
+      providerResetDecisions(provider("antigravity", unknownOnly), {
+        nowMs: NOW,
+        maxWaitHours: 48,
+      }),
+      [wait("unmeasured", null)],
+    );
+    assert.deepEqual(
+      providerResetDecisions(provider("antigravity", { ...unknownOnly, usageAllowed: true }), {
+        nowMs: NOW,
+        maxWaitHours: 48,
+      }),
+      [run("usage-allowed")],
+    );
+    assert.deepEqual(
+      providerResetDecisions(provider("antigravity", { ...unknownOnly, usageAllowed: false }), {
+        nowMs: NOW,
+        maxWaitHours: 48,
+      }),
+      [wait("unknown-plan-reset", null)],
     );
   });
 });

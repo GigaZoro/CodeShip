@@ -67,7 +67,7 @@ function meter(
     usedPercent: window.usedPercent,
     windowMinutes: window.windowDurationMins ?? null,
     resetsAt: window.resetsAt ?? null,
-    rateLimit: isRateLimit(window),
+    rateLimit: isRateLimit(window, scope),
   };
 }
 

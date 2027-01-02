@@ -73,12 +73,16 @@ interface Reset {
 }
 
 /**
- * Whether a window is a rate limit, the only kind the rule counts. A monthly one is when it states
- * its length: Codex's monthly credit limit and Claude's monthly spend are spending caps with no
- * window, and a reset does not refill them.
+ * Known quota pools always count as rate limits; spending caps and unknown scopes never do.
+ * Account/model-scoped monthly windows count only when they state a duration (excluding spend caps).
  */
-export function isRateLimit(window: ServerProviderUsageWindow): boolean {
-  if (window.scope === "spending-cap" || window.kind === "other") return false;
+export function isRateLimit(
+  window: ServerProviderUsageWindow,
+  scope: ServerProviderUsageScope = defaultWindowScope(window),
+): boolean {
+  if (scope === "spending-cap" || scope === "unknown") return false;
+  if (isPoolScope(scope)) return true;
+  if (window.kind === "other") return false;
   return window.kind !== "monthly" || window.windowDurationMins !== undefined;
 }
 
@@ -105,13 +109,8 @@ function poolScopeKey(scope: ServerProviderUsageScope): string {
   return `models:${[...scope.models].toSorted().join("\0")}`;
 }
 
-function meterOf(
-  window: ServerProviderUsageWindow,
-  resolveScope: (window: ServerProviderUsageWindow) => ServerProviderUsageScope,
-): Meter | null {
-  if (!isRateLimit(window)) return null;
-  const scope = resolveScope(window);
-  if (scope === "spending-cap" || scope === "unknown") return null;
+function meterOf(window: ServerProviderUsageWindow, scope: ServerProviderUsageScope): Meter | null {
+  if (!isRateLimit(window, scope)) return null;
   return {
     kind: window.kind,
     model: window.model,
@@ -244,10 +243,15 @@ export function decideUsageReset(
   options: UsageResetOptions,
 ): ReadonlyArray<UsageResetDecision> {
   const resolveScope = options.resolveScope ?? defaultWindowScope;
-  const meters = limits.windows.flatMap((window) => meterOf(window, resolveScope) ?? []);
+  const resolved = limits.windows.map((window) => ({
+    window,
+    scope: resolveScope(window),
+  }));
+  const meters = resolved.flatMap(({ window, scope }) => meterOf(window, scope) ?? []);
   const accountMeters = meters.filter((meter) => meter.scope === "account");
   const poolGroups = groupPoolMeters(meters);
   const spentScoped = meters.filter(isSpentScoped);
+  const hasUnknownWindow = resolved.some(({ scope }) => scope === "unknown");
   const poolOnly = accountMeters.length === 0 && poolGroups.length > 0;
   const measuredMs = Date.parse(limits.checkedAt);
   if (limits.unavailable !== undefined || !Number.isFinite(measuredMs)) {
@@ -269,13 +273,16 @@ export function decideUsageReset(
   let accountBlocking: ReadonlyArray<Meter> = [];
   if (!poolOnly) {
     const blocking = blockingMeters(accountMeters, limits.usageAllowed);
-    // The provider's own answer outranks a window still shown at 100%.
+    // The provider's own answer outranks a window still shown at 100%; unknown-only windows without
+    // an affirmative allowance cannot establish account capacity.
     const account: UsageResetOutcome =
       limits.usageAllowed === true
         ? { action: "run", reason: "usage-allowed" }
-        : blocking.length === 0 && limits.usageAllowed !== false
-          ? { action: "run", reason: "plan-available" }
-          : decideBlocked({ ...shared, blocking, limitId: options.accountLimitId });
+        : accountMeters.length === 0 && hasUnknownWindow && limits.usageAllowed !== false
+          ? { action: "wait", reason: "unmeasured", boundaryMs: null }
+          : blocking.length === 0 && limits.usageAllowed !== false
+            ? { action: "run", reason: "plan-available" }
+            : decideBlocked({ ...shared, blocking, limitId: options.accountLimitId });
     decisions.push({ model: null, ...account });
     accountBlocking = account.action === "run" ? [] : blocking;
   }

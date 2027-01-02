@@ -285,6 +285,128 @@ describe("providerUsageFields", () => {
     ]);
   });
 
+  it("publishes rateLimit and wait decisions for durationless monthly pools, unfamiliar-period pools, and unknown-only readings", () => {
+    const cursorUsage = publish(
+      provider("cursor", {
+        usageLimits: {
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          windows: [
+            {
+              id: "totalPercentUsed",
+              kind: "monthly",
+              label: "Overall",
+              usedPercent: 100,
+              resetsAt: "2026-09-04T12:00:00.000Z",
+            },
+            {
+              id: "autoPercentUsed",
+              kind: "monthly",
+              label: "Auto",
+              usedPercent: 40,
+              resetsAt: "2026-09-04T12:00:00.000Z",
+            },
+            {
+              id: "apiPercentUsed",
+              kind: "monthly",
+              label: "API",
+              usedPercent: 100,
+              resetsAt: "2026-09-04T12:00:00.000Z",
+            },
+          ],
+        },
+      }),
+    ).usage;
+    expect(
+      cursorUsage?.meters.map(({ id, scope, rateLimit }) => ({ id, scope, rateLimit })),
+    ).toEqual([
+      { id: "totalPercentUsed", scope: "unknown", rateLimit: false },
+      { id: "autoPercentUsed", scope: "cursor-auto", rateLimit: true },
+      { id: "apiPercentUsed", scope: "cursor-api", rateLimit: true },
+    ]);
+    expect(decodeResetDecisions(cursorUsage?.resetDecisions)).toEqual([
+      {
+        model: null,
+        scope: "cursor-auto",
+        action: "run",
+        reason: "plan-available",
+        until: null,
+      },
+      {
+        model: null,
+        scope: "cursor-api",
+        action: "wait",
+        reason: "plan-resets-soon",
+        until: "2026-09-04T12:00:00.000Z",
+      },
+    ]);
+
+    const opencodeUsage = publish(
+      provider("opencode", {
+        usageLimits: {
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          windows: [
+            {
+              id: "go_rolling",
+              kind: "session",
+              label: "Go · Session",
+              usedPercent: 10,
+              windowDurationMins: 300,
+              resetsAt: "2026-09-03T14:00:00.000Z",
+            },
+            {
+              id: "go_monthly",
+              kind: "monthly",
+              label: "Go · Monthly",
+              usedPercent: 100,
+              resetsAt: "2026-09-10T00:00:00.000Z",
+            },
+          ],
+        },
+      }),
+    ).usage;
+    expect(
+      opencodeUsage?.meters.map(({ id, scope, rateLimit }) => ({ id, scope, rateLimit })),
+    ).toEqual([
+      { id: "go_rolling", scope: "opencode-go", rateLimit: true },
+      { id: "go_monthly", scope: "opencode-go", rateLimit: true },
+    ]);
+    expect(decodeResetDecisions(opencodeUsage?.resetDecisions)).toEqual([
+      {
+        model: null,
+        scope: "opencode-go",
+        action: "wait",
+        reason: "no-reset",
+        until: "2026-09-10T00:00:00.000Z",
+      },
+    ]);
+
+    const antigravityUnknown = publish(
+      provider("antigravity", {
+        usageLimits: {
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          source: "antigravity-acp",
+          windows: [
+            {
+              id: "mystery-weekly",
+              kind: "weekly",
+              scope: "unknown",
+              label: "Mystery · Weekly",
+              usedPercent: 100,
+              windowDurationMins: 10_080,
+              resetsAt: "2026-09-04T00:00:00.000Z",
+            },
+          ],
+        },
+      }),
+    ).usage;
+    expect(antigravityUnknown?.meters).toMatchObject([
+      { id: "mystery-weekly", scope: "unknown", rateLimit: false },
+    ]);
+    expect(decodeResetDecisions(antigravityUnknown?.resetDecisions)).toEqual([
+      { model: null, action: "wait", reason: "unmeasured", until: null },
+    ]);
+  });
+
   it("keeps provisional setup-token fingerprints out of public login keys", () => {
     const setup = provider("claudeAgent", {
       usageLimits: {
