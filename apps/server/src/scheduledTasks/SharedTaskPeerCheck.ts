@@ -41,6 +41,7 @@ const decodePeerTask = Schema.decodeUnknownOption(
       "heldRuns",
       "lastRun",
     ]),
+    lastRunStatus: Schema.optional(Schema.Unknown),
     lastSkipped: Schema.optional(
       Schema.Struct({
         ...Struct.pick(ScheduledTaskNoWorkSkip.fields, ["at", "reason"]),
@@ -478,7 +479,8 @@ const make = Effect.gen(function* () {
         ) {
           return answered(
             task.lastRun.outcome === "working" ? "working" : "completed",
-            task.lastRun.starting !== true,
+            // Marked running before its chat is launched, which may still fail.
+            task.lastRunStatus !== "running",
           );
         }
         const checking =

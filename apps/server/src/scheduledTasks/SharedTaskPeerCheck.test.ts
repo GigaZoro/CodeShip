@@ -408,7 +408,8 @@ it.effect.each([
   },
   {
     name: "a run of this occurrence whose chat has not started",
-    lastRun: { at: OCCURRENCE, outcome: "working", occurrence: OCCURRENCE, starting: true },
+    lastRun: { at: OCCURRENCE, outcome: "working", occurrence: OCCURRENCE },
+    fields: { lastRunStatus: "running" },
     ranOn: PEER,
     working: true,
     unstarted: true,

@@ -364,12 +364,14 @@ again each grace
 period until the run ends or the next occurrence is due (12 hours for a
 one-time task), and takes over once the holder's copy agrees. Silence is not an ended run: a busy or restarting machine
 misses calls, so a holder that dies mid-run or before it starts costs that
-occurrence. When the next one is due, a watcher that saw the holder run it records
-`ran_elsewhere`. One that saw only its claim, its running check or a chat still being launched
-(`starting` on its `lastRun`) records `outcome_unknown`, since none of them proves a run. What it
-saw is stored with the decision and its occurrence, so a restart keeps it and the next occurrence
-does not inherit it. It only says what is known: it never changes which machine is watched or lets
-the occurrence run again. A run a restart cut off reports working while its continuation is
+occurrence. When the next one is due, a watcher that saw a machine run it records
+`ran_elsewhere`. One that saw only a claim, a running check or a chat still being launched
+(its `lastRunStatus` is `running`) records `outcome_unknown`, since none of them proves a
+run. What it saw is stored with the decision and its occurrence, so a restart keeps it and
+the next occurrence does not inherit it. It stands while the machine seen running is
+silent, also when another machine holds the occurrence, and is over once that machine
+answers without the run. It only says what is known: it never changes which machine is
+watched or lets the occurrence run again. A run a restart cut off reports working while its continuation is
 pending. Every machine behind a run watches it, so when it ends only the
 nearest takes over at once; the others wait their place and ask again, which
 finds that machine's new claim. A Stop from the user or an agent leaves an

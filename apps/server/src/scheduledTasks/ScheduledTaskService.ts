@@ -6059,18 +6059,32 @@ export const layer = Layer.effect(
               }),
             { discard: true },
           );
-        // A claim, or a check still running, is no proof that `holder` runs it. What was seen stands
-        // through silence, until another machine has the occurrence.
+        // Every machine, also while watching one, since any of them may hold a run outside the
+        // claims, such as one on an older version.
+        const answer = yield* peerCheck.check({
+          taskId: task.id,
+          peers: plan.order.filter((id) => id !== hereEnvironmentId),
+          since: iso(DateTime.makeUnsafe(occurrenceDueMs - windowMs)),
+          occurrence: slot,
+        });
+        yield* logUnchecked(answer.unchecked);
+        const isSilent = (id: EnvironmentId) =>
+          answer.unchecked.some((peer) => peer.environmentId === id);
+        // A claim, or a check still running, is no proof that `holder` runs it. A run seen earlier on
+        // another machine stands while that one is silent, and is over once it answers without it.
         const leftTo = (
           holder: EnvironmentId,
-          ranOn: EnvironmentId | null,
           unchecked: ScheduledTaskOneMachineDecision["unchecked"],
-        ): ScheduledTaskOneMachineDecision => ({
-          at: iso(now),
-          ranOn: ranOn ?? holder,
-          unchecked,
-          outcome: ranOn === null ? "unknown" : "ran",
-        });
+        ): ScheduledTaskOneMachineDecision => {
+          const seenStands = seen !== null && (seen === holder || isSilent(seen));
+          const ranOn = answer.startedOn ?? (seenStands ? seen : null);
+          return {
+            at: iso(now),
+            ranOn: ranOn ?? holder,
+            unchecked,
+            outcome: ranOn === null ? "unknown" : "ran",
+          };
+        };
         const watch = (holder: OneMachineWatch, decision: ScheduledTaskOneMachineDecision) =>
           deferTo(Math.min(nowMs + graceMs, watchUntilMs), holder, decision);
         // Claims the occurrence, taking it from `replaces`, and runs it only when this machine may.
@@ -6094,7 +6108,7 @@ export const layer = Layer.effect(
             // A machine already judged ended needs no second wait for the machines before this one.
             return yield* watch(
               { environmentId: claim.holder, ended: claim.holder === replaces },
-              leftTo(claim.holder, seen === claim.holder ? seen : null, claim.unchecked),
+              leftTo(claim.holder, claim.unchecked),
             );
           }
           const decision: ScheduledTaskOneMachineDecision = {
@@ -6118,22 +6132,12 @@ export const layer = Layer.effect(
           );
           return yield* startScheduledRun(shared, fire, { repoCapacityPrechecked: true });
         });
-        // Every machine, also while watching one, since any of them may hold a run outside the
-        // claims, such as one on an older version.
-        const answer = yield* peerCheck.check({
-          taskId: task.id,
-          peers: plan.order.filter((id) => id !== hereEnvironmentId),
-          since: iso(DateTime.makeUnsafe(occurrenceDueMs - windowMs)),
-          occurrence: slot,
-        });
-        yield* logUnchecked(answer.unchecked);
         if (answer.ranOn !== null) {
           // A run still going may yet fail or stop, so keep asking until it ends.
           if (answer.working) {
-            const startedOn = answer.startedOn ?? (seen === answer.ranOn ? seen : null);
             return yield* watch(
               { environmentId: answer.ranOn, ended: false },
-              leftTo(answer.ranOn, startedOn, answer.unchecked),
+              leftTo(answer.ranOn, answer.unchecked),
             );
           }
           const outcome = answer.noWork === null ? "ran" : "no_work";
@@ -6147,11 +6151,8 @@ export const layer = Layer.effect(
         }
         // Silence is not an ended run: a busy machine misses calls, and taking over then runs
         // the occurrence twice.
-        if (
-          watched !== null &&
-          answer.unchecked.some((peer) => peer.environmentId === watched.environmentId)
-        ) {
-          return yield* watch(watched, leftTo(watched.environmentId, seen, answer.unchecked));
+        if (watched !== null && isSilent(watched.environmentId)) {
+          return yield* watch(watched, leftTo(watched.environmentId, answer.unchecked));
         }
         // A machine on another claim protocol may decide the occurrence is its own whatever this
         // one does, and an older one runs it outside the claims, so it is left to that machine.
@@ -6175,7 +6176,7 @@ export const layer = Layer.effect(
             return yield* deferTo(
               Math.min(nowMs + between * graceMs, watchUntilMs),
               { ...watched, ended: true },
-              leftTo(watched.environmentId, seen, answer.unchecked),
+              leftTo(watched.environmentId, answer.unchecked),
             );
           }
         }

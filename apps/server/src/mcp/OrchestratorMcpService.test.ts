@@ -9281,7 +9281,6 @@ describe("OrchestratorMcpService provider resolution", () => {
         task: { lastRunAt: "2026-10-05T01:00:00.000Z", lastRunStatus: "running" },
         runStatus: undefined,
         outcome: "working",
-        starting: true,
       },
       {
         name: "failed to start",
@@ -9554,13 +9553,17 @@ describe("OrchestratorMcpService provider resolution", () => {
               : {
                   at: "2026-10-05T01:00:00.000Z",
                   outcome,
-                  ...("starting" in row ? { starting: true } : {}),
                   ...("stopRequested" in row ? { stopped: true } : {}),
                   ...("occurrence" in row ? { occurrence: row.occurrence } : {}),
                   ...("routedModel" in row
                     ? { modelSelection: row.routedModel, crossProviderFailover: "usageLimit" }
                     : {}),
                 },
+          );
+          // By this, linked machines tell a chat still being launched from a run that started.
+          assert.equal(
+            tasks[0]?.lastRunStatus,
+            "lastRunStatus" in task ? task.lastRunStatus : "never",
           );
           assert.equal(tasks[0]?.checkingSince, checkingSince);
           assert.equal(tasks[0]?.checkingFor, checkingFor);

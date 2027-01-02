@@ -1912,6 +1912,14 @@ const fireWhenDue = (scenario: {
     Effect.andThen(scenario.settled),
   );
 
+/** Forgets the watch, as a restart here does: `next_run_at` becomes a time no wait of this process set. */
+const forgetWatch = ({ sql }: { readonly sql: SqlClient.SqlClient }) =>
+  nextRunAtOf(sql).pipe(
+    Effect.flatMap(
+      (next) => sql`UPDATE scheduled_tasks SET next_run_at = ${iso(Date.parse(next!) + 1)}`,
+    ),
+  );
+
 const MIDDLE = "environment-middle";
 const unreachable = (...environmentIds: string[]): SharedTaskPeerCheck.PeerCheckResult => ({
   ranOn: null,
@@ -3546,9 +3554,7 @@ it.effect("a holder seen running before a restart here still ran the occurrence"
         // Its turn, then the run it sees.
         yield* fireWhenDue(scenario);
         yield* fireWhenDue(scenario);
-        // A restart forgets the watch: `next_run_at` is a time no wait of this process set.
-        const checkAt = Date.parse((yield* nextRunAtOf(scenario.sql))!) + 1;
-        yield* scenario.sql`UPDATE scheduled_tasks SET next_run_at = ${iso(checkAt)}`;
+        yield* forgetWatch(scenario);
         // Its turn again, the silence, then the next slot's due time.
         for (let step = 0; step < 3; step++) yield* fireWhenDue(scenario);
         expect(yield* Ref.get(scenario.peerCalls)).toHaveLength(2);
@@ -3605,6 +3611,65 @@ it.effect("a run seen on a later machine is credited there, while the first one 
       }),
     { type: "interval", everyMs: 10 * MINUTE_MS },
   ),
+);
+
+// Two machines can have an occurrence at once, such as while an order change spreads.
+it.effect.each([
+  { name: "stands while that machine is silent", unchecked: SILENT_THERE.unchecked, ran: true },
+  { name: "ends once that machine answers without it", unchecked: [], ran: false },
+])("a run seen on a later machine $name, and the first one still checks", ({ unchecked, ran }) =>
+  runScenario(
+    [MIDDLE, OTHER, HERE_ENVIRONMENT_ID],
+    [
+      { ...WORKING_THERE, ranOn: MIDDLE as never },
+      { ...STARTING_THERE, ranOn: MIDDLE as never, unchecked },
+    ],
+    (scenario) =>
+      Effect.gen(function* () {
+        for (let step = 0; step < 4; step++) yield* fireWhenDue(scenario);
+        const ranOn = ran ? OTHER : MIDDLE;
+        expect((yield* taskOf(scenario.service))?.lastOneMachineDecision).toMatchObject({
+          ranOn,
+          outcome: ran ? "ran" : "unknown",
+        });
+        const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+        expect(runs).toMatchObject([
+          { skipReason: ran ? "ran_elsewhere" : "outcome_unknown", ranOn },
+        ]);
+      }),
+    { type: "interval", everyMs: 10 * MINUTE_MS },
+  ),
+);
+
+it.effect(
+  "a run seen on a later machine stands when a restart here finds the first one's claim",
+  () =>
+    runScenario(
+      [MIDDLE, OTHER, HERE_ENVIRONMENT_ID],
+      [{ ...WORKING_THERE, ranOn: MIDDLE as never }, unreachable(MIDDLE, OTHER)],
+      (scenario) =>
+        Effect.gen(function* () {
+          yield* Ref.set(
+            scenario.peerCopies,
+            new Map([
+              [MIDDLE, MIDDLE],
+              [OTHER, MIDDLE],
+            ]),
+          );
+          // Its turn, then the run it sees.
+          yield* fireWhenDue(scenario);
+          yield* fireWhenDue(scenario);
+          yield* forgetWatch(scenario);
+          // Its turn again, then the claim it finds.
+          yield* fireWhenDue(scenario);
+          yield* fireWhenDue(scenario);
+          expect(yield* Ref.get(scenario.peerCalls)).toHaveLength(2);
+          expect((yield* taskOf(scenario.service))?.lastOneMachineDecision).toMatchObject({
+            ranOn: OTHER,
+            outcome: "ran",
+          });
+        }),
+    ),
 );
 
 it.effect("the machine watched may hand the occurrence on, whoever else was seen running it", () =>

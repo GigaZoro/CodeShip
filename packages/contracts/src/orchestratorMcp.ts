@@ -1781,7 +1781,6 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
       Schema.Struct({
         at: IsoDateTime,
         outcome: Schema.Literals(["working", "completed", "failed"]),
-        starting: Schema.optional(Schema.Literal(true)),
         stopped: Schema.optional(Schema.Literal(true)),
         occurrence: Schema.optional(Schema.NullOr(OrchestratorMcpScheduledOccurrence)),
         modelSelection: Schema.optional(ModelSelection),
@@ -1790,7 +1789,7 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
     ),
   ).annotate({
     description:
-      "The last run here. working: its thread is still going. starting: its thread has not started yet. stopped: a user or agent stopped it on purpose. occurrence: null when run now or by a webhook.",
+      "The last run here. working: its thread is still going. stopped: a user or agent stopped it on purpose. occurrence: null when run now or by a webhook.",
   }),
   runCounts: Schema.optional(ScheduledTaskRecentRunCounts).annotate({
     description:
