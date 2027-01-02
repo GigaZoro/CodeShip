@@ -565,8 +565,10 @@ forbids further PID or process-group signals.
 A systemd unit owns its cleanup even after the leader exits; a failed scope with no processes left
 counts as stopped. On POSIX hosts that can hold a group (with bash, and a first process that is an
 init known to reap orphans), a holder outside that group, reading a FIFO in the command's state
-folder, keeps the group's number from launch until the end is delivered, across restarts too. The
-runner stops a finished command's remaining processes while its holder still proves ownership. Before
+folder, keeps the group's number from launch until the end is delivered, across restarts too. A
+holder whose FIFO is gone can no longer be told anything, so it lets the number go within minutes:
+remove a state folder only once its group needs no holder. The runner stops a finished command's
+remaining processes while its holder still proves ownership. Before
 each signal the runner checks that the holder runs, or the wrapper under the identity recorded for
 it; once neither does it signals no group, since the number may be another's, and what the command
 started runs on unless it ran in an agent scope unit, whose stop ends it without a group signal; a

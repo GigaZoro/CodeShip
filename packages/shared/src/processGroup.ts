@@ -45,6 +45,9 @@ export const HOLDER_LINES = { quit: "q\n", spare: "u\n", end: "r\n", stop: "k\n"
 /** How long a group that `stopFifoHolderGroup` sent SIGTERM has to end before SIGKILL. */
 const FIFO_HOLDER_STOP_SECONDS = 2;
 
+/** How long a holder whose FIFO was removed can go on waiting for a line that cannot come. */
+const FIFO_HOLDER_LOOK_SECONDS = 300;
+
 const SHELL = "/bin/sh";
 
 let defaultPath: string | undefined;
@@ -393,6 +396,8 @@ export interface FifoHold {
    * Where no FIFO can be made, the holder ends the group once `fd` ends.
    */
   readonly claim?: string | undefined;
+  /** How often the holder looks whether its FIFO is still there; it quits once it is not. */
+  readonly lookSeconds?: number | undefined;
 }
 
 export type HoldOptions = {
@@ -506,11 +511,14 @@ const holderScript = (
   const setup: Array<string> = [];
   if ("fifo" in options) {
     const fifo = quote(options.fifo);
-    // Opened before the command starts, and for writing too, so the holder never reads EOF. When
-    // no FIFO can be made, the holder reads `fd` as the caller gave it, if it gave one, and the
+    // Opened before the command starts, and for writing too, so the holder never reads EOF. It looks
+    // now and then whether its FIFO is still there: without it, no process can reach this holder.
+    // When no FIFO can be made, the holder reads `fd` as the caller gave it, if it gave one, and the
     // command's stderr gets no word of it.
     setup.push(
-      `{ [ -p ${fifo} ] || command -p mkfifo -m 600 ${fifo} 2>/dev/null; } && exec ${fd}<>${fifo}`,
+      `if { [ -p ${fifo} ] || command -p mkfifo -m 600 ${fifo} 2>/dev/null; } && exec ${fd}<>${fifo}`,
+      `then next() { until read -r -t ${options.lookSeconds ?? FIFO_HOLDER_LOOK_SECONDS} -u ${fd} m; do [ -p ${fifo} ] || exit; done; }`,
+      `else next() { read -r -u ${fd} m; }; fi`,
     );
     // Checked after the open: a `stopFifoHolderGroup` sent after the claim went reaches this
     // reader, and one that found no reader came before this check.
@@ -519,7 +527,7 @@ const holderScript = (
     // Only the caller's pipe ends, as no FIFO could be made: no later process can reach a claimed
     // launch's holder, so it ends the group itself.
     const atEof = options.claim === undefined ? "" : `; ${stop}`;
-    job = `while read -r -u ${fd} m; do case $m in q) exit;; k) ${stop}; exit;; esac; done${atEof}`;
+    job = `while next; do case $m in q) exit;; k) ${stop}; exit;; esac; done${atEof}`;
   } else {
     job =
       options.endGroupAfterSeconds === undefined
