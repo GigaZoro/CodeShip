@@ -6914,6 +6914,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     const hit = args.includes('--remote-cache') && (process.env.CACHED_TASKS ?? '').split(' ').includes(cwd ? cwd + '#' + task_name : task_name);
     if (hit) console.log('$ fixture ◉ cache hit, replaying');
     console.log('fixture stdout: ' + args[0]);
+    if (args[0] === process.env.SLOW_STEP) await new Promise((resolve) => setTimeout(resolve, 2_000));
     if (process.env.HANG_STEP && args.join(' ').startsWith(process.env.HANG_STEP)) {
       await new Promise((resolve) => setTimeout(resolve, 600_000));
     }
@@ -6976,6 +6977,11 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       .replace(
         "input.audit ? allVitestTests :",
         `input.audit ? allVitestTests.filter((file) => !${JSON.stringify([...standIns])}.includes(file)) :`,
+      )
+      // Ends one hung step after a second, so the steps that share its limit keep all of theirs.
+      .replace(
+        /(collected \+= chunk;\s+\}\),\s+)timeoutSeconds,/,
+        "$1step.name === process.env.SHORT_STEP ? 1 : timeoutSeconds,",
       ),
   );
   write(
@@ -9207,13 +9213,18 @@ describe("family release proof", () => {
     expect(proofRuns(project)).toBe(0);
   });
 
-  it("names --timeout as the limit that ends a hung proof", () => {
+  it("names --timeout as the limit that ends a hung proof, also when another step is slow", () => {
     using project = launcherFixture();
     project.write("apps/server/src/storageCleanup.ts", "export {};\n");
 
-    const result = project.run("", "", project.source, ["--timeout", "1"], { HANG_STEP: proof });
+    const result = project.run("", "", project.source, ["--timeout", "600"], {
+      HANG_STEP: proof,
+      SHORT_STEP: "family release proof",
+      SLOW_STEP: "lint",
+    });
 
     expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout).toContain("vp family release proof  TIMEOUT  killed after 600s");
     expect(result.stdout).toContain(
       "TIMEOUT: family release proof exceeded its --timeout limit. Check the last output for stalled work.",
     );

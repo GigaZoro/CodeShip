@@ -27,11 +27,9 @@ import {
   releaseRows,
   serverProblems,
 } from "./lib/family-release-outcome.ts";
-import { EVAL_INSTANCE, EVAL_MODEL, startEnvironment } from "./mobile-behavior/environment.ts";
+import { EVAL_INSTANCE, EVAL_MODEL, git, startEnvironment } from "./mobile-behavior/environment.ts";
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
-const git = (cwd: string, ...args: string[]) =>
-  NodeChildProcess.execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
 const isRegistered = (repo: string, checkout: string) =>
   git(repo, "worktree", "list", "--porcelain", "-z")
     .split("\0")

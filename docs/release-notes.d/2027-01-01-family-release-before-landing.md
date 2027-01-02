@@ -5,4 +5,5 @@
 - Maintainers: `check:changed` runs the proof when a file that decides the release changes, so such a change is proven on the landing machine and on Windows before it reaches `main`.
 - Maintainers: the proof no longer fails now and then on Windows. Its scripted agent named sessions after its process id, which Windows soon gives to another agent, so two chats could share one session (AB#24313).
 - Maintainers: the proof and the mobile behavior runs recover when their connection to the test server drops more than five minutes after the start. Before, they signed in again with a ticket that had run out (AB#24305).
+- Maintainers: the proof and the mobile behavior runs no longer touch your repository when a git hook or `git rebase --exec` starts them. Before, git's own settings sent the first commit of their test repository to the branch you were on, with your unfinished work in it (AB#25177).
 - Maintainers: when a `check:changed` step runs out of time, the message names the setting behind that step's own limit, also when two limits are equal (AB#24254).

@@ -23,6 +23,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { WsRpcGroup } from "@t3tools/contracts/rpc";
+import { unsetInheritedGitRepositoryEnv } from "@t3tools/shared/testing/gitRepositoryEnv";
 import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -42,6 +43,8 @@ import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } fr
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { RpcClient, RpcClientError, RpcSerialization } from "effect/rpc";
 import { Socket } from "effect/socket";
+
+import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-limits.cjs";
 
 const REPO_ROOT = NodePath.resolve(import.meta.dirname, "../..");
 export const EVAL_INSTANCE = ProviderInstanceId.make("evalbot");
@@ -99,7 +102,19 @@ const runCli = (args: ReadonlyArray<string>) =>
       new EnvironmentError({ message: `bin.ts ${args.join(" ")} failed: ${cause}` }),
   });
 
-function writeScratch(baseDir: string, windows: boolean) {
+/** Runs git in `cwd`, whichever repository the hook or `git rebase --exec` around this process names. */
+export const git = (cwd: string, ...args: ReadonlyArray<string>) =>
+  NodeChildProcess.execFileSync("git", ["-C", cwd, ...args], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      ...unsetInheritedGitRepositoryEnv(process.env, HostProcess.Platform.defaultValue()),
+    },
+    maxBuffer: GIT_OUTPUT_MAX_BYTES,
+  }).trim();
+
+/** Writes the files, the repository and the settings that the server starts with. */
+export function writeScratch(baseDir: string, windows: boolean) {
   const workspace = NodePath.join(baseDir, "workspace/acme-app");
   const control = NodePath.join(baseDir, "control");
   NodeFS.mkdirSync(NodePath.join(baseDir, "userdata"), { recursive: true });
@@ -113,11 +128,18 @@ function writeScratch(baseDir: string, windows: boolean) {
     NodePath.join(skill, "SKILL.md"),
     "---\nname: eval-notes\ndescription: Takes notes for the eval.\n---\nTake notes.\n",
   );
-  const git = (...args: string[]) =>
-    NodeChildProcess.execFileSync("git", ["-C", workspace, ...args], { stdio: "ignore" });
-  git("init", "-q");
-  git("add", "-A");
-  git("-c", "user.name=eval", "-c", "user.email=eval@example.com", "commit", "-qm", "init");
+  git(workspace, "init", "-q");
+  git(workspace, "add", "-A");
+  git(
+    workspace,
+    "-c",
+    "user.name=eval",
+    "-c",
+    "user.email=eval@example.com",
+    "commit",
+    "-qm",
+    "init",
+  );
   const launcher = NodePath.join(baseDir, windows ? "fx.cmd" : "fx");
   const agent = NodePath.join(import.meta.dirname, "fake-fx.ts");
   if (windows) {
@@ -227,7 +249,7 @@ export const connectRpc = Effect.fn("environment.connectRpc")(function* (
 ) {
   // Built into the caller's scope: `Effect.provide` would close the socket once this returns.
   const protocol = yield* Layer.build(
-    // The app's own limit. A busy runner can hold a reply longer than the default five seconds.
+    // A busy runner can hold a reply longer than the default five seconds.
     RpcClient.layerProtocolSocket({ pingTimeout: "15 seconds" }).pipe(
       Layer.provide(
         Socket.layerWebSocket(
