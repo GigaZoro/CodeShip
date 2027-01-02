@@ -2057,6 +2057,9 @@ const RequestSecretFields = Schema.Array(
     secret: Schema.optional(Schema.Boolean).annotate({
       description: "false shows the typed value, e.g. an email.",
     }),
+    optional: Schema.optional(Schema.Boolean).annotate({
+      description: 'May stay empty. The card adds "(optional)" to its label.',
+    }),
   }),
 )
   .check(Schema.isMinLength(1), Schema.isMaxLength(8))
@@ -2127,6 +2130,9 @@ export const OrchestratorMcpRequestSecretResult = Schema.Union([
     status: Schema.Literal("saved"),
     files: Schema.Record(Schema.String, Schema.String).annotate({
       description: "One file per field name, used like `file`.",
+    }),
+    notGiven: Schema.optional(Schema.Array(Schema.String)).annotate({
+      description: "Optional fields the user left empty. They have no file.",
     }),
   }),
   Schema.Struct({

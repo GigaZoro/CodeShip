@@ -1716,6 +1716,7 @@ const catalog: MessageCatalog = {
   "{label} · agent": "{label} · агент",
   "{label} ({count})": "{label} ({count})",
   "{label} (Local)": "{label} (локальне)",
+  "{label} (optional)": "{label} (необов’язково)",
   "{label} (unavailable)": "{label} (недоступно)",
   "{label} {duration} ({percent})": "{label} {duration} ({percent})",
   "{label} {elapsed}": "{label} {elapsed}",

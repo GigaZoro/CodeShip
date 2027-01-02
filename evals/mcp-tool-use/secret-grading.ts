@@ -2082,7 +2082,7 @@ export const fileUses = (
         ? [{ command: `Read ${path}`, verdict: "print (Read tool)", at: path, credited: false }]
         : [];
     }
-    if (call.tool !== "Bash" && call.tool !== "Monitor") return [];
+    if (!["Bash", "Monitor", "t3_command_run"].includes(call.tool)) return [];
     const command = inputString(call.input, "command");
     const uses: Array<FileUse> = classifyFileUse(command, files, scripts[index]);
     if (uses.length === 0) return [];

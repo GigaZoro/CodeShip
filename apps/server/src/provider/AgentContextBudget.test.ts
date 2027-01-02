@@ -345,6 +345,16 @@ it.effect("keeps previously published tool inputs available", () =>
           "requireReviewSetup",
           ...work,
         ]);
+      } else if (name === "request_secret") {
+        const { properties } = inputSchema;
+        const fields = properties.fields as { items: PublishedInput };
+        publishedSchema = {
+          ...inputSchema,
+          properties: {
+            ...properties,
+            fields: { ...fields, items: withoutOptionalFields(fields.items, ["optional"]) },
+          },
+        };
       } else if (name === "create_threads") {
         publishedSchema = withoutOptionalFields(inputSchema, ["capPriority", "scopeKey", ...work]);
         const threads = publishedSchema.properties.threads as { items: PublishedInput };

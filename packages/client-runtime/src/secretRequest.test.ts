@@ -11,6 +11,7 @@ import {
   secretRequestAnswerInput,
   secretRequestDisplay,
   secretRequestFailureMessage,
+  secretRequestInputs,
   secretRequestLink,
   secretRequestPrivacyNote,
   secretRequestSources,
@@ -66,6 +67,41 @@ describe("secretRequestAnswerInput", () => {
     // An unset field named like an Object.prototype member is empty, not that member.
     const named = { ...single, fields: [{ name: "constructor", label: "Key" }] } as const;
     expect(secretRequestAnswerInput(named as never, { type: "save", values: {} })).toBe(null);
+  });
+
+  it("lets only an optional field stay empty, and names it in the card", () => {
+    const withCode = {
+      ...login,
+      fields: [...login.fields, { name: "code", label: "Backup code", optional: true }],
+    } as const;
+    const save = (item: unknown, values: Readonly<Record<string, string>>) =>
+      secretRequestAnswerInput(item as never, { type: "save", values });
+    expect(secretRequestInputs(withCode).map((input) => input.label)).toEqual([
+      "Email",
+      "Password",
+      "Backup code (optional)",
+    ]);
+    // An agent that writes the word itself does not get it twice.
+    const named = [{ name: "code", label: "Backup code (Optional)", optional: true }];
+    expect(secretRequestInputs({ ...login, fields: named } as never)[0]?.label).toBe(
+      "Backup code (optional)",
+    );
+
+    // A blank is left out, so the server sees the field as not given.
+    const typed = { email: "a@acme.dev", password: "pw" };
+    expect(save(withCode, { ...typed, code: " " })?.answer).toEqual({
+      type: "save",
+      values: typed,
+    });
+    expect(save(withCode, { ...typed, code: "123" })?.answer).toEqual({
+      type: "save",
+      values: { ...typed, code: "123" },
+    });
+    expect(save(withCode, { email: "a@acme.dev", code: "123" })).toBe(null);
+    // With nothing typed there is nothing to save, whatever is optional.
+    expect(save({ ...single, fields: [{ name: "code", label: "Code", optional: true }] }, {})).toBe(
+      null,
+    );
   });
 });
 

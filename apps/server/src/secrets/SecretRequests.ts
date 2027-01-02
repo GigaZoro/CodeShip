@@ -55,7 +55,10 @@ type FieldName = string | undefined;
 const fieldNames = (item: SecretRequestItem): ReadonlyArray<FieldName> =>
   item.fields?.map((field) => field.name) ?? [undefined];
 
-/** The answer's value per field, or undefined when it does not answer exactly those fields. */
+/**
+ * The answer's value per field, or undefined when it does not answer those fields: one is unknown,
+ * one that is not optional has no value, or none has.
+ */
 function answerValues(
   item: SecretRequestItem,
   answer: Exclude<SecretRequestAnswerInput["answer"], { readonly type: "decline" }>,
@@ -64,14 +67,13 @@ function answerValues(
     return "secret" in answer ? [[undefined, answer.secret]] : undefined;
   if (!("values" in answer)) return undefined;
   const { values } = answer;
-  if (Object.keys(values).length !== item.fields.length) return undefined;
   const entries: Array<readonly [string, string]> = [];
   for (const field of item.fields) {
     const value = Object.hasOwn(values, field.name) ? values[field.name] : undefined;
-    if (value === undefined) return undefined;
-    entries.push([field.name, value]);
+    if (value !== undefined) entries.push([field.name, value]);
+    else if (field.optional !== true) return undefined;
   }
-  return entries;
+  return entries.length > 0 && Object.keys(values).length === entries.length ? entries : undefined;
 }
 
 export class SecretRequests extends Context.Service<
@@ -86,12 +88,17 @@ export class SecretRequests extends Context.Service<
       readonly ref: SecretRef;
       readonly projectId: ProjectId;
     }) => Effect.Effect<string, SecretRequestError>;
-    /** Moves a saved `file` request's values to owner-only files, one per field. */
+    /** Moves a saved `file` request's values to owner-only files, one per field with a value. */
     readonly saveToFile: (input: {
       readonly threadId: ThreadId;
       readonly turnItemId: string;
     }) => Effect.Effect<
-      { readonly file: string } | { readonly files: { readonly [name: string]: string } },
+      | { readonly file: string }
+      | {
+          readonly files: { readonly [name: string]: string };
+          /** Optional fields the user left empty; absent when there are none. */
+          readonly notGiven?: ReadonlyArray<string>;
+        },
       SecretRequestError
     >;
     /** Writes a secret the user pasted in chat to an owner-only file and returns its path. */
@@ -285,6 +292,11 @@ const make = Effect.gen(function* () {
       Effect.withSpan("SecretRequests.consume"),
     );
 
+  const readStored = (ref: SecretRef) =>
+    store
+      .get(storeName(ref))
+      .pipe(Effect.mapError((cause) => new SecretRequestError({ reason: "read_failed", cause })));
+
   /** A live ref's value, left in the store. */
   const readRef = Effect.fn("SecretRequests.readRef")(function* (input: {
     readonly ref: SecretRef;
@@ -292,9 +304,7 @@ const make = Effect.gen(function* () {
   }) {
     if (!REF_PATTERN.test(input.ref))
       return yield* new SecretRequestError({ reason: "invalid_ref" });
-    const stored = yield* store
-      .get(storeName(input.ref))
-      .pipe(Effect.mapError((cause) => new SecretRequestError({ reason: "read_failed", cause })));
+    const stored = yield* readStored(input.ref);
     const decoded = Option.flatMap(stored, (bytes) =>
       decodeStored(new TextDecoder().decode(bytes)),
     );
@@ -358,9 +368,16 @@ const make = Effect.gen(function* () {
     }
     if (filesDir === undefined) return yield* new SecretRequestError({ reason: "store_failed" });
     const projectId = records.thread.projectId;
+    const fileFor = (ref: SecretRef) => path.join(filesDir, ref.slice(SECRET_REF_PREFIX.length));
+    const isDelivered = (ref: SecretRef) =>
+      fileSystem.exists(fileFor(ref)).pipe(Effect.orElseSucceed(() => false));
+    const wasGiven = Effect.fnUntraced(function* (field: FieldName) {
+      const ref = yield* refFor(input.threadId, item.id, field);
+      return (yield* isDelivered(ref)) || Option.isSome(yield* readStored(ref));
+    });
     const deliver = Effect.fn("SecretRequests.deliverFile")(function* (field: FieldName) {
       const ref = yield* refFor(input.threadId, item.id, field);
-      const file = path.join(filesDir, ref.slice(SECRET_REF_PREFIX.length));
+      const file = fileFor(ref);
       // One use: the file counts as delivered only once the stored copy is gone. A retry with the
       // same clientRequestId gets the file the first call wrote and finishes that removal.
       const removeStored = removeLogged(storeName(ref)).pipe(
@@ -368,9 +385,7 @@ const make = Effect.gen(function* () {
           removed ? Effect.succeed(file) : new SecretRequestError({ reason: "consume_failed" }),
         ),
       );
-      if (yield* fileSystem.exists(file).pipe(Effect.orElseSucceed(() => false))) {
-        return yield* removeStored;
-      }
+      if (yield* isDelivered(ref)) return yield* removeStored;
       // The stored value goes only after the file is complete, so a failed write can retry.
       const value = yield* readRef({ ref, projectId });
       yield* writeSecretFile(filesDir, file, value);
@@ -380,8 +395,12 @@ const make = Effect.gen(function* () {
     return yield* Effect.gen(function* () {
       if (fields === undefined) return { file: yield* deliver(undefined) };
       const files: Record<string, string> = {};
-      for (const field of fields) files[field.name] = yield* deliver(field.name);
-      return { files };
+      const notGiven: Array<string> = [];
+      for (const field of fields) {
+        if (field.optional === true && !(yield* wasGiven(field.name))) notGiven.push(field.name);
+        else files[field.name] = yield* deliver(field.name);
+      }
+      return { files, ...(notGiven.length === 0 ? {} : { notGiven }) };
     }).pipe(consumeLock.withPermits(1));
   });
 

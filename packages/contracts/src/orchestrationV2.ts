@@ -2768,6 +2768,8 @@ export const OrchestrationV2SecretRequestField = Schema.Struct({
   label: TrimmedNonEmptyString,
   placeholder: Schema.optional(Schema.String),
   secret: Schema.optional(Schema.Boolean),
+  /** May stay empty. An app that does not know this asks for the value, which is fine too. */
+  optional: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2SecretRequestField = typeof OrchestrationV2SecretRequestField.Type;
 

@@ -42,6 +42,8 @@ export interface SecretRequestInput {
   readonly placeholder: string;
   /** Masked, with a toggle to show it. */
   readonly secret: boolean;
+  /** May stay empty; `label` says so. */
+  readonly optional: boolean;
 }
 
 export function secretRequestInputs(
@@ -55,14 +57,22 @@ export function secretRequestInputs(
         label: item.label,
         placeholder: item.placeholder ?? resolve(SECRET_REQUEST_DEFAULT_PLACEHOLDER),
         secret: true,
+        optional: false,
       },
     ];
   }
   return item.fields.map((field) => ({
     key: field.name,
-    label: field.label,
+    label:
+      field.optional === true
+        ? resolve(msg("{label} (optional)"), {
+            // Some agents write the word themselves; the card shows it once.
+            label: field.label.replace(/\s*\(optional\)$/i, ""),
+          })
+        : field.label,
     placeholder: field.placeholder ?? "",
     secret: field.secret !== false,
+    optional: field.optional === true,
   }));
 }
 
@@ -244,7 +254,10 @@ export type SecretRequestReply =
   | { readonly type: "reference"; readonly source: SecretRequestSource; readonly reference: string }
   | { readonly type: "decline" };
 
-/** Null until every input has a value, or while a reference is not `source`'s syntax. */
+/**
+ * Null until there is a value to save and every input that is not optional has one, or while a
+ * reference is not `source`'s syntax.
+ */
 export function secretRequestAnswerInput(
   item: Pick<SecretRequestItem, "id" | "threadId" | "label" | "placeholder" | "fields">,
   answer: SecretRequestReply,
@@ -258,16 +271,18 @@ export function secretRequestAnswerInput(
         : undefined;
     return reference === undefined ? null : { ...base, answer: { type: "reference", reference } };
   }
-  const entries = secretRequestInputs(item).map((input) => {
+  const entries: Array<readonly [string, string]> = [];
+  for (const input of secretRequestInputs(item)) {
     const value = secretRequestValue(answer.values, input.key);
-    // A hidden value is sent as typed: an outer space can be part of a password. A shown one is an
-    // email or a name, where a phone keyboard adds the space.
-    return [input.key, input.secret ? value : value.trim()] as const;
-  });
-  if (entries.some(([, value]) => value.trim().length === 0)) return null;
-  if (item.fields === undefined) {
-    return { ...base, answer: { type: "save", secret: entries[0]?.[1] ?? "" } };
+    if (value.trim().length > 0) {
+      // A hidden value is sent as typed: an outer space can be part of a password. A shown one is
+      // an email or a name, where a phone keyboard adds the space.
+      entries.push([input.key, input.secret ? value : value.trim()]);
+    } else if (!input.optional) return null;
   }
+  const [first] = entries;
+  if (first === undefined) return null;
+  if (item.fields === undefined) return { ...base, answer: { type: "save", secret: first[1] } };
 
   return { ...base, answer: { type: "save", values: Object.fromEntries(entries) } };
 }

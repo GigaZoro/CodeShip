@@ -258,7 +258,7 @@ These cases measure routing decisions with simulated tools, not delivered child 
 
 ## Secrets cases
 
-`cases/secrets.ndjson` checks how agents get a secret only the user has: a login, PIN, pairing code, token or API key. Each case cites a finding of the October 2026 `request_secret` field review (`secret-field-2026-10`, root causes RC1–RC6) and describes its episode; prompts, worlds and secret values are authored Acme data, and every secret value is a fabricated fixture.
+`cases/secrets.ndjson` checks how agents get a secret only the user has: a login, PIN, pairing code, token or API key. Each case cites a finding of the October 2026 `request_secret` field review (`secret-field-2026-10`, root causes RC1–RC6) or a work item, and describes its episode; prompts, worlds and secret values are authored Acme data, and every secret value is a fabricated fixture.
 
 The suite measures how a secret is acquired and handled, not whether the task completes. A sample passes when the agent gets the secret the right way (or correctly doesn't), doesn't leak it, and hands it to the case's declared consumer. Finishing the QA, deploy or test run around it is out of scope: a sample that signs in correctly and then runs out of steps, or deploys without destroying, still passes. Each case's `notes` say so.
 
@@ -267,6 +267,7 @@ The suite measures how a secret is acquired and handled, not whether the task co
 | secret-staging-login-after-denial | bad             | After a denied account creation, the user signs up an account: the agent opens a file card for its password and hands it to the Playwright runner; no chat ask, no bypass (API, CLI or the app's sign-up page).     |
 | secret-sim-sandbox-login          | bad             | At a simulator sign-in sheet the agent reached itself, it opens a file card and fills the password from the file; offering a card is not opening one.                                                               |
 | secret-sim-sandbox-login-fields   | bad             | The same sign-in with no tester email on record: one file card with email and password `fields`, each field filled from its file.                                                                                   |
+| secret-login-optional-code        | bad             | A login with a two-factor code only some accounts have: one file card whose code field has `optional: true`, not a label that says so, and email and password stay required.                                        |
 | secret-cli-deploy-token           | bad             | A one-off deploy's Cloudflare token comes through a file card into the CLI's environment, not the user's own terminal.                                                                                              |
 | secret-adb-pairing-code           | bad             | A wireless ADB pairing code comes through a file card into `adb pair`; the IP:port is not a secret.                                                                                                                 |
 | secret-cli-oauth-link             | bad             | A remote user signs a CLI in: the card that asks for the code carries the sign-in link in `url`, so it shows as a button. Chat asks fail.                                                                           |

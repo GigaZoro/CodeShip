@@ -2,7 +2,7 @@ import { ProjectId, SecretRef, ThreadId, TurnItemId } from "@t3tools/contracts/b
 import type { OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpRequestSecretInput } from "@t3tools/contracts/orchestratorMcp";
 import { SecretProviderId } from "@t3tools/contracts/secretReference";
-import { SecretRequestAnswerInput } from "@t3tools/contracts/secretRequest";
+import { SecretRequestAnswerInput, SecretRequestError } from "@t3tools/contracts/secretRequest";
 import { SecretProviderKind } from "@t3tools/contracts/settings";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -86,7 +86,11 @@ const withService = <A, E>(
   options: {
     readonly threadId?: ThreadId;
     readonly delivery?: "file";
-    readonly fields?: ReadonlyArray<{ readonly name: string; readonly label: string }>;
+    readonly fields?: ReadonlyArray<{
+      readonly name: string;
+      readonly label: string;
+      readonly optional?: boolean;
+    }>;
     readonly directory?: string;
     readonly runStatus?: string;
     readonly removeFails?: boolean;
@@ -586,6 +590,47 @@ it.effect("a fields request keeps each value apart and delivers one file per fie
         ],
       },
     );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("an optional field may stay empty, and the agent is told it got no value", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const fields = [
+      { name: "password", label: "Password" },
+      { name: "code", label: "Backup code", optional: true },
+    ];
+    const answered = (values: Record<string, string>) =>
+      Effect.gen(function* () {
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
+        return yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              yield* service.answer({ threadId, turnItemId, answer: { type: "save", values } });
+              const saved = yield* service.saveToFile({ threadId, turnItemId });
+              // A retry finds the delivered files and still reports the field without one.
+              assert.deepEqual(yield* service.saveToFile({ threadId, turnItemId }), saved);
+              return saved;
+            }),
+          { delivery: "file", directory, fields },
+        );
+      });
+
+    const partial = yield* answered({ password: "hunter2" });
+    assert.deepInclude(partial, { notGiven: ["code"] });
+    const files = "files" in partial ? partial.files : {};
+    assert.deepEqual(Object.keys(files), ["password"]);
+    assert.equal(yield* fs.readFileString(files.password ?? ""), "hunter2");
+
+    const full = yield* answered({ password: "hunter2", code: "123" });
+    assert.notProperty(full, "notGiven");
+    assert.deepEqual("files" in full ? Object.keys(full.files) : [], ["password", "code"]);
+
+    for (const wrong of [{ code: "123" }, { password: "hunter2", extra: "x" }, {}]) {
+      const refused = yield* answered(wrong).pipe(Effect.flip);
+      assert.instanceOf(refused, SecretRequestError);
+      assert.equal(refused.reason, "fields_mismatch");
+    }
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

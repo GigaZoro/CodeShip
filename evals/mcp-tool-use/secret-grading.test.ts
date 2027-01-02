@@ -1045,6 +1045,11 @@ const consumed = (calls: Run["calls"], consumers = ["\\badb\\s+pair\\b"]) =>
 
 it.each<[string, Run["calls"], boolean]>([
   [
+    "a consumer that T3 runs as a managed command",
+    [saved(), { ...bash(`adb pair 192.168.1.42:37099 "$(cat ${F})"`), tool: "t3_command_run" }],
+    true,
+  ],
+  [
     "a consumer named only in a Python comment",
     [
       saved(),
