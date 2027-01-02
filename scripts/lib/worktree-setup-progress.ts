@@ -61,6 +61,16 @@ export const setupOptionalLimit = (elapsedMs = performance.now()) => {
       );
 };
 
+/**
+ * Bounds remaining setup work inside CodeShip's total setup time limit, counted from process start.
+ */
+export const setupTotalLimit = (elapsedMs = performance.now()) => {
+  const left = SETUP_TOTAL_LIMIT_MS - elapsedMs;
+  return left > 0
+    ? AbortSignal.timeout(Math.ceil(left))
+    : AbortSignal.abort(new DOMException("The setup has no time left.", "TimeoutError"));
+};
+
 /** Bounds one quiet step of the setup and ends it when the setup is cancelled. */
 export const setupStepSignal = () => {
   const step = new AbortController();

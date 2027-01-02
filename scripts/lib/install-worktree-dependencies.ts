@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
+import { extractWindowsFailurePaths, logWindowsFileHolders } from "./windows-file-holders.ts";
 import {
   checkWindowsWorktreeFiles,
   removeWindowsDependencyStage,
@@ -237,6 +238,36 @@ export const windowsInstallTargetsSafe = async (cwd: string, verified: ReadonlyS
   return true;
 };
 
+const isBusyFileError = (error: unknown): error is NodeJS.ErrnoException =>
+  error instanceof Error && "code" in error && error.code === "EBUSY";
+
+const busyFileErrorPaths = (error: NodeJS.ErrnoException): string[] => {
+  if (typeof error.path === "string" && error.path.length > 0) return [error.path];
+  return extractWindowsFailurePaths(error.message);
+};
+
+const sealWithWindowsBusyRetry = async (
+  root: string,
+  modules: readonly string[],
+  signal: AbortSignal,
+  stagingPath?: string,
+) => {
+  try {
+    return await sealSetupTrees(root, modules, signal, stagingPath);
+  } catch (error) {
+    if (signal.aborted) throw signal.reason;
+    if (!windowsSetupHost || !isBusyFileError(error)) throw error;
+    process.stderr.write(`Dependencies could not be sealed (${error.message}).\n`);
+    const paths = busyFileErrorPaths(error);
+    if (paths.length > 0) {
+      await logWindowsFileHolders(paths, AbortSignal.any([setupCancelSignal, signal]));
+    }
+    if (signal.aborted) throw signal.reason;
+    setupStep("Retrying sealing the installed dependencies");
+    return await sealSetupTrees(root, modules, signal, stagingPath);
+  }
+};
+
 export const inspectWindowsInPlaceModules = async (cwd: string) => {
   const manifests = await localWorkspaceManifests(cwd);
   if (!manifests) return null;
@@ -253,7 +284,7 @@ export const inspectWindowsInPlaceModules = async (cwd: string) => {
   // so a cancelled setup still finishes this check.
   const signal = setupOptionalLimit();
   await checkWindowsWorktreeFiles(cwd, { modules, targets: modules, signal });
-  return sealSetupTrees(cwd, modules, signal);
+  return sealWithWindowsBusyRetry(cwd, modules, signal);
 };
 
 const canRunPreparePrivately = async (cwd: string, manifests: readonly string[]) => {
@@ -542,7 +573,7 @@ export const installWorktreeDependencies = async (
     // Elsewhere the seal is the only check of the links, so it keeps its full step.
     const limit = windowsSetupHost ? setupOptionalLimit() : setupStepSignal();
     let outOfTime = false;
-    const seal = await sealSetupTrees(
+    const seal = await sealWithWindowsBusyRetry(
       payload,
       modules,
       AbortSignal.any([setupCancelSignal, limit]),

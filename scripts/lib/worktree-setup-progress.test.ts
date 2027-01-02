@@ -8,6 +8,7 @@ import {
   setupCheck,
   setupOptionalLimit,
   setupStep,
+  setupTotalLimit,
   startSetupHeartbeat,
 } from "./worktree-setup-progress.ts";
 
@@ -110,6 +111,18 @@ it("stops optional work while the setup still has time to finish", async () => {
   await expect(untilAborted(late)).rejects.toMatchObject({ name: "TimeoutError" });
 
   expect(early.aborted).toBe(false);
+  expect(over.reason).toMatchObject({ name: "TimeoutError" });
+});
+
+it("bounds remaining setup work within the total setup time limit", async () => {
+  const early = setupTotalLimit(0);
+  const late = setupTotalLimit(SETUP_TOTAL_LIMIT_MS - 20);
+  const over = setupTotalLimit(SETUP_TOTAL_LIMIT_MS);
+
+  await expect(untilAborted(late)).rejects.toMatchObject({ name: "TimeoutError" });
+
+  expect(early.aborted).toBe(false);
+  expect(over.aborted).toBe(true);
   expect(over.reason).toMatchObject({ name: "TimeoutError" });
 });
 

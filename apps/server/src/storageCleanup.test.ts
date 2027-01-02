@@ -3111,6 +3111,23 @@ it.live.skipIf(isWindowsHost)("releases a pre-reboot POSIX setup proof and queue
   ),
 );
 
+const SETUP_SCRIPT_FIXTURE_FILES = [
+  "t3.json",
+  "scripts/setup-worktree.ts",
+  "scripts/lib/install-worktree-dependencies.ts",
+  "scripts/lib/check-error.ts",
+  "scripts/lib/pnpm-store-links.ts",
+  "scripts/lib/worktree-setup-progress.ts",
+  "scripts/lib/worktree-setup-proof.ts",
+  "scripts/lib/worktree-identity.ts",
+  "scripts/lib/posix-worktree-metadata.ts",
+  "scripts/lib/windows-file-holders.ts",
+  "scripts/lib/windows-worktree-files.ts",
+  "packages/shared/src/processProbe.ts",
+  "packages/shared/src/processStartTime.ts",
+  "packages/shared/src/windowsSystem.ts",
+] as const;
+
 describe("owned setup output", () => {
   const scenarios = [
     "standard setup only",
@@ -3260,21 +3277,7 @@ describe("owned setup output", () => {
             "packages:\n  - apps/*\n",
           );
           yield* fs.writeFileString(NodePath.join(repo, "pnpm-lock.yaml"), "lockfileVersion: 9\n");
-          for (const file of [
-            "t3.json",
-            "scripts/setup-worktree.ts",
-            "scripts/lib/install-worktree-dependencies.ts",
-            "scripts/lib/check-error.ts",
-            "scripts/lib/pnpm-store-links.ts",
-            "scripts/lib/worktree-setup-progress.ts",
-            "scripts/lib/worktree-setup-proof.ts",
-            "scripts/lib/worktree-identity.ts",
-            "scripts/lib/posix-worktree-metadata.ts",
-            "scripts/lib/windows-worktree-files.ts",
-            "packages/shared/src/processProbe.ts",
-            "packages/shared/src/processStartTime.ts",
-            "packages/shared/src/windowsSystem.ts",
-          ]) {
+          for (const file of SETUP_SCRIPT_FIXTURE_FILES) {
             yield* fs.copyFile(
               NodePath.resolve(import.meta.dirname, "../../../", file),
               NodePath.join(repo, file),
@@ -3354,7 +3357,9 @@ if (process.env.T3_TEST_STORE && !fs.existsSync("node_modules/shared.js")) {
 }
 if (process.env.T3_TEST_STAGE_STREAM && inWindowsStage) {
   fs.writeFileSync("node_modules/.pnpm/example/node_modules/example/index.js:private", "keep");
-  fs.symlinkSync(process.env.T3_TEST_VP, "node_modules/outside", "junction");
+  if (!fs.existsSync("node_modules/outside")) {
+    fs.symlinkSync(process.env.T3_TEST_VP, "node_modules/outside", "junction");
+  }
   if (process.env.T3_TEST_FAIL_STAGE) throw new Error("failed private install");
 }
 // pnpm writes the paths of its records and command shims in full on Windows only.
@@ -3753,7 +3758,11 @@ process.getBuiltinModule("node:module").syncBuiltinESMExports();`,
               );
             expect(setup.output).not.toContain("-EncodedCommand");
             expect(yield* fs.readFileString(installLog)).toBe(
-              failStage ? "stage\n" : "stage\ninstall\n",
+              failStage
+                ? "stage\nstage\n"
+                : failFallback
+                  ? "stage\ninstall\ninstall\n"
+                  : "stage\ninstall\n",
             );
             expect(yield* fs.exists(setupStage), setup.output).toBe(false);
             expect(
@@ -3771,7 +3780,9 @@ process.getBuiltinModule("node:module").syncBuiltinESMExports();`,
               yield* command(worktree, ["commit", "--allow-empty", "-m", "Advance before retry"]);
               const retry = yield* runSetup();
               expect(retry.success).toBe(false);
-              expect(yield* fs.readFileString(installLog)).toBe("stage\ninstall\nstage\ninstall\n");
+              expect(yield* fs.readFileString(installLog)).toBe(
+                "stage\ninstall\ninstall\nstage\ninstall\ninstall\n",
+              );
               expect(yield* fs.exists(setupStage), retry.output).toBe(false);
               expect(yield* fs.readFileString(sentinel)).toBe("keep");
               return;
@@ -4301,6 +4312,697 @@ process.getBuiltinModule("node:module").syncBuiltinESMExports();`,
         ),
       ),
   );
+});
+
+describe("Windows worktree setup reruns", () => {
+  interface SetupRerunFixtureOptions {
+    readonly simulateWindows?: boolean | undefined;
+    readonly dirtyPnpmfile?: boolean | undefined;
+    readonly failAttempts?: number | undefined;
+    readonly firstError?: string | undefined;
+    readonly secondError?: string | undefined;
+    readonly checkNoGraphics?: boolean | undefined;
+    readonly checkReuse?: boolean | undefined;
+    readonly hangInstallPipe?: string | undefined;
+    readonly hangHolderPipe?: string | undefined;
+    readonly sealStageErrors?:
+      | ReadonlyArray<{
+          readonly code: string;
+          readonly path: string;
+          readonly message: string;
+        }>
+      | undefined;
+    readonly sealWorktreeErrors?:
+      | ReadonlyArray<{
+          readonly code: string;
+          readonly path: string;
+          readonly message: string;
+        }>
+      | undefined;
+    readonly clockOffsetMinutes?: number | undefined;
+  }
+
+  const createSetupRerunFixture = (options: SetupRerunFixtureOptions = {}) =>
+    Effect.gen(function* () {
+      const fixture = yield* cleanupFixture(undefined, true);
+      fixture.disable();
+      const { fs, repo, command } = fixture;
+      const worktree = yield* fs.realPath(fixture.worktree);
+      yield* fs.writeFileString(
+        NodePath.join(repo, ".gitignore"),
+        ".env\n.npmrc\nnode_modules/\n.t3/\n",
+      );
+      yield* fs.makeDirectory(NodePath.join(repo, "scripts/lib"), { recursive: true });
+      yield* fs.makeDirectory(NodePath.join(repo, "packages/shared/src"), { recursive: true });
+      yield* fs.makeDirectory(NodePath.join(repo, "apps/server"), { recursive: true });
+      yield* fs.writeFileString(NodePath.join(repo, "apps/server/package.json"), "{}");
+      yield* fs.writeFileString(
+        NodePath.join(repo, "pnpm-workspace.yaml"),
+        "packages:\n  - apps/*\n",
+      );
+      yield* fs.writeFileString(NodePath.join(repo, "pnpm-lock.yaml"), "lockfileVersion: 9\n");
+      for (const file of SETUP_SCRIPT_FIXTURE_FILES) {
+        yield* fs.copyFile(
+          NodePath.resolve(import.meta.dirname, "../../../", file),
+          NodePath.join(repo, file),
+        );
+      }
+      yield* command(repo, ["add", "."]);
+      yield* command(repo, ["commit", "-m", "Configure setup rerun fixture"]);
+      yield* command(worktree, ["merge", "--ff-only", "main"]);
+      if (options.dirtyPnpmfile) {
+        yield* fs.writeFileString(NodePath.join(worktree, ".pnpmfile.cjs"), "use live checkout");
+      }
+
+      const binDir = yield* fs.makeTempDirectoryScoped({ prefix: "setup-rerun-vp-" });
+      const installLog = NodePath.join(binDir, "install.log");
+      const holderLog = NodePath.join(binDir, "holder.log");
+      const sealLog = NodePath.join(binDir, "seal.log");
+      const attemptFile = NodePath.join(binDir, "attempts.txt");
+      yield* fs.writeFileString(
+        NodePath.join(binDir, "install.mjs"),
+        String.raw`import * as fs from "node:fs";
+import * as net from "node:net";
+import * as path from "node:path";
+
+const cwd = process.cwd();
+const inStage = cwd.includes(path.sep + "setup-stage" + path.sep);
+fs.appendFileSync(process.env.T3_TEST_INSTALL_LOG, (inStage ? "stage" : "install") + "\n");
+
+if (process.env.T3_TEST_CHECK_NO_GRAPHICS === "1" && process.env.NO_GRAPHICS !== "1") {
+  process.stderr.write("missing NO_GRAPHICS=1\n");
+  process.exit(1);
+}
+
+if (process.env.T3_TEST_HANG_INSTALL) {
+  const pipe = net.connect(process.env.T3_TEST_HANG_INSTALL, () => pipe.write(String(process.pid)));
+  pipe.on("error", () => {});
+  pipe.on("close", () => process.exit(1));
+  setInterval(() => {}, 60_000);
+  await new Promise(() => {});
+}
+
+const attemptPath = process.env.T3_TEST_ATTEMPT_FILE;
+const attempt = (fs.existsSync(attemptPath) ? Number(fs.readFileSync(attemptPath, "utf8")) : 0) + 1;
+fs.writeFileSync(attemptPath, String(attempt));
+
+const reuseMarker = path.join(cwd, "node_modules", ".pnpm", "reused-from-attempt-1.txt");
+if (attempt === 1 && process.env.T3_TEST_CHECK_REUSE === "1") {
+  fs.mkdirSync(path.dirname(reuseMarker), { recursive: true });
+  fs.writeFileSync(reuseMarker, "already-imported");
+}
+if (attempt === 2 && process.env.T3_TEST_CHECK_REUSE === "1") {
+  if (!fs.existsSync(reuseMarker) || fs.readFileSync(reuseMarker, "utf8") !== "already-imported") {
+    process.stderr.write("attempt 2 did not reuse attempt 1 files\n");
+    process.exit(1);
+  }
+}
+
+const failAttempts = Number(process.env.T3_TEST_FAIL_ATTEMPTS || "0");
+if (attempt <= failAttempts) {
+  const message =
+    attempt === 1
+      ? process.env.T3_TEST_FIRST_ERROR || "first install failure"
+      : process.env.T3_TEST_SECOND_ERROR || "second install failure";
+  process.stderr.write(message + "\n");
+  process.exit(1);
+}
+
+fs.mkdirSync("node_modules/.pnpm/example/node_modules/example", { recursive: true });
+fs.mkdirSync("apps/server/node_modules", { recursive: true });
+fs.writeFileSync("apps/server/node_modules/helper.js", "module");
+fs.writeFileSync("node_modules/.pnpm/example/node_modules/example/index.js", "module");
+fs.writeFileSync("node_modules/shared-dependency.js", "other installed module");
+if (!fs.existsSync("node_modules/example")) {
+  const target = ".pnpm/example/node_modules/example";
+  fs.symlinkSync(
+    process.platform === "win32" ? path.resolve("node_modules", target) : target,
+    "node_modules/example",
+    process.platform === "win32" ? "junction" : "dir",
+  );
+}
+fs.writeFileSync(
+  "node_modules/.modules.yaml",
+  JSON.stringify({
+    virtualStoreDir: process.platform === "win32" ? path.join(cwd, "node_modules/.pnpm") : ".pnpm",
+  }),
+);
+fs.writeFileSync(
+  "node_modules/.pnpm-workspace-state-v1.json",
+  JSON.stringify({
+    projects: { [cwd]: {}, [path.join(cwd, "apps/server")]: {} },
+    pnpmfiles: [path.join(cwd, ".pnpmfile.cjs")],
+  }),
+);
+`,
+      );
+      for (const [name, body] of [
+        ["vp", '#!/bin/sh\nexec "$T3_TEST_NODE" "$T3_TEST_VP/install.mjs"\n'],
+        ["vp.cmd", '@"%T3_TEST_NODE%" "%T3_TEST_VP%\\install.mjs"\r\n'],
+      ] as const) {
+        yield* fs.writeFileString(NodePath.join(binDir, name), body, { mode: 0o755 });
+      }
+
+      const simulateWindows = options.simulateWindows ?? !isWindowsHost;
+      const sealErrors = options.sealStageErrors ?? [];
+      const sealWorktreeErrors = options.sealWorktreeErrors ?? [];
+      const preludeParts: string[] = [];
+      if (options.clockOffsetMinutes !== undefined) {
+        preludeParts.push(
+          `const _now = performance.now.bind(performance); performance.now = () => _now() + ${options.clockOffsetMinutes} * 60_000;`,
+        );
+      }
+      if (simulateWindows && !isWindowsHost) {
+        preludeParts.push(String.raw`
+const _os = process.getBuiltinModule("node:os");
+const _mod = process.getBuiltinModule("node:module");
+const _cp = process.getBuiltinModule("node:child_process");
+const _events = process.getBuiltinModule("node:events");
+const _stream = process.getBuiltinModule("node:stream");
+const _fs = process.getBuiltinModule("node:fs");
+const _net = process.getBuiltinModule("node:net");
+_os.platform = () => "win32";
+_mod.registerHooks({
+  load(url, context, nextLoad) {
+    if (url.endsWith("/scripts/lib/windows-worktree-files.ts")) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: [
+          'import * as NodeFSP from "node:fs/promises";',
+          "export const windowsSetupHost = true;",
+          "export class WindowsWorktreeInspectionError extends Error {",
+          "  constructor(check) { super(check); this.check = check; }",
+          "}",
+          "export const checkWindowsWorktreeFiles = async () => {};",
+          "export const removeWindowsDependencyStage = async (stage) => {",
+          "  await NodeFSP.rm(stage, { recursive: true, force: true });",
+          "};",
+        ].join("\n"),
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+const _realSpawn = _cp.spawn;
+_cp.spawn = function (command, args, opts) {
+  if (String(command).toLowerCase().endsWith("powershell.exe")) {
+    const child = new _events.EventEmitter();
+    child.stdin = new _stream.PassThrough();
+    child.stdout = new _stream.PassThrough();
+    child.stderr = new _stream.PassThrough();
+    let pipe = null;
+    let closed = false;
+    child.kill = () => {
+      if (closed) return true;
+      closed = true;
+      try { pipe?.destroy(); } catch {}
+      setImmediate(() => child.emit("close", null, "SIGTERM"));
+      return true;
+    };
+    const chunks = [];
+    child.stdin.on("data", (chunk) => chunks.push(chunk.toString("utf8")));
+    child.stdin.on("end", () => {
+      const joined = chunks.join("");
+      const nl = joined.indexOf("\n");
+      const payload = nl === -1 ? { paths: [] } : JSON.parse(joined.slice(nl + 1));
+      const paths = Array.isArray(payload.paths) ? payload.paths : [];
+      if (process.env.T3_TEST_HOLDER_LOG) {
+        _fs.appendFileSync(process.env.T3_TEST_HOLDER_LOG, JSON.stringify(paths) + "\n");
+      }
+      if (process.env.T3_TEST_HANG_HOLDER) {
+        pipe = _net.connect(process.env.T3_TEST_HANG_HOLDER, () => pipe.write("holder"));
+        pipe.on("error", () => {});
+        return;
+      }
+      if (closed) return;
+      closed = true;
+      const response = {
+        ok: true,
+        results: paths.map((p) => ({
+          path: p,
+          holders: [
+            {
+              pid: 4321,
+              name: "MsMpEng",
+              app: "Antimalware Service Executable",
+              service: "WinDefend",
+            },
+          ],
+        })),
+      };
+      child.stdout.end(JSON.stringify(response) + "\n");
+      setImmediate(() => child.emit("close", 0, null));
+    });
+    return child;
+  }
+  return _realSpawn.call(this, command, args, opts);
+};
+_mod.syncBuiltinESMExports();
+`);
+      }
+      if (sealErrors.length > 0 || sealWorktreeErrors.length > 0 || options.hangHolderPipe) {
+        preludeParts.push(`
+const _wt = process.getBuiltinModule("node:worker_threads");
+const _wtMod = process.getBuiltinModule("node:module");
+const _wtEvents = process.getBuiltinModule("node:events");
+const _wtFs = process.getBuiltinModule("node:fs");
+const _RealWorker = _wt.Worker;
+const _sealErrors = ${JSON.stringify(sealErrors)};
+const _sealWorktreeErrors = ${JSON.stringify(sealWorktreeErrors)};
+let _stageSealIndex = 0;
+let _worktreeSealIndex = 0;
+_wt.Worker = function WrappedWorker(filename, workerOptions) {
+  if (workerOptions?.workerData?.cacheSlots === "seal") {
+    const isStage = workerOptions.workerData.stagingPath !== undefined;
+    if (process.env.T3_TEST_SEAL_LOG) {
+      _wtFs.appendFileSync(process.env.T3_TEST_SEAL_LOG, (isStage ? "stage" : "worktree") + "\\n");
+    }
+    const injected = isStage
+      ? _stageSealIndex < _sealErrors.length
+        ? _sealErrors[_stageSealIndex++]
+        : undefined
+      : _worktreeSealIndex < _sealWorktreeErrors.length
+        ? _sealWorktreeErrors[_worktreeSealIndex++]
+        : undefined;
+    if (injected) {
+      const fake = new _wtEvents.EventEmitter();
+      fake.terminate = async () => 0;
+      setImmediate(() => {
+        const err = Object.assign(new Error(injected.message), {
+          code: injected.code,
+          errno: -4082,
+          syscall: "open",
+          path: injected.path,
+        });
+        fake.emit("error", err);
+        fake.emit("exit", 1);
+      });
+      return fake;
+    }
+  }
+  return new _RealWorker(filename, workerOptions);
+};
+_wtMod.syncBuiltinESMExports();
+`);
+      }
+
+      const hostEnvEntries = Object.entries(process.env);
+      const hostPath = hostEnvEntries.find(([name]) => name.toUpperCase() === "PATH")?.[1] ?? "";
+      const env: NodeJS.ProcessEnv = {
+        ...Object.fromEntries(hostEnvEntries.filter(([name]) => name.toUpperCase() !== "PATH")),
+        T3_TEST_NODE: process.execPath,
+        T3_TEST_VP: binDir,
+        T3_TEST_INSTALL_LOG: installLog,
+        T3_TEST_HOLDER_LOG: holderLog,
+        T3_TEST_SEAL_LOG: sealLog,
+        T3_TEST_ATTEMPT_FILE: attemptFile,
+        T3_TEST_FAIL_ATTEMPTS: String(options.failAttempts ?? 0),
+        T3_TEST_FIRST_ERROR: options.firstError ?? "",
+        T3_TEST_SECOND_ERROR: options.secondError ?? "",
+        T3_TEST_CHECK_NO_GRAPHICS: options.checkNoGraphics ? "1" : "",
+        T3_TEST_CHECK_REUSE: options.checkReuse ? "1" : "",
+        T3_TEST_HANG_INSTALL: options.hangInstallPipe ?? "",
+        T3_TEST_HANG_HOLDER: options.hangHolderPipe ?? "",
+        T3CODE_PROJECT_ROOT: repo,
+        PATH: binDir + NodePath.delimiter + hostPath,
+      };
+      const nodeArgs =
+        preludeParts.length > 0
+          ? [
+              "--input-type=module",
+              "-e",
+              `${preludeParts.join("\n")}\nawait import("./scripts/setup-worktree.ts");`,
+            ]
+          : ["scripts/setup-worktree.ts"];
+      const done = NodePath.join(worktree, ".t3/setup-done");
+      const failed = NodePath.join(worktree, ".t3/setup-failed");
+      const inPlaceMarker = NodePath.join(worktree, ".t3/setup-install-in-place");
+      const proof = (yield* command(worktree, [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "t3-setup-proof-v1",
+      ])).stdout.trim();
+
+      const runSetup = () =>
+        Effect.promise(
+          () =>
+            new Promise<{ success: boolean; output: string }>((resolve) => {
+              NodeChildProcess.execFile(
+                process.execPath,
+                nodeArgs,
+                { cwd: worktree, env },
+                (error, stdout, stderr) => resolve({ success: !error, output: stdout + stderr }),
+              );
+            }),
+        );
+
+      return {
+        fs,
+        repo,
+        worktree,
+        env,
+        nodeArgs,
+        installLog,
+        holderLog,
+        sealLog,
+        done,
+        failed,
+        inPlaceMarker,
+        proof,
+        runSetup,
+      };
+    });
+
+  it.live(
+    "reruns a failed private-copy install once on Windows, reuses imported files, and logs the file holder",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const storeFile = String.raw`C:\pnpm-store\files\ab\cdef0123456789`;
+          const stageFile = String.raw`C:\worktree\.t3\setup-stage\repo\node_modules\.pnpm\pkg\settings.d.ts.map`;
+          const f = yield* createSetupRerunFixture({
+            failAttempts: 1,
+            firstError: `failed to import "${storeFile}" to "${stageFile}": The process cannot access the file because it is being used by another process. (os error 32)`,
+            checkNoGraphics: true,
+            checkReuse: true,
+          });
+          const result = yield* f.runSetup();
+          expect(result.success, result.output).toBe(true);
+          expect(yield* f.fs.readFileString(f.installLog)).toBe("stage\nstage\n");
+          expect(yield* f.fs.exists(f.done)).toBe(true);
+          expect(yield* f.fs.exists(f.failed)).toBe(false);
+          const proof = JSON.parse(yield* f.fs.readFileString(f.proof));
+          expect(proof.inPlace).toBeUndefined();
+          expect(yield* f.fs.readFileString(f.done)).toBe(proof.marker);
+          if (!isWindowsHost) {
+            expect(JSON.parse((yield* f.fs.readFileString(f.holderLog)).trim())).toEqual([
+              storeFile,
+              stageFile,
+            ]);
+            expect(result.output).toContain(
+              'MsMpEng (pid 4321, app "Antimalware Service Executable", service WinDefend)',
+            );
+          }
+        }),
+      ),
+  );
+
+  it.live(
+    "reruns a failed private-copy install once on Windows without classifying the error",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const f = yield* createSetupRerunFixture({
+            failAttempts: 1,
+            firstError: "unrecognized transient installer exit",
+          });
+          const result = yield* f.runSetup();
+          expect(result.success, result.output).toBe(true);
+          expect(yield* f.fs.readFileString(f.installLog)).toBe("stage\nstage\n");
+          expect(yield* f.fs.exists(f.holderLog)).toBe(false);
+        }),
+      ),
+  );
+
+  it.live(
+    "reruns a failed in-place install once on Windows, reuses imported files, and logs the file holder",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const busyFile = String.raw`C:\worktree\node_modules\effect\ai-docs\src\index.md`;
+          const f = yield* createSetupRerunFixture({
+            dirtyPnpmfile: true,
+            failAttempts: 1,
+            firstError: `EBUSY: resource busy or locked, open '${busyFile}'`,
+            checkReuse: true,
+          });
+          const result = yield* f.runSetup();
+          expect(result.success, result.output).toBe(true);
+          expect(yield* f.fs.readFileString(f.installLog)).toBe("install\ninstall\n");
+          expect(yield* f.fs.exists(f.done)).toBe(true);
+          expect(yield* f.fs.exists(f.failed)).toBe(false);
+          expect(yield* f.fs.exists(f.inPlaceMarker)).toBe(false);
+          const proof = JSON.parse(yield* f.fs.readFileString(f.proof));
+          expect(proof.inPlace).toBe(true);
+          if (!isWindowsHost) {
+            expect(JSON.parse((yield* f.fs.readFileString(f.holderLog)).trim())).toEqual([
+              busyFile,
+            ]);
+            expect(result.output).toContain("MsMpEng (pid 4321");
+          }
+        }),
+      ),
+  );
+
+  it.live.each(["private-copy", "in-place"] as const)(
+    "fails setup with the second error message and no third attempt when %s install fails twice",
+    (mode) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const f = yield* createSetupRerunFixture({
+            dirtyPnpmfile: mode === "in-place",
+            failAttempts: 2,
+            firstError: "first attempt error detail",
+            secondError: "second attempt error detail",
+          });
+          const result = yield* f.runSetup();
+          expect(result.success, result.output).toBe(false);
+          const expectedEntry = mode === "in-place" ? "install\n" : "stage\n";
+          expect(yield* f.fs.readFileString(f.installLog)).toBe(expectedEntry.repeat(2));
+          expect(yield* f.fs.exists(f.done)).toBe(false);
+          expect(yield* f.fs.exists(f.inPlaceMarker)).toBe(false);
+          const failedText = yield* f.fs.readFileString(f.failed);
+          expect(failedText).toContain("second attempt error detail");
+          expect(failedText).not.toContain("first attempt error detail");
+        }),
+      ),
+  );
+
+  it.live(
+    "reruns sealing once on EBUSY on Windows, logs the file holder, and keeps the sealed copy",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const busyFile = String.raw`C:\worktree\.t3\setup-stage\payload\node_modules\unbash\dist\ansi-c.js`;
+          const f = yield* createSetupRerunFixture({
+            sealStageErrors: [
+              {
+                code: "EBUSY",
+                path: busyFile,
+                message: `EBUSY: resource busy or locked, open '${busyFile}'`,
+              },
+            ],
+          });
+          const result = yield* f.runSetup();
+          expect(result.success, result.output).toBe(true);
+          expect(yield* f.fs.readFileString(f.installLog)).toBe("stage\n");
+          expect(yield* f.fs.readFileString(f.sealLog)).toBe("stage\nstage\n");
+          const proof = JSON.parse(yield* f.fs.readFileString(f.proof));
+          expect(proof.inPlace).toBeUndefined();
+          expect(yield* f.fs.readFileString(f.done)).toBe(proof.marker);
+          if (!isWindowsHost) {
+            expect(JSON.parse((yield* f.fs.readFileString(f.holderLog)).trim())).toEqual([
+              busyFile,
+            ]);
+            expect(result.output).toContain("MsMpEng (pid 4321");
+          }
+        }),
+      ),
+  );
+
+  it.live("reruns in-place sealing once on EBUSY on Windows and logs the file holder", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const inPlaceBusy = String.raw`C:\worktree\node_modules\unbash\dist\in-place.js`;
+        const inPlace = yield* createSetupRerunFixture({
+          dirtyPnpmfile: true,
+          sealWorktreeErrors: [
+            {
+              code: "EBUSY",
+              path: inPlaceBusy,
+              message: `EBUSY: resource busy or locked, open '${inPlaceBusy}'`,
+            },
+          ],
+        });
+        const inPlaceResult = yield* inPlace.runSetup();
+        expect(inPlaceResult.success, inPlaceResult.output).toBe(true);
+        expect(yield* inPlace.fs.readFileString(inPlace.installLog)).toBe("install\n");
+        expect(yield* inPlace.fs.readFileString(inPlace.sealLog)).toBe("worktree\nworktree\n");
+        const inPlaceProof = JSON.parse(yield* inPlace.fs.readFileString(inPlace.proof));
+        expect(inPlaceProof.inPlace).toBe(true);
+        if (!isWindowsHost) {
+          expect(JSON.parse((yield* inPlace.fs.readFileString(inPlace.holderLog)).trim())).toEqual([
+            inPlaceBusy,
+          ]);
+        }
+      }),
+    ),
+  );
+
+  it.live("stops retrying sealing after a second EBUSY and reports the second error", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const firstBusy = String.raw`C:\worktree\.t3\setup-stage\payload\node_modules\first-busy.js`;
+        const secondBusy = String.raw`C:\worktree\.t3\setup-stage\payload\node_modules\second-busy.js`;
+        const busyTwice = yield* createSetupRerunFixture({
+          sealStageErrors: [
+            {
+              code: "EBUSY",
+              path: firstBusy,
+              message: `EBUSY: resource busy or locked, open '${firstBusy}'`,
+            },
+            {
+              code: "EBUSY",
+              path: secondBusy,
+              message: `EBUSY: resource busy or locked, open '${secondBusy}'`,
+            },
+          ],
+        });
+        const busyResult = yield* busyTwice.runSetup();
+        expect(busyResult.success, busyResult.output).toBe(true);
+        expect(yield* busyTwice.fs.readFileString(busyTwice.installLog)).toBe("stage\ninstall\n");
+        const busyStageSeals = (yield* busyTwice.fs.readFileString(busyTwice.sealLog))
+          .trim()
+          .split("\n")
+          .filter((entry) => entry === "stage");
+        expect(busyStageSeals).toHaveLength(2);
+        expect(busyResult.output).toContain(secondBusy);
+      }),
+    ),
+  );
+
+  it.live("does not retry non-EBUSY sealing errors", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const accessFile = String.raw`C:\worktree\.t3\setup-stage\payload\node_modules\denied.js`;
+        const nonBusy = yield* createSetupRerunFixture({
+          sealStageErrors: [
+            {
+              code: "EACCES",
+              path: accessFile,
+              message: `EACCES: permission denied, open '${accessFile}'`,
+            },
+          ],
+        });
+        const nonBusyResult = yield* nonBusy.runSetup();
+        expect(nonBusyResult.success, nonBusyResult.output).toBe(true);
+        const nonBusyStageSeals = (yield* nonBusy.fs.readFileString(nonBusy.sealLog))
+          .trim()
+          .split("\n")
+          .filter((entry) => entry === "stage");
+        expect(nonBusyStageSeals).toHaveLength(1);
+      }),
+    ),
+  );
+
+  it.live("skips the install rerun when no time remains inside the setup time limit", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const f = yield* createSetupRerunFixture({
+          failAttempts: 1,
+          firstError: "first budget-exhausted error",
+          clockOffsetMinutes: 31,
+        });
+        const result = yield* f.runSetup();
+        expect(result.success, result.output).toBe(false);
+        expect(yield* f.fs.readFileString(f.installLog)).toBe("stage\n");
+        expect(yield* f.fs.exists(f.done)).toBe(false);
+        expect(yield* f.fs.readFileString(f.failed)).toContain("first budget-exhausted error");
+        expect(result.output).toContain("no time left");
+      }),
+    ),
+  );
+
+  describe.skipIf(isWindowsHost)("POSIX cancellation and platform controls", () => {
+    it.live.each(["install", "holder-lookup", "sealing"] as const)(
+      "stops immediately on cancellation during %s without starting a rerun",
+      (phase) =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            const gate = yield* processPipe;
+            const busyFile = String.raw`C:\pnpm-store\files\ab\cdef`;
+            const f = yield* createSetupRerunFixture({
+              failAttempts: phase === "holder-lookup" ? 1 : 0,
+              firstError:
+                phase === "holder-lookup"
+                  ? `failed to import "${busyFile}" to "C:\\stage\\a.js": in use (os error 32)`
+                  : "",
+              hangInstallPipe: phase === "install" ? gate.path : undefined,
+              hangHolderPipe:
+                phase === "holder-lookup" || phase === "sealing" ? gate.path : undefined,
+              sealStageErrors:
+                phase === "sealing"
+                  ? [
+                      {
+                        code: "EBUSY",
+                        path: busyFile,
+                        message: `EBUSY: resource busy or locked, open '${busyFile}'`,
+                      },
+                    ]
+                  : [],
+            });
+            const running = yield* Effect.acquireRelease(
+              Effect.sync(() =>
+                NodeChildProcess.spawn(process.execPath, f.nodeArgs, {
+                  cwd: f.worktree,
+                  detached: true,
+                  env: f.env,
+                  stdio: ["ignore", "pipe", "pipe"],
+                }),
+              ),
+              (child) => Effect.sync(() => ownProcessGroup(child, undefined).signal("SIGKILL")),
+            );
+            let output = "";
+            const read = (chunk: Buffer) => (output += chunk.toString("utf8"));
+            running.stdout.on("data", read);
+            running.stderr.on("data", read);
+            const closed = new Promise<number | null>((resolve, reject) => {
+              running.once("error", reject);
+              running.once("close", resolve);
+            });
+            yield* Effect.raceFirst(
+              gate.started,
+              Effect.promise(() => closed).pipe(
+                Effect.flatMap((code) =>
+                  Effect.die(
+                    new Error(`Setup exited (${code}) before reaching ${phase}:\n${output}`),
+                  ),
+                ),
+              ),
+            );
+            ownProcessGroup(running, undefined).signal("SIGTERM");
+            const code = yield* Effect.promise(() => closed);
+            yield* gate.ended;
+            expect(code, output).not.toBe(0);
+            expect(output).toContain("Cancelled by SIGTERM.");
+            expect(yield* f.fs.exists(f.done)).toBe(false);
+            expect(yield* f.fs.readFileString(f.installLog)).toBe("stage\n");
+            if (phase === "sealing") {
+              expect(yield* f.fs.readFileString(f.sealLog)).toBe("stage\n");
+            }
+          }),
+        ),
+    );
+
+    it.live("does not rerun a failed install on POSIX", () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const f = yield* createSetupRerunFixture({
+            simulateWindows: false,
+            failAttempts: 1,
+            firstError: "posix first failure",
+          });
+          const result = yield* f.runSetup();
+          expect(result.success, result.output).toBe(false);
+          expect(yield* f.fs.readFileString(f.installLog)).toBe("stage\n");
+          expect(yield* f.fs.exists(f.done)).toBe(false);
+          expect(yield* f.fs.readFileString(f.failed)).toContain("posix first failure");
+        }),
+      ),
+    );
+  });
 });
 
 const AUTO_MERGE_KINDS = [

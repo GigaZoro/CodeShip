@@ -27,6 +27,7 @@ import {
   sampleCopiedPackages,
   shareStoreFiles,
 } from "./lib/pnpm-store-links.ts";
+import { extractWindowsFailurePaths, logWindowsFileHolders } from "./lib/windows-file-holders.ts";
 import {
   checkWindowsWorktreeFiles,
   removeWindowsDependencyStage,
@@ -39,6 +40,7 @@ import {
   setupCheck,
   setupOptionalLimit,
   setupStep,
+  setupTotalLimit,
   startSetupHeartbeat,
 } from "./lib/worktree-setup-progress.ts";
 import {
@@ -260,14 +262,24 @@ const requireActive = async () => {
   if (cancelSignal) throw new Error(`Cancelled by ${cancelSignal}.`);
 };
 
-const install = async (cwd: string) => {
+const installOnce = async (
+  cwd: string,
+  deadline?: AbortSignal,
+): Promise<{ readonly error: Error; readonly output: string } | undefined> => {
   await requireActive();
+  if (deadline?.aborted) {
+    throw new Error("The setup reached its time limit before retrying the dependency install.");
+  }
   // Closed stdin and --yes keep pnpm unattended. The shell also handles Windows vp shims.
   const child = NodeChildProcess.spawn("vp i --frozen-lockfile -- --yes", {
     cwd,
     shell: true,
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, T3CODE_WORKTREE_PATH: cwd },
+    env: {
+      ...process.env,
+      T3CODE_WORKTREE_PATH: cwd,
+      ...(isWindows ? { NO_GRAPHICS: "1" } : {}),
+    },
   });
   activeInstall = child;
   let output = "";
@@ -283,14 +295,80 @@ const install = async (cwd: string) => {
   }
   try {
     const status = await new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", resolve);
+      const cleanup = () => {
+        deadline?.removeEventListener("abort", onDeadline);
+        child.off("error", onError);
+        child.off("close", onClose);
+        child.off("exit", onExit);
+      };
+      const onError = (error: Error) => {
+        cleanup();
+        reject(error);
+      };
+      const onClose = (code: number | null) => {
+        cleanup();
+        resolve(code);
+      };
+      const onExit = (code: number | null) => {
+        if (!deadline?.aborted) return;
+        cleanup();
+        resolve(code);
+      };
+      const onDeadline = () => {
+        try {
+          child.kill();
+        } catch {
+          // Child may have already exited.
+        }
+        if (child.exitCode !== null || child.signalCode !== null) {
+          cleanup();
+          resolve(child.exitCode);
+        }
+      };
+      deadline?.addEventListener("abort", onDeadline, { once: true });
+      child.once("error", onError);
+      child.once("close", onClose);
+      child.once("exit", onExit);
     });
     await requireActive();
-    if (status !== 0) throw new Error(output.trimEnd().split("\n").slice(-30).join("\n"));
+    if (deadline?.aborted) {
+      throw new Error("The setup reached its time limit while retrying the dependency install.");
+    }
+    if (status !== 0) {
+      return {
+        error: new Error(output.trimEnd().split("\n").slice(-30).join("\n")),
+        output,
+      };
+    }
+    return undefined;
   } finally {
     activeInstall = undefined;
   }
+};
+
+const install = async (cwd: string) => {
+  const first = await installOnce(cwd);
+  if (!first) return;
+  if (!isWindows) throw first.error;
+  await requireActive();
+  const remaining = setupTotalLimit();
+  const requireRemainingTime = () => {
+    if (!remaining.aborted) return;
+    process.stderr.write(
+      "Dependency install failed with no time left inside the setup time limit for a rerun.\n",
+    );
+    throw first.error;
+  };
+  requireRemainingTime();
+  const paths = extractWindowsFailurePaths(first.output);
+  if (paths.length > 0) {
+    await logWindowsFileHolders(paths, AbortSignal.any([setupCancelSignal, remaining]));
+  }
+  await requireActive();
+  requireRemainingTime();
+  setupStep("Retrying the dependency install");
+  const second = await installOnce(cwd, remaining);
+  if (second) throw second.error;
 };
 
 const installInPlace = async (verified: ReadonlySet<string>) => {
