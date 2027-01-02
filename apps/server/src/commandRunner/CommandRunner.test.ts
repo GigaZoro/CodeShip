@@ -34,7 +34,7 @@ import {
   signalProcessGroup,
 } from "@t3tools/shared/processGroup";
 import { overrideEnvironment } from "@t3tools/shared/shell";
-import { AgentScope } from "@t3tools/shared/AgentScope";
+import { AgentScope, type AgentScopeShape } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import {
@@ -964,6 +964,53 @@ const posixStartOf = (pid: number) => {
   }
 };
 
+/** A Vitest file whose one test fails at a known place, and the shell and command that run it. */
+const vitestChoice = (workspace: string) =>
+  Effect.gen(function* () {
+    const platform = yield* HostProcess.Platform;
+    const file = NodePath.join(workspace, "choice.test.js");
+    const fixture = `describe("choice", () => {
+  it("uses the default", () => {
+    expect(false).toBe(true);
+  });
+  it.skip("unrelated", () => {});
+});`;
+    const vitest = NodePath.join(
+      NodePath.dirname(
+        NodeModule.createRequire(import.meta.resolve("vite-plus/test")).resolve(
+          "vitest/package.json",
+        ),
+      ),
+      "vitest.mjs",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(workspace, "vitest.config.mjs"),
+      "export default { test: { globals:true } };",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(workspace, isWindowsHost ? "vitest.cmd" : "vitest"),
+      isWindowsHost
+        ? '@node "%FIXTURE_VITEST%" %*\r\n'
+        : '#!/bin/sh\nexec node "$FIXTURE_VITEST" "$@"\n',
+      { mode: 0o700 },
+    );
+    const shell = providerShell((_cwd, inherited) =>
+      Effect.succeed(
+        overrideEnvironment(
+          inherited,
+          {
+            PATH: workspace + NodePath.delimiter + (inherited.PATH ?? inherited.Path ?? ""),
+            FIXTURE_VITEST: vitest,
+          },
+          platform,
+        ),
+      ),
+    );
+    const expectedAssertion = { testName: "choice > uses the default", line: 3, column: 19 };
+    const command = "vitest run choice.test.js";
+    return { file, fixture, shell, expectedAssertion, command };
+  });
+
 /** Polls until the test writes `go`, or exits once teardown removes the workspace. */
 const WAIT_FOR_GO = 'until [ -e go ]; do [ -d "$PWD" ] || exit 0; sleep 0.05; done';
 /** Once `go` exists it kills its wrapper, leaving no exit status, then writes `orphaned`. */
@@ -1178,6 +1225,82 @@ it.layer(layerTest, perTest)("a command run apart from its agent", (it) => {
       }
     }),
   );
+
+  describe.runIf(isDarwinHost)("a macOS login session that ended", () => {
+    // Takes launchd away from its own process, as the end of a login session does, then runs its arguments.
+    const IN_ENDED_SESSION = [
+      "import ctypes, os, sys",
+      "lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')",
+      "me = ctypes.c_uint.in_dll(lib, 'mach_task_self_'); port = ctypes.c_uint(0)",
+      "lib.mach_port_allocate(me, 1, ctypes.byref(port)) and sys.exit('allocate failed')",
+      "lib.mach_port_insert_right(me, port, port, 20) and sys.exit('send right failed')",
+      "lib.task_set_special_port(me, 4, port) and sys.exit('bootstrap port failed')",
+      "lib.mach_port_mod_refs(me, port, 1, -1) and sys.exit('drop failed')",
+      "os.execv(sys.argv[1], sys.argv[1:])",
+    ].join("\n");
+    const LOOKUP = `'${process.execPath}' -e 'require("os").userInfo()'`;
+    const SESSION_ENDED = "[login_session_ended]";
+
+    const inEndedSession = (agentScope: AgentScopeShape): AgentScopeShape => ({
+      ...agentScope,
+      wrap: (input) =>
+        agentScope.wrap({
+          ...input,
+          command: "/usr/bin/python3",
+          args: ["-I", "-c", IN_ENDED_SESSION, input.command, ...input.args],
+        }),
+    });
+
+    it.effect.each([
+      ["a failed account lookup", "ended", LOOKUP, "interrupted", "uv_os_get_passwd"],
+      ["a success", "ended", "echo built", "completed", "built"],
+      ["a failure in a live session", "live", "echo broken; exit 3", "failed", "broken"],
+      ["a lookup in a live session", "live", LOOKUP, "completed", "No output."],
+    ] as const)("reports %s", ([, session, command, status, output]) =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("login-session");
+        const agentScope = yield* AgentScope;
+        const started = yield* withServer((runner) =>
+          runner
+            .run(callerOf(chat.threadId), keyed({ command }))
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        ).pipe(
+          Effect.provideService(
+            AgentScope,
+            session === "live" ? agentScope : inEndedSession(agentScope),
+          ),
+        );
+        const task = yield* taskOf(chat.threadId, started.taskId);
+        assert.equal(task?.status, status, task?.result ?? "");
+        assert.include(task?.result ?? "", output);
+        assert.equal(task?.result?.includes(SESSION_ENDED), status === "interrupted");
+      }),
+    );
+
+    it.effect("keeps the result of a declared assertion that failed as expected", () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("login-session-assertion");
+        const agentScope = yield* AgentScope;
+        const choice = yield* vitestChoice(chat.workspace);
+        NodeFS.writeFileSync(choice.file, choice.fixture);
+        const { command, expectedAssertion } = choice;
+        const started = yield* withServer((runner) =>
+          runner
+            .run(callerOf(chat.threadId), keyed({ command, expectedAssertion }))
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        ).pipe(
+          Effect.provide(choice.shell),
+          Effect.provideService(AgentScope, inEndedSession(agentScope)),
+        );
+        assert.isTrue(
+          NodeFS.existsSync(NodePath.join(NodePath.dirname(started.logPath), "session-ended")),
+        );
+        const task = yield* taskOf(chat.threadId, started.taskId);
+        assert.equal(task?.status, "completed", task?.result ?? "");
+        assert.notInclude(task?.result ?? "", SESSION_ENDED);
+      }),
+    );
+  });
 
   it.effect.skipIf(isWindowsHost)("probes sh once and leaves pipefail off when unsupported", () =>
     Effect.gen(function* () {
@@ -1480,48 +1603,9 @@ it.layer(layerTest, perTest)("a command run apart from its agent", (it) => {
       Effect.gen(function* () {
         const chat = yield* liveChat("vitest-reproduction");
         const sql = yield* SqlClient.SqlClient;
-        const platform = yield* HostProcess.Platform;
-        const file = NodePath.join(chat.workspace, "choice.test.js");
-        const fixture = `describe("choice", () => {
-  it("uses the default", () => {
-    expect(false).toBe(true);
-  });
-  it.skip("unrelated", () => {});
-});`;
-        const vitest = NodePath.join(
-          NodePath.dirname(
-            NodeModule.createRequire(import.meta.resolve("vite-plus/test")).resolve(
-              "vitest/package.json",
-            ),
-          ),
-          "vitest.mjs",
+        const { file, fixture, shell, expectedAssertion, command } = yield* vitestChoice(
+          chat.workspace,
         );
-        NodeFS.writeFileSync(
-          NodePath.join(chat.workspace, "vitest.config.mjs"),
-          "export default { test: { globals:true } };",
-        );
-        NodeFS.writeFileSync(
-          NodePath.join(chat.workspace, isWindowsHost ? "vitest.cmd" : "vitest"),
-          isWindowsHost
-            ? '@node "%FIXTURE_VITEST%" %*\r\n'
-            : '#!/bin/sh\nexec node "$FIXTURE_VITEST" "$@"\n',
-          { mode: 0o700 },
-        );
-        const shell = providerShell((_cwd, inherited) =>
-          Effect.succeed(
-            overrideEnvironment(
-              inherited,
-              {
-                PATH:
-                  chat.workspace + NodePath.delimiter + (inherited.PATH ?? inherited.Path ?? ""),
-                FIXTURE_VITEST: vitest,
-              },
-              platform,
-            ),
-          ),
-        );
-        const expectedAssertion = { testName: "choice > uses the default", line: 3, column: 19 };
-        const command = "vitest run choice.test.js";
         const run = (
           source: string,
           declaration: typeof expectedAssertion | null = expectedAssertion,

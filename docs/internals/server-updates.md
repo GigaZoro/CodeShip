@@ -589,6 +589,10 @@ Output goes to a capped log and exit status is published by atomic rename. On Wi
 host starts the command's PowerShell itself, with the log as its output, in a console of its own;
 the host has none, so the command's Ctrl+C or console close cannot end it before it records the
 exit status. No other PowerShell or cmd runs between them, since the command waits for each start.
+A command survives the end of a macOS login session, but not whole: it can no longer reach launchd, so
+account lookups, DNS and sign-ins fail in it, also after the next login. The server usually ends with
+that session, so only the command's own wrapper can notice. It asks launchd after a failure and leaves
+its answer before the exit status, and the command then ends as interrupted instead of failed.
 Completion uses the durable delegated-task delivery and refuses a second result. Cancellation,
 Stop, archiving and deletion also end the task. The restart hold excludes app-owned commands;
 continuation tells the agent that surviving commands still run and will wake it.

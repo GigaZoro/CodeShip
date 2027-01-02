@@ -175,6 +175,8 @@ const LAUNCH_CANCELLED = "launch-cancelled";
 // PowerShell startup and WMI can each be slow on a loaded Windows host.
 const WINDOWS_LAUNCH_TIMEOUT = Duration.minutes(2);
 const HOLDER_FILE = "group-holder";
+/** Left by the macOS wrapper of a command that failed after its login session had ended. */
+const SESSION_ENDED_FILE = "session-ended";
 const LOG_TRIM_AT_BYTES = 8 * 1024 * 1024;
 const LOG_KEEP_BYTES = 4 * 1024 * 1024;
 const TRIMMED_MARKER = "[CodeShip removed earlier output to keep this log small]\n";
@@ -241,7 +243,17 @@ const POSIX_WRAPPER = [
   "fi",
   'run() { shift 3; "$@"; }',
   'run "$@" </dev/null >>"$1" 2>&1',
-  'printf "%s\\n" "$?" >"$2.tmp" && mv -f "$2.tmp" "$2"',
+  "code=$?",
+  // When a macOS login session ends, launchctl answers 153 in what still runs of it. That is also its
+  // general error, so it is asked twice, and within a limit, since the exit status waits for it.
+  "session_ended() {",
+  "  /usr/bin/perl -e 'alarm shift; exec @ARGV' 5 /bin/launchctl managername >/dev/null 2>&1",
+  '  [ "$?" -eq 153 ]',
+  "}",
+  'if [ "$code" -ne 0 ] && [ -x /bin/launchctl ] && session_ended && session_ended; then',
+  `  : >"\${3%/*}/${SESSION_ENDED_FILE}"`,
+  "fi",
+  'printf "%s\\n" "$code" >"$2.tmp" && mv -f "$2.tmp" "$2"',
 ].join("\n");
 
 type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
@@ -1792,9 +1804,23 @@ const make = Effect.gen(function* () {
       ),
     ).pipe(Effect.result);
 
+  /** Whether its login session's end may be why it failed; a declared assertion proved its own reason. */
+  const failedInEndedSession = (row: CommandRunRow) =>
+    row.status !== "exited" || row.assertion_outcome === "matched"
+      ? Effect.succeed(false)
+      : fs.exists(path.join(row.directory, SESSION_ENDED_FILE)).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("command-runner.session-end-unread", {
+              taskId: row.task_id,
+              cause,
+            }).pipe(Effect.as(false)),
+          ),
+        );
+
   const resultText = Effect.fn("CommandRunner.resultText")(function* (
     row: CommandRunRow,
     cleanup: Cleanup,
+    sessionEnded: boolean,
   ) {
     const elapsed = formatDuration(
       Date.parse(row.ended_at ?? row.started_at) - Date.parse(row.started_at),
@@ -1873,6 +1899,11 @@ const make = Effect.gen(function* () {
     const memoryFailure = memoryKill ? memoryKillFailure(memoryKill) : undefined;
     const text = [
       ending,
+      ...(sessionEnded
+        ? [
+            "[login_session_ended] The Mac's login session ended before this command did. Account lookups, DNS and sign-ins no longer work in such a command, so this result is no verdict on the code. Check what the command changed, then run it again.",
+          ]
+        : []),
       ...(row.assertion_outcome === "matched"
         ? [
             "The declared assertion failed as expected. Run a separate passing check to verify a fix.",
@@ -1988,6 +2019,7 @@ const make = Effect.gen(function* () {
       return;
     }
     const closed = closedChatOf(row);
+    const sessionEnded = yield* failedInEndedSession(row);
     const status =
       closed !== undefined
         ? chatClosed(closed).status
@@ -1996,10 +2028,10 @@ const make = Effect.gen(function* () {
           ? "completed"
           : row.status === "stopped"
             ? "cancelled"
-            : row.status === "lost" && securityKills.has(row.task_id)
+            : sessionEnded || (row.status === "lost" && securityKills.has(row.task_id))
               ? "interrupted"
               : "failed";
-    const report = yield* resultText(row, cleanup);
+    const report = yield* resultText(row, cleanup, sessionEnded);
     // Recorded before the task wakes its agent, so a receipt read on that wake carries the hash.
     const hashed = { ...row, output_tail_sha256: report.outputTailSha256 };
     yield* settle(hashed);

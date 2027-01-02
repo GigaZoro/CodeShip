@@ -208,6 +208,10 @@ Mac logged in and awake for unattended remote access. Installing over SSH while
 nobody is logged in at the Mac's screen can fail at the final start step; the
 service is still installed and will start at the next login.
 
+Commands a thread left running continue after you log out of the Mac, but they can no longer look up your
+account, reach the network by name, or sign in. One that fails then reports that the login session
+ended, not that its work failed, so its thread checks what it changed and runs it again.
+
 Windows starts the service when you log in and stops it when you sign out. It
 runs without a window as the `t3code-<domain>-<user name>` task in Task Scheduler, and Task
 Scheduler starts it again within a minute if it exits. Lock the screen instead
