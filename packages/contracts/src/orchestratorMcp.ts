@@ -2392,5 +2392,7 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
     gateFailure: Schema.optional(
       Schema.Literals(["machine_full", "main_red", "landing_buffer_full"]),
     ),
+    /** For `thread_not_found`: distinguishes a thread id that never existed from one that was deleted. */
+    threadAbsence: Schema.optional(Schema.Literals(["never_created", "deleted"])),
   },
 ) {}

@@ -875,6 +875,335 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
     }),
   );
 
+  it.effect(
+    "excludes local pre-start failures from the 12-delegate cap while keeping held, cancelled, and post-start failures counted",
+    () =>
+      Effect.gen(function* () {
+        const parent = yield* seedLiveParent("local-limit");
+        const requestLocal = (
+          key: string,
+          workKey: string,
+          extra?: {
+            readonly holdForRepoCap?: true;
+            readonly workspaceStrategy?: { readonly type: "worktree"; readonly baseRef: string };
+          },
+        ) =>
+          Orchestrator.OrchestratorV2.use((orchestrator) =>
+            orchestrator.dispatch({
+              type: "delegated_task.request",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId: CommandId.make(`command:local:${key}`),
+              parentThreadId: parent.threadId,
+              parentRunId: parent.runId,
+              parentNodeId: parent.rootNodeId,
+              task: `Local task (${key}) for ${workKey}.`,
+              workKey,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              ...extra,
+            }),
+          );
+        const taskByKey = (key: string) =>
+          Orchestrator.OrchestratorV2.use((orchestrator) =>
+            orchestrator
+              .getThreadProjection(parent.threadId)
+              .pipe(
+                Effect.map((projection) =>
+                  projection.subagents.find((row) => row.prompt.includes(`(${key})`)),
+                ),
+              ),
+          );
+
+        // Item 1: 10 real local starts + 2 local pre-start failures leave 2 slots free.
+        for (let index = 1; index <= 10; index += 1) {
+          yield* requestLocal(`prestart-ok-${index}`, "AB#24858");
+        }
+        // Failure 1: workspace preparation failure with allocated child thread & run (startedAt: null).
+        yield* requestLocal("prestart-prep-fail", "AB#24858", {
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        });
+        const prepTask = (yield* taskByKey("prestart-prep-fail"))!;
+        const prepChild = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.getThreadProjection(prepTask.childThreadId!),
+        );
+        yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.dispatch({
+            type: "prepared-run.fail",
+            commandId: CommandId.make("command:prep-fail:prestart-prep-fail"),
+            threadId: prepTask.childThreadId!,
+            runId: prepChild.runs[0]!.id,
+            failure: {
+              class: "transport_error",
+              message: "The worktree volume is full.",
+              code: null,
+              retryable: false,
+            },
+          }),
+        );
+        // Failure 2: local run fails before provider execution starts (startedAt: null, zero turns).
+        yield* requestLocal("prestart-unstarted-fail", "AB#24858");
+        const unstartedTask = (yield* taskByKey("prestart-unstarted-fail"))!;
+        const unstartedChild = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.getThreadProjection(unstartedTask.childThreadId!),
+        );
+        const now = yield* DateTime.now;
+        yield* EventSink.EventSinkV2.use((sink) =>
+          sink.write({
+            commandId: CommandId.make("command:fail:prestart-unstarted-fail"),
+            events: [
+              {
+                id: EventId.make("event:fail:prestart-unstarted-fail"),
+                type: "run.updated",
+                threadId: unstartedTask.childThreadId!,
+                runId: unstartedChild.runs[0]!.id,
+                occurredAt: now,
+                payload: {
+                  ...unstartedChild.runs[0]!,
+                  status: "failed",
+                  startedAt: null,
+                  completedAt: now,
+                },
+              },
+            ],
+          }),
+        );
+        yield* Orchestrator.OrchestratorV2.use(
+          (orchestrator) => orchestrator.recoverDelegatedTasks,
+        );
+        assert.equal((yield* taskByKey("prestart-prep-fail"))?.status, "failed");
+        assert.equal((yield* taskByKey("prestart-prep-fail"))?.refusedBeforeStart, true);
+        assert.equal((yield* taskByKey("prestart-unstarted-fail"))?.status, "failed");
+        assert.equal((yield* taskByKey("prestart-unstarted-fail"))?.refusedBeforeStart, true);
+
+        // Starts 11 and 12 succeed; start 13 hits the 12-delegate cap.
+        // Also verify a follow-up message to the pre-start-failed child clears refusedBeforeStart.
+        yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("command:followup:prestart-unstarted-fail"),
+            threadId: unstartedTask.childThreadId!,
+            messageId: MessageId.make("message:followup:prestart-unstarted-fail"),
+            text: "Follow-up after pre-start failure.",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "start_immediately" },
+          }),
+        );
+        const followupTasks = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator
+            .getThreadProjection(parent.threadId)
+            .pipe(
+              Effect.map((projection) =>
+                projection.subagents.filter(
+                  (row) =>
+                    row.childThreadId === unstartedTask.childThreadId &&
+                    row.id !== unstartedTask.id,
+                ),
+              ),
+            ),
+        );
+        assert.equal(followupTasks.length, 1);
+        assert.isUndefined(followupTasks[0]!.refusedBeforeStart);
+
+        yield* requestLocal("prestart-ok-11", "AB#24858");
+        yield* requestLocal("prestart-ok-12", "AB#24858");
+        const capped1 = yield* requestLocal("prestart-ok-13", "AB#24858").pipe(Effect.flip);
+        assert.instanceOf(capped1, Orchestrator.OrchestratorItemDelegateLimitError);
+
+        // Item 2: 9 real local starts + 1 held task + 1 post-start failure + 1 cancelled unstarted = 12 counted.
+        for (let index = 1; index <= 9; index += 1) {
+          yield* requestLocal(`counted-ok-${index}`, "AB#24859");
+        }
+        // #10: held task (queued for repo cap).
+        yield* requestLocal("counted-held", "AB#24859", { holdForRepoCap: true });
+        // #11: post-start failure (startedAt set, provider turn delivered).
+        yield* requestLocal("counted-post-start", "AB#24859");
+        const postStartTask = (yield* taskByKey("counted-post-start"))!;
+        const postStartChild = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.getThreadProjection(postStartTask.childThreadId!),
+        );
+        const postStartRun = postStartChild.runs[0]!;
+        const postStartAttemptId = RunAttemptId.make("attempt:counted-post-start");
+        const postStartTurnId = ProviderTurnId.make("provider-turn:counted-post-start");
+        yield* EventSink.EventSinkV2.use((sink) =>
+          sink.write({
+            commandId: CommandId.make("command:fail:counted-post-start"),
+            events: [
+              {
+                id: EventId.make("event:pturn:counted-post-start"),
+                type: "provider-turn.updated",
+                threadId: postStartTask.childThreadId!,
+                runId: postStartRun.id,
+                nodeId: postStartRun.rootNodeId!,
+                driver,
+                providerInstanceId: instanceId,
+                occurredAt: now,
+                payload: {
+                  id: postStartTurnId,
+                  providerThreadId: postStartRun.providerThreadId!,
+                  nodeId: postStartRun.rootNodeId!,
+                  runAttemptId: postStartAttemptId,
+                  nativeTurnRef: null,
+                  ordinal: 1,
+                  status: "failed",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:run:counted-post-start"),
+                type: "run.updated",
+                threadId: postStartTask.childThreadId!,
+                runId: postStartRun.id,
+                occurredAt: now,
+                payload: {
+                  ...postStartRun,
+                  activeAttemptId: postStartAttemptId,
+                  status: "failed",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+            ],
+          }),
+        );
+        // #12: cancelled before provider start (status: "cancelled", startedAt: null) stays counted.
+        yield* requestLocal("counted-cancelled", "AB#24859");
+        const cancelledTask = (yield* taskByKey("counted-cancelled"))!;
+        const cancelledChild = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.getThreadProjection(cancelledTask.childThreadId!),
+        );
+        yield* EventSink.EventSinkV2.use((sink) =>
+          sink.write({
+            commandId: CommandId.make("command:cancel:counted-cancelled"),
+            events: [
+              {
+                id: EventId.make("event:cancel:counted-cancelled"),
+                type: "run.updated",
+                threadId: cancelledTask.childThreadId!,
+                runId: cancelledChild.runs[0]!.id,
+                occurredAt: now,
+                payload: {
+                  ...cancelledChild.runs[0]!,
+                  status: "cancelled",
+                  startedAt: null,
+                  completedAt: now,
+                },
+              },
+            ],
+          }),
+        );
+        yield* Orchestrator.OrchestratorV2.use(
+          (orchestrator) => orchestrator.recoverDelegatedTasks,
+        );
+
+        // #13 must fail with OrchestratorItemDelegateLimitError.
+        assert.isUndefined((yield* taskByKey("counted-held"))?.refusedBeforeStart);
+        assert.isUndefined((yield* taskByKey("counted-post-start"))?.refusedBeforeStart);
+        assert.isUndefined((yield* taskByKey("counted-cancelled"))?.refusedBeforeStart);
+        const capped2 = yield* requestLocal("counted-over-limit", "AB#24859").pipe(Effect.flip);
+        assert.instanceOf(capped2, Orchestrator.OrchestratorItemDelegateLimitError);
+      }),
+  );
+
+  it.effect(
+    "enforces refusedBeforeStart invariants on remote completion and confirm-unstarted commands",
+    () =>
+      Effect.gen(function* () {
+        const parent = yield* seedLiveParent("remote-invariants");
+        // A remote task with an attached runId ignores refusedBeforeStart: true.
+        yield* requestReview(parent, "with-run", null, { workKey: "AB#24861" });
+        const withRun = yield* taskFor(parent, "with-run");
+        yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.dispatch({
+            type: "delegated_task.remote.attach-run",
+            commandId: CommandId.make("command:attach-run:with-run"),
+            parentThreadId: parent.threadId,
+            taskId: withRun.id,
+            runId: RunId.make("run:remote:with-run"),
+          }),
+        );
+        yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.dispatch({
+            type: "delegated_task.remote.complete",
+            commandId: CommandId.make("command:complete:with-run"),
+            parentThreadId: parent.threadId,
+            taskId: withRun.id,
+            status: "failed",
+            result: "Failed after start",
+            stoppedThere: "stopped",
+            refusedBeforeStart: true,
+          }),
+        );
+        assert.isUndefined((yield* taskFor(parent, "with-run")).refusedBeforeStart);
+
+        // A remote task completed without stoppedThere: "stopped" ignores refusedBeforeStart: true.
+        yield* requestReview(parent, "uncertain", null, { workKey: "AB#24861" });
+        const uncertain = yield* taskFor(parent, "uncertain");
+        yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.dispatch({
+            type: "delegated_task.remote.complete",
+            commandId: CommandId.make("command:complete:uncertain"),
+            parentThreadId: parent.threadId,
+            taskId: uncertain.id,
+            status: "failed",
+            result: "Remote status uncertain.",
+            refusedBeforeStart: true,
+          }),
+        );
+        assert.isUndefined((yield* taskFor(parent, "uncertain")).refusedBeforeStart);
+
+        // confirm-unstarted is a no-op when stoppedThere is not true or runId is set.
+        yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.dispatch({
+            type: "delegated_task.remote.confirm-unstarted",
+            commandId: CommandId.make("command:confirm:uncertain"),
+            parentThreadId: parent.threadId,
+            taskId: uncertain.id,
+          }),
+        );
+        assert.isUndefined((yield* taskFor(parent, "uncertain")).refusedBeforeStart);
+        yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.dispatch({
+            type: "delegated_task.remote.confirm-unstarted",
+            commandId: CommandId.make("command:confirm:with-run"),
+            parentThreadId: parent.threadId,
+            taskId: withRun.id,
+          }),
+        );
+        assert.isUndefined((yield* taskFor(parent, "with-run")).refusedBeforeStart);
+
+        // A legacy failed remote task with stoppedThere: true and no runId CAN be confirmed.
+        yield* requestReview(parent, "legacy-refused", null, { workKey: "AB#24861" });
+        const legacyRefused = yield* taskFor(parent, "legacy-refused");
+        yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.dispatch({
+            type: "delegated_task.remote.complete",
+            commandId: CommandId.make("command:complete:legacy-refused"),
+            parentThreadId: parent.threadId,
+            taskId: legacyRefused.id,
+            status: "failed",
+            result: "The task could not be started in Box: disk_full",
+            stoppedThere: "stopped",
+          }),
+        );
+        assert.isUndefined((yield* taskFor(parent, "legacy-refused")).refusedBeforeStart);
+        yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.dispatch({
+            type: "delegated_task.remote.confirm-unstarted",
+            commandId: CommandId.make("command:confirm:legacy-refused"),
+            parentThreadId: parent.threadId,
+            taskId: legacyRefused.id,
+          }),
+        );
+        assert.equal((yield* taskFor(parent, "legacy-refused")).refusedBeforeStart, true);
+      }),
+  );
+
   it.effect("start rounds 1 to 3, refuse round 4, and start a re-planned part at round 1", () =>
     Effect.gen(function* () {
       const parent = yield* seedLiveParent("review-limit");

@@ -979,6 +979,7 @@ const make = Effect.gen(function* () {
         failure: new OrchestratorMcpFailure({
           code: "invalid_request",
           message: `Tool '${input.tool}' not found`,
+          executed: "no",
         }),
         serverVersion: outcome.serverVersion,
       };

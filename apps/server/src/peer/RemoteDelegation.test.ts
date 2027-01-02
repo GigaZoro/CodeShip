@@ -76,6 +76,10 @@ import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
+import * as ProjectionReplay from "../orchestration-v2/testkit/ProjectionReplay.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
@@ -211,6 +215,8 @@ interface BoxThread {
   readonly launchReplyRunless: Ref.Ref<boolean>;
   /** Verified parked ref/SHA reported by the box while the child thread is settled as parked. */
   readonly parkedWork: Ref.Ref<{ readonly ref: string; readonly sha: string } | null>;
+  /** When set, the child thread on the box was deleted (`deletedAt !== null`). */
+  readonly deleted: Ref.Ref<boolean>;
 }
 
 const makeBoxThread = Effect.gen(function* () {
@@ -266,6 +272,7 @@ const makeBoxThread = Effect.gen(function* () {
     answeredAs: yield* Ref.make<RunId | null>(null),
     launchReplyRunless: yield* Ref.make(false),
     parkedWork: yield* Ref.make<{ readonly ref: string; readonly sha: string } | null>(null),
+    deleted: yield* Ref.make(false),
   } satisfies BoxThread;
 });
 
@@ -469,6 +476,117 @@ const boxLaterRunId = RunId.make("run:box-later");
 const boxQueuedRunId = RunId.make("run:box-queued");
 const continuationOf = (runId: RunId) => RunId.make(`${runId}:restarted`);
 
+const buildBoxToolsLayer = ({
+  threads,
+  launches,
+  projects,
+  providers = boxProviders,
+  projectRegistration = McpHttpServer.layerProjectRegistration,
+  settings = {},
+  repositoryLookupFailure,
+  hostMetrics,
+  configPrefix = "t3-remote-delegation-box-",
+}: {
+  readonly threads: Layer.Layer<ThreadManagement.ThreadManagementService>;
+  readonly launches: Layer.Layer<ThreadLaunch.ThreadLaunchService>;
+  readonly projects: ReadonlyArray<Project>;
+  readonly providers?: ReadonlyArray<ServerProvider>;
+  readonly projectRegistration?: BoxSetup["projectRegistration"];
+  readonly settings?: BoxSetup["settings"];
+  readonly repositoryLookupFailure?: BoxSetup["repositoryLookupFailure"];
+  readonly hostMetrics?: HostResourcesSnapshot;
+  readonly configPrefix?: string;
+}) => {
+  const projectById = (projectId: ProjectId) =>
+    Effect.succeed(Option.fromNullishOr(projects.find(({ id }) => id === projectId)));
+  return Layer.mergeAll(
+    McpHttpServer.layerOrchestratorToolkit,
+    projectRegistration,
+    McpHttpServer.layerThreadToolkit,
+  ).pipe(
+    Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+    Layer.provide(NodeCrypto.layer),
+    Layer.provide(threads),
+    Layer.provide(Layer.merge(launches, Layer.mock(IncidentFixes.IncidentFixes)({}))),
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(CommandRunner.CommandRunner)({ receipts: () => Effect.succeed([]) }),
+        Layer.mock(GitWorkflowService.GitWorkflowService)({}),
+      ),
+    ),
+    Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+        Layer.mock(SettlementRequests)({}),
+        Layer.mock(PeerLinkBack.PeerLinkBack)({}),
+        Layer.mock(SharedSettings.SharedSettings)({}),
+        Layer.mock(ThreadSearch.ThreadSearch)({}),
+      ),
+    ),
+    Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+    Layer.provide(
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+        namedProjectsRoot: "/p",
+        ensureScratchProject: Effect.succeed({ projectId: boxScratchProject }),
+      }),
+    ),
+    // A worktree that names no base starts from the box's default branch.
+    Layer.provide(
+      Layer.mock(GitVcsDriver.GitVcsDriver)({
+        resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+        resolveDefaultBranchName: () => Effect.succeed("main"),
+        resolveCommit: () => Effect.succeed({ commitSha: "f".repeat(40) } as never),
+      }),
+    ),
+    Layer.provide(Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({})),
+    Layer.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: configPrefix }).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+    Layer.provide(
+      Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed(providers) }),
+    ),
+    Layer.provide(
+      Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+        list: () => Effect.succeed(providers.map((provider) => provider.instanceId)),
+      }),
+    ),
+    Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+    Layer.provide(
+      Layer.mock(ProjectService.ProjectService)({
+        getById: projectById,
+        getWithRepositoryIdentity: (projectId) =>
+          repositoryLookupFailure === undefined
+            ? projectById(projectId)
+            : Effect.fail(repositoryLookupFailure),
+        // More than a page, so finding the project with this repository pages.
+        listPage: ({ cursor, limit }) =>
+          repositoryLookupFailure === undefined
+            ? Effect.succeed({
+                projects: projects.slice(cursor, cursor + limit),
+                nextCursor: cursor + limit < projects.length ? cursor + limit : null,
+              })
+            : Effect.fail(repositoryLookupFailure),
+      }),
+    ),
+    Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
+    Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
+    Layer.provide(
+      Layer.mergeAll(
+        ServerSettings.layerTest(settings),
+        MemoryAdmission.layerTest(),
+        hostMetrics === undefined
+          ? Layer.empty
+          : Layer.succeed(HostResources.HostResources, { read: Effect.succeed(hostMetrics) }),
+      ),
+    ),
+    Layer.provide(NodeServices.layer),
+  );
+};
+
 const boxToolkitLayer = (
   thread: BoxThread,
   projects: ReadonlyArray<Project>,
@@ -487,14 +605,14 @@ const boxToolkitLayer = (
   }: BoxSetup = {},
 ) => {
   const interrupts = new Set<string>();
-  const projectById = (projectId: ProjectId) =>
-    Effect.succeed(Option.fromNullishOr(projects.find(({ id }) => id === projectId)));
   const shellOf = (threadId: ThreadId) =>
     Effect.gen(function* () {
       const launch = launches.get(threadId);
       const input = launch?.input;
       if (!launch || !input) return null;
       const parked = yield* Ref.get(launch.state.parkedWork);
+      // Production ProjectionStore.getThreadShell excludes deleted target threads.
+      if (yield* Ref.get(launch.state.deleted)) return null;
       return {
         ...liveThreadShell(threadId, input),
         projectId: input.projectId,
@@ -619,6 +737,17 @@ const boxToolkitLayer = (
   const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
     ...(previewQuotaRoute ? { previewQuotaRoute } : {}),
     getThreadShell: shellOf,
+    findThread: (threadId) =>
+      Effect.gen(function* () {
+        const launch = launches.get(threadId);
+        const input = launch?.input;
+        if (!launch || !input) return null;
+        const deleted = yield* Ref.get(launch.state.deleted);
+        return {
+          ...liveThreadShell(threadId, input),
+          deletedAt: deleted ? DateTime.makeUnsafe(0) : null,
+        } as never;
+      }),
     getProjectThreadRecords: (input) => projectionOf(input.threadId),
     getThreadRecords: (threadId) => projectionOf(threadId),
     getRunCount: (threadId) =>
@@ -935,92 +1064,16 @@ const boxToolkitLayer = (
         };
       }),
   });
-  const tools = Layer.mergeAll(
-    McpHttpServer.layerOrchestratorToolkit,
+  const tools = buildBoxToolsLayer({
+    threads: layerBoxThreads,
+    launches: layerBoxLaunches,
+    projects,
+    providers,
     projectRegistration,
-    McpHttpServer.layerThreadToolkit,
-  ).pipe(
-    Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
-    Layer.provide(NodeCrypto.layer),
-    Layer.provide(layerBoxThreads),
-    Layer.provide(Layer.merge(layerBoxLaunches, Layer.mock(IncidentFixes.IncidentFixes)({}))),
-    Layer.provide(
-      Layer.mergeAll(
-        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-        Layer.mock(CommandRunner.CommandRunner)({ receipts: () => Effect.succeed([]) }),
-        Layer.mock(GitWorkflowService.GitWorkflowService)({}),
-      ),
-    ),
-    Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
-    Layer.provide(
-      Layer.mergeAll(
-        Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
-        Layer.mock(SettlementRequests)({}),
-        Layer.mock(PeerLinkBack.PeerLinkBack)({}),
-        Layer.mock(SharedSettings.SharedSettings)({}),
-        Layer.mock(ThreadSearch.ThreadSearch)({}),
-      ),
-    ),
-    Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
-    Layer.provide(
-      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-        namedProjectsRoot: "/p",
-        ensureScratchProject: Effect.succeed({ projectId: boxScratchProject }),
-      }),
-    ),
-    // A worktree that names no base starts from the box's default branch.
-    Layer.provide(
-      Layer.mock(GitVcsDriver.GitVcsDriver)({
-        resolvePrimaryRemoteName: () => Effect.succeed("origin"),
-        resolveDefaultBranchName: () => Effect.succeed("main"),
-        resolveCommit: () => Effect.succeed({ commitSha: "f".repeat(40) } as never),
-      }),
-    ),
-    Layer.provide(Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({})),
-    Layer.provide(
-      ServerConfig.layerTest(process.cwd(), { prefix: "t3-remote-delegation-box-" }).pipe(
-        Layer.provide(NodeServices.layer),
-      ),
-    ),
-    Layer.provide(
-      Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed(providers) }),
-    ),
-    Layer.provide(
-      Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
-        list: () => Effect.succeed(providers.map((provider) => provider.instanceId)),
-      }),
-    ),
-    Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
-    Layer.provide(
-      Layer.mock(ProjectService.ProjectService)({
-        getById: projectById,
-        getWithRepositoryIdentity: (projectId) =>
-          repositoryLookupFailure === undefined
-            ? projectById(projectId)
-            : Effect.fail(repositoryLookupFailure),
-        // More than a page, so finding the project with this repository pages.
-        listPage: ({ cursor, limit }) =>
-          repositoryLookupFailure === undefined
-            ? Effect.succeed({
-                projects: projects.slice(cursor, cursor + limit),
-                nextCursor: cursor + limit < projects.length ? cursor + limit : null,
-              })
-            : Effect.fail(repositoryLookupFailure),
-      }),
-    ),
-    Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
-    Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
-    Layer.provide(
-      Layer.mergeAll(
-        ServerSettings.layerTest(settings),
-        MemoryAdmission.layerTest(),
-        hostMetrics === undefined
-          ? Layer.empty
-          : Layer.succeed(HostResources.HostResources, { read: Effect.succeed(hostMetrics) }),
-      ),
-    ),
-    Layer.provide(NodeServices.layer),
-  );
+    settings,
+    ...(repositoryLookupFailure === undefined ? {} : { repositoryLookupFailure }),
+    ...(hostMetrics === undefined ? {} : { hostMetrics }),
+  });
   // The receiving server has a receipt table. The other fake peers predate that feature.
   return {
     tools: settledCheckout
@@ -7199,4 +7252,1492 @@ it.effect(
         ).toBeUndefined();
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+const seedExtraParent = (
+  laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
+  idSuffix: string,
+  workKey: string,
+) =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make(`thread:laptop-parent-${idSuffix}`);
+    const runId = RunId.make(`run:laptop-parent-${idSuffix}`);
+    const rootNodeId = NodeId.make(`node:laptop-parent-${idSuffix}:root`);
+    const providerThreadId = ProviderThreadId.make(`provider-thread:laptop-parent-${idSuffix}`);
+    const userMessageId = MessageId.make(`message:seed-user:laptop-parent-${idSuffix}`);
+    yield* laptopEnv.orchestrator.dispatch({
+      type: "thread.create",
+      createdBy: "user",
+      creationSource: "web",
+      commandId: CommandId.make(`command:create:laptop-parent-${idSuffix}`),
+      threadId,
+      projectId: ProjectId.make("project:laptop"),
+      title: `Laptop parent ${idSuffix}`,
+      workKey,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+    });
+    yield* laptopEnv.sink.write({
+      commandId: CommandId.make(`command:seed:laptop-parent-${idSuffix}`),
+      events: [
+        {
+          id: EventId.make(`event:seed-provider-thread:laptop-parent-${idSuffix}`),
+          type: "provider-thread.updated",
+          threadId,
+          driver,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: providerThreadId,
+            driver,
+            providerInstanceId: instanceId,
+            providerSessionId: null,
+            appThreadId: threadId,
+            ownerNodeId: rootNodeId,
+            nativeThreadRef: {
+              driver,
+              nativeId: `native:laptop-parent-${idSuffix}`,
+              strength: "strong",
+            },
+            nativeConversationHeadRef: null,
+            status: "active",
+            firstRunOrdinal: 1,
+            lastRunOrdinal: 1,
+            handoffIds: [],
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+        {
+          id: EventId.make(`event:seed-node:laptop-parent-${idSuffix}`),
+          type: "node.updated",
+          threadId,
+          runId,
+          nodeId: rootNodeId,
+          driver,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: rootNodeId,
+            threadId,
+            runId,
+            parentNodeId: null,
+            rootNodeId,
+            kind: "root_turn",
+            status: "running",
+            countsForRun: true,
+            providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: null,
+            checkpointScopeId: null,
+            startedAt: now,
+            completedAt: null,
+          },
+        },
+        {
+          id: EventId.make(`event:${runId}:running`),
+          type: "run.updated",
+          threadId,
+          runId,
+          nodeId: rootNodeId,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            demandId: originalDemandId("message", threadId, userMessageId),
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId: instanceId,
+            modelSelection,
+            providerThreadId,
+            userMessageId,
+            rootNodeId,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        },
+      ],
+    });
+    const scope: McpInvocationContext.McpThreadInvocationScope = {
+      environmentId: laptop.environmentId,
+      requestNamespace: `provider-session:laptop-parent-${idSuffix}`,
+      thread: {
+        threadId,
+        providerSessionId: `provider-session:laptop-parent-${idSuffix}`,
+        providerInstanceId: instanceId,
+      },
+      client: undefined,
+      capabilities: new Set(["orchestration"]),
+      issuedAt: 1,
+    };
+    return { threadId, scope };
+  });
+
+const jsonRpcFailureResponse = (code: string, message: string) =>
+  new Response(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        isError: true,
+        content: [{ type: "text", text: JSON.stringify({ code, message }) }],
+      },
+    }),
+    { headers: { "content-type": "application/json" } },
+  );
+
+it.effect(
+  "refused pre-start launches do not consume the 12-delegate cap, racing slot 12 has one winner, and replaying a refused request launches nothing",
+  () =>
+    Effect.gen(function* () {
+      const nativeFetch = yield* FetchHttpClient.Fetch;
+      let launchesSent = 0;
+      const diskMessage =
+        "The worktree volume has 44300000000 bytes free. Free up space until at least 50 GiB is available and retry.";
+      const capMessage =
+        "This machine holds 7 of 6 implementation seats. The request needs 1 more.";
+      const fetch: typeof globalThis.fetch = async (input, init) => {
+        const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+        const rpc: { params?: { name?: string; arguments?: { message?: string } } } =
+          body?.startsWith("{") ? JSON.parse(body) : {};
+        if (rpc.params?.name === "t3_thread_launch") {
+          launchesSent += 1;
+          const message = rpc.params.arguments?.message ?? "";
+          if (message.includes("[refuse:disk_full]")) {
+            return jsonRpcFailureResponse("disk_full", diskMessage);
+          }
+          if (message.includes("[refuse:repo_capacity_full]")) {
+            return jsonRpcFailureResponse("repo_capacity_full", capMessage);
+          }
+        }
+        return nativeFetch(input, init);
+      };
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const b = yield* serveBox(thread);
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const a = yield* makeLaptop(database, offers);
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          const secondParent = yield* seedExtraParent(a, "race-2", "AB#24856");
+          const delegate = (clientRequestId: string, task: string, scope = parentScope) =>
+            a.call(
+              "delegate_task",
+              {
+                task,
+                workKey: "AB#24856",
+                target: {
+                  environmentId: box.environmentId,
+                  providerInstanceId: instanceId,
+                  model: "gpt-5.4",
+                },
+                mode: "async",
+                clientRequestId,
+              },
+              scope,
+            );
+
+          for (let index = 1; index <= 10; index += 1) {
+            const started = yield* delegate(
+              `ab24856-start-${index}`,
+              `Start ${index} for AB#24856`,
+            );
+            expect(started.isError, JSON.stringify(started.content)).toBe(false);
+            const { taskId } = started.structuredContent as { taskId: NodeId };
+            const { subagents } = yield* a.projections.getThreadRecords(
+              parentThreadId,
+              ["subagents"],
+              { subagentIds: [taskId] },
+            );
+            expect(subagents[0]?.remoteChild?.runId).toBeDefined();
+          }
+
+          const refusedDisk = yield* delegate(
+            "ab24856-refuse-disk",
+            "[refuse:disk_full] Attempt for AB#24856",
+          );
+          expect(refusedDisk.isError).toBe(true);
+          expect(JSON.stringify(refusedDisk.content)).toContain("disk_full");
+
+          const refusedCap = yield* delegate(
+            "ab24856-refuse-cap",
+            "[refuse:repo_capacity_full] Attempt for AB#24856",
+          );
+          expect(refusedCap.isError).toBe(true);
+          expect(JSON.stringify(refusedCap.content)).toContain("repo_capacity_full");
+
+          const { subagents: afterRefusals } = yield* a.projections.getThreadRecords(
+            parentThreadId,
+            ["subagents"],
+          );
+          const refusedTasks = afterRefusals.filter((row) => row.status === "failed");
+          expect(refusedTasks).toHaveLength(2);
+          for (const refused of refusedTasks) {
+            expect(refused.workKey).toBe("AB#24856");
+            expect(refused.result).toContain("The task could not be started in Box:");
+            expect(refused.refusedBeforeStart).toBe(true);
+          }
+          // The typed fact must also be stored on the terminal subagent.updated event.
+          const sql = Context.get(database, SqlClient.SqlClient);
+          const terminalEvents = yield* sql<{ readonly refused: string | null }>`
+            SELECT json_type(payload_json, '$.refusedBeforeStart') AS refused
+            FROM orchestration_events
+            WHERE aggregate_kind = 'thread'
+              AND stream_id = ${parentThreadId}
+              AND event_type = 'subagent.updated'
+              AND payload_json ->> '$.status' = 'failed'
+          `;
+          expect(terminalEvents).toEqual([{ refused: "true" }, { refused: "true" }]);
+
+          // Replaying a refused request returns the original failure and launches nothing.
+          const launchesBeforeReplay = launchesSent;
+          const replayedDisk = yield* delegate(
+            "ab24856-refuse-disk",
+            "[refuse:disk_full] Attempt for AB#24856",
+          );
+          expect(replayedDisk.isError).toBe(false);
+          expect(replayedDisk.structuredContent).toMatchObject({
+            status: "failed",
+            workState: "result_available",
+          });
+          expect((replayedDisk.structuredContent as { summary?: string }).summary).toContain(
+            diskMessage,
+          );
+          expect(launchesSent).toBe(launchesBeforeReplay);
+
+          // Start 11 reaches the peer and succeeds despite the two refused launches.
+          const start11 = yield* delegate("ab24856-start-11", "Start 11 for AB#24856");
+          expect(start11.isError, JSON.stringify(start11.content)).toBe(false);
+          expect(launchesSent).toBe(launchesBeforeReplay + 1);
+
+          // Racing two parents for slot 12 yields exactly one winner and one item limit failure.
+          const launchesBeforeRace = launchesSent;
+          const raced = yield* Effect.all(
+            [
+              delegate("ab24856-race-a", "Start 12a for AB#24856", parentScope),
+              delegate("ab24856-race-b", "Start 12b for AB#24856", secondParent.scope),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const winners = raced.filter((res) => !res.isError);
+          const losers = raced.filter((res) => res.isError);
+          expect(winners).toHaveLength(1);
+          expect(losers).toHaveLength(1);
+          expect(JSON.stringify(losers[0]!.content)).toContain(
+            "AB#24856 already started 12 delegates",
+          );
+          expect(launchesSent).toBe(launchesBeforeRace + 1);
+
+          // Start 13 fails with the item delegate limit before any peer call.
+          const launchesBefore13 = launchesSent;
+          const start13 = yield* delegate("ab24856-start-13", "Start 13 for AB#24856");
+          expect(start13.isError).toBe(true);
+          expect(JSON.stringify(start13.content)).toContain(
+            "AB#24856 already started 12 delegates",
+          );
+          expect(launchesSent).toBe(launchesBefore13);
+
+          // Replaying a refused request after the cap is full still returns the original failure.
+          const replayedCap = yield* delegate(
+            "ab24856-refuse-cap",
+            "[refuse:repo_capacity_full] Attempt for AB#24856",
+          );
+          expect(replayedCap.isError).toBe(false);
+          expect(replayedCap.structuredContent).toMatchObject({
+            status: "failed",
+            workState: "result_available",
+          });
+          expect((replayedCap.structuredContent as { summary?: string }).summary).toContain(
+            capMessage,
+          );
+          expect(launchesSent).toBe(launchesBefore13);
+        }),
+      ).pipe(
+        Effect.provide(NodeHttpServer.layerTest),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      );
+    }),
+);
+
+it.effect(
+  "lost launch reply followed by capacity refusal, refused launch with an existing child thread, and post-start failure stay counted",
+  () =>
+    Effect.gen(function* () {
+      const nativeFetch = yield* FetchHttpClient.Fetch;
+      let launchesSent = 0;
+      let lostReplyAttempts = 0;
+      let lostReplyThreadId: string | undefined;
+      let unreadableReads = 0;
+      const capMessage =
+        "This machine holds 7 of 6 implementation seats. The request needs 1 more.";
+      const fetch: typeof globalThis.fetch = async (input, init) => {
+        const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+        const rpc: {
+          params?: {
+            name?: string;
+            arguments?: { message?: string; launchId?: string; threadId?: string };
+          };
+        } = body?.startsWith("{") ? JSON.parse(body) : {};
+        const name = rpc.params?.name;
+        if (name === "t3_thread_launch") {
+          launchesSent += 1;
+          const message = rpc.params?.arguments?.message ?? "";
+          if (message.includes("[counterexample:lost-reply-capacity]")) {
+            lostReplyAttempts += 1;
+            if (lostReplyAttempts === 1) {
+              lostReplyThreadId = rpc.params?.arguments?.launchId;
+              const res = await nativeFetch(input, init);
+              await res.arrayBuffer();
+              throw new TypeError("fetch failed");
+            }
+            return jsonRpcFailureResponse("repo_capacity_full", capMessage);
+          }
+          if (message.includes("[counterexample:refused-after-thread-created]")) {
+            const res = await nativeFetch(input, init);
+            await res.arrayBuffer();
+            return jsonRpcFailureResponse("repo_capacity_full", capMessage);
+          }
+        }
+        if (
+          name === "t3_thread_read" &&
+          lostReplyThreadId !== undefined &&
+          rpc.params?.arguments?.threadId === lostReplyThreadId &&
+          ++unreadableReads <= 6
+        ) {
+          return new Response("{truncated", { headers: { "content-type": "application/json" } });
+        }
+        return nativeFetch(input, init);
+      };
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const b = yield* serveBox(thread);
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const a = yield* makeLaptop(database, offers).pipe(
+            Effect.provideService(RemoteDelegation.FollowRetrySchedule, Schedule.recurs(16)),
+          );
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          const delegate = (clientRequestId: string, task: string) =>
+            a.call("delegate_task", {
+              task,
+              workKey: "AB#24857",
+              target: {
+                environmentId: box.environmentId,
+                providerInstanceId: instanceId,
+                model: "gpt-5.4",
+              },
+              mode: "async",
+              clientRequestId,
+            });
+
+          for (let index = 1; index <= 9; index += 1) {
+            const started = yield* delegate(
+              `ab24857-start-${index}`,
+              `Start ${index} for AB#24857`,
+            );
+            expect(started.isError, JSON.stringify(started.content)).toBe(false);
+          }
+
+          // #10: Lost launch reply followed by a capacity refusal while a child ran on the box.
+          const lostReply = yield* delegate(
+            "ab24857-lost-reply",
+            "[counterexample:lost-reply-capacity] Work for AB#24857",
+          );
+          expect(lostReply.isError, JSON.stringify(lostReply.content)).toBe(false);
+          const lostTaskId = (lostReply.structuredContent as { taskId: NodeId }).taskId;
+          const settledLost = yield* taskResult(a, lostTaskId);
+          expect(settledLost?.status).toBe("failed");
+          expect(settledLost?.remoteChild?.runId).toBeUndefined();
+          expect(settledLost?.remoteChild?.stoppedThere).toBeUndefined();
+          expect(settledLost?.refusedBeforeStart).toBeUndefined();
+
+          // #11: PeerRefused returned after the peer had already created the child thread.
+          const refusedExisting = yield* delegate(
+            "ab24857-refused-existing",
+            "[counterexample:refused-after-thread-created] Work for AB#24857",
+          );
+          expect(refusedExisting.isError).toBe(true);
+          const { subagents: withExisting } = yield* a.projections.getThreadRecords(
+            parentThreadId,
+            ["subagents"],
+          );
+          const existingTask = withExisting.find((row) =>
+            row.prompt.includes("[counterexample:refused-after-thread-created]"),
+          );
+          expect(existingTask?.status).toBe("failed");
+          expect(existingTask?.remoteChild?.runId).toBeUndefined();
+          expect(existingTask?.remoteChild?.stoppedThere).toBe(true);
+          expect(existingTask?.result).toContain("The task could not be started in Box:");
+          expect(existingTask?.refusedBeforeStart).toBeUndefined();
+
+          // #12: Post-start failure on the box (runId attached, run fails).
+          const postStart = yield* delegate(
+            "ab24857-post-start-fail",
+            "Post-start failure for AB#24857",
+          );
+          expect(postStart.isError, JSON.stringify(postStart.content)).toBe(false);
+          const postStartContent = postStart.structuredContent as {
+            taskId: NodeId;
+            remoteChild: { threadId: ThreadId };
+          };
+          const postStartBox = b.launches.get(postStartContent.remoteChild.threadId)!.state;
+          yield* Ref.set(postStartBox.error, "Build failed on the box.");
+          yield* Ref.set(postStartBox.status, "failed");
+          yield* Deferred.succeed(postStartBox.finished, undefined);
+          expect((yield* taskResult(a, postStartContent.taskId))?.status).toBe("failed");
+
+          // All 12 rows must stay counted, so #13 fails before any peer launch.
+          const launchesBefore13 = launchesSent;
+          const start13 = yield* delegate("ab24857-start-13", "Start 13 for AB#24857");
+          expect(start13.isError).toBe(true);
+          expect(JSON.stringify(start13.content)).toContain(
+            "AB#24857 already started 12 delegates",
+          );
+          expect(launchesSent).toBe(launchesBefore13);
+        }),
+      ).pipe(
+        Effect.provide(NodeHttpServer.layerTest),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      );
+    }),
+);
+
+// A local delegation waits on a real clock for the child's session to open, so this runs live.
+it.live(
+  "reconciles legacy AB#22409 history by asking the peer on limit hit, persists through rebuild, and keeps ambiguous rows counted",
+  () =>
+    Effect.gen(function* () {
+      const { sent, fetch } = yield* countingLaunches;
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const b = yield* serveBox(thread);
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* NodeSqliteClient.layer({ filename: ":memory:" }).pipe(
+            Layer.build,
+          );
+          const sql = Context.get(database, SqlClient.SqlClient);
+          yield* runMigrations({ toCodeShipMigrationInclusive: 120 }).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          );
+          const now = "2027-01-01T18:45:08.000Z";
+          const seedLegacyHistory = (workKey: string, remoteThreadPrefix: string) =>
+            Effect.gen(function* () {
+              const entries: ReadonlyArray<{
+                readonly n: number;
+                readonly started: boolean;
+                readonly result: string;
+              }> = [
+                { n: 1, started: true, result: "Done 1" },
+                { n: 2, started: true, result: "Done 2" },
+                { n: 3, started: true, result: "Done 3" },
+                {
+                  n: 4,
+                  started: false,
+                  result:
+                    "The task could not be started in Box: The worktree volume has 44300000000 bytes free. Free up space until at least 50 GiB is available and retry.",
+                },
+                { n: 5, started: true, result: "Done 5" },
+                { n: 6, started: true, result: "Done 6" },
+                { n: 7, started: true, result: "Done 7" },
+                { n: 8, started: true, result: "Done 8" },
+                {
+                  n: 9,
+                  started: false,
+                  result:
+                    "The task could not be started in Box: This machine holds 7 of 6 implementation seats. The request needs 1 more.",
+                },
+                { n: 10, started: true, result: "Done 10" },
+                {
+                  n: 11,
+                  started: false,
+                  result:
+                    "The task could not be started in Box: The worktree volume has 89750000000 bytes free. Free up space until at least 88.14 GiB is available and retry.",
+                },
+                {
+                  n: 12,
+                  started: false,
+                  result:
+                    "The task could not be started in Box: This machine holds 8 of 6 implementation seats. The request needs 1 more.",
+                },
+              ];
+              for (const entry of entries) {
+                const subagentId = `node:legacy:${workKey}:${entry.n}`;
+                const remoteThreadId = ThreadId.make(`${remoteThreadPrefix}-${entry.n}`);
+                const status = entry.started ? "completed" : "failed";
+                const payload = JSON.stringify({
+                  id: subagentId,
+                  threadId: parentThreadId,
+                  runId: parentRunId,
+                  parentNodeId: parentRootNode,
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver: "remote",
+                  providerInstanceId: instanceId,
+                  providerThreadId: null,
+                  childThreadId: null,
+                  remoteChild: {
+                    environmentId: box.environmentId,
+                    threadId: remoteThreadId,
+                    label: box.label,
+                    ...(entry.started ? { runId: `run:legacy:${workKey}:${entry.n}` } : {}),
+                    stoppedThere: true,
+                  },
+                  nativeTaskRef: null,
+                  prompt: `Legacy delegate #${entry.n} for ${workKey}`,
+                  title: `Legacy #${entry.n}`,
+                  model: "gpt-5.4",
+                  workKey,
+                  status,
+                  result: entry.result,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                });
+                yield* sql`INSERT INTO orchestration_v2_projection_subagents (
+                  subagent_id, thread_id, run_id, parent_node_id, provider, provider_thread_id,
+                  child_thread_id, origin, status, started_at, completed_at, updated_at, payload_json
+                ) VALUES (
+                  ${subagentId}, ${parentThreadId}, ${parentRunId}, ${parentRootNode}, 'remote',
+                  NULL, NULL, 'app_owned', ${status}, ${now}, ${now}, ${now}, ${payload}
+                )`;
+                const seqRow = yield* sql<{ readonly next: number }>`
+                  SELECT COALESCE(MAX(stream_version), 0) + 1 AS next
+                  FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ${parentThreadId}
+                `;
+                yield* sql`INSERT INTO orchestration_events (
+                  event_id, aggregate_kind, stream_id, stream_version, event_type,
+                  occurred_at, command_id, actor_kind, payload_json, metadata_json, application_event_version
+                ) VALUES (
+                  ${`event:legacy:${workKey}:${entry.n}`}, 'thread', ${parentThreadId},
+                  ${seqRow[0]!.next}, 'subagent.updated', ${now}, ${`cmd:legacy:${workKey}:${entry.n}`},
+                  'system', ${payload}, '{}', 2
+                )`;
+              }
+            });
+
+          yield* seedLegacyHistory("AB#22409", "thread:ab22409-box");
+          yield* seedLegacyHistory("AB#22410", "thread:ab22410-box");
+          yield* seedLegacyHistory("AB#22411", "thread:ab22411-box");
+
+          // Upgrade through migration 121.
+          yield* runMigrations().pipe(Effect.provideService(SqlClient.SqlClient, sql));
+
+          const a = yield* makeLaptop(database, offers);
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+
+          // For AB#22410, the 4 legacy failed remote threads actually ran on the box.
+          for (const n of [4, 9, 11, 12]) {
+            const existingId = ThreadId.make(`thread:ab22410-box-${n}`);
+            const boxState = yield* makeBoxThread;
+            yield* Ref.set(boxState.status, "failed");
+            b.launches.set(existingId, {
+              state: boxState,
+              input: {
+                commandId: CommandId.make(`cmd:box:ab22410:${n}`),
+                projectId: boxProject,
+                title: `Existing #${n}`,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                workspaceStrategy: { type: "root" },
+                createdBy: "agent",
+                creationSource: "mcp",
+                threadId: existingId,
+              },
+              runId: RunId.make(`run:box:ab22410:${n}`),
+              laterRunId: RunId.make(`later:box:ab22410:${n}`),
+            });
+          }
+
+          // Migration alone must not clear legacy remote rows from text + stoppedThere.
+          expect(yield* a.projections.itemDelegateLimitReached("AB#22409")).toBe(true);
+          expect(yield* a.projections.itemDelegateLimitReached("AB#22410")).toBe(true);
+
+          // Ambiguous AB#22410 rows exist on the peer, so they stay counted and launch is blocked.
+          const blockedAmbiguous = yield* a.call("delegate_task", {
+            task: "Fresh attempt for AB#22410",
+            workKey: "AB#22410",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: instanceId,
+              model: "gpt-5.4",
+            },
+            mode: "async",
+            clientRequestId: "ab22410-fresh-1",
+          });
+          expect(blockedAmbiguous.isError).toBe(true);
+          expect(JSON.stringify(blockedAmbiguous.content)).toContain(
+            "AB#22410 already started 12 delegates",
+          );
+          expect(sent.launches).toBe(0);
+
+          // AB#22409's 4 refused threads return thread_not_found on the peer, freeing 4 slots.
+          const fresh9 = yield* a.call("delegate_task", {
+            task: "Round 6 handoff for AB#22409",
+            workKey: "AB#22409",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: instanceId,
+              model: "gpt-5.4",
+            },
+            mode: "async",
+            clientRequestId: "ab22409-fresh-9",
+          });
+          expect(fresh9.isError, JSON.stringify(fresh9.content)).toBe(false);
+          expect(sent.launches).toBe(1);
+
+          // A full projection rebuild preserves the confirmed unstarted facts for AB#22409.
+          const replayLayer = ProjectionReplay.layer.pipe(
+            Layer.provideMerge(
+              EventSink.layer.pipe(
+                Layer.provideMerge(Layer.mergeAll(EventStore.layer, ProjectionStore.layer)),
+              ),
+            ),
+          );
+          const rebuilt = yield* ProjectionReplay.ProjectionReplay.use(
+            (replay) => replay.rebuild,
+          ).pipe(Effect.provide(replayLayer), Effect.provideService(SqlClient.SqlClient, sql));
+          expect(rebuilt.valid).toBe(true);
+          expect(yield* a.projections.itemDelegateLimitReached("AB#22409")).toBe(false);
+          expect(yield* a.projections.itemDelegateLimitReached("AB#22410")).toBe(true);
+
+          // Starts 10..12 for AB#22409 succeed, and start 13 hits the cap before any peer call.
+          for (const n of [10, 11, 12]) {
+            const ok = yield* a.call("delegate_task", {
+              task: `Start ${n} for AB#22409`,
+              workKey: "AB#22409",
+              target: {
+                environmentId: box.environmentId,
+                providerInstanceId: instanceId,
+                model: "gpt-5.4",
+              },
+              mode: "async",
+              clientRequestId: `ab22409-fresh-${n}`,
+            });
+            expect(ok.isError, JSON.stringify(ok.content)).toBe(false);
+          }
+          const launchesBefore13 = sent.launches;
+          const blocked13 = yield* a.call("delegate_task", {
+            task: "Start 13 for AB#22409",
+            workKey: "AB#22409",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: instanceId,
+              model: "gpt-5.4",
+            },
+            mode: "async",
+            clientRequestId: "ab22409-fresh-13",
+          });
+          expect(blocked13.isError).toBe(true);
+          expect(JSON.stringify(blocked13.content)).toContain(
+            "AB#22409 already started 12 delegates",
+          );
+          expect(sent.launches).toBe(launchesBefore13);
+
+          // A local fresh launch for AB#22411 also reconciles its 4 legacy remote refusals.
+          expect(yield* a.projections.itemDelegateLimitReached("AB#22411")).toBe(true);
+          const localFresh = yield* a.call("delegate_task", {
+            task: "Local follow-up for AB#22411",
+            workKey: "AB#22411",
+            mode: "async",
+            clientRequestId: "ab22411-local-fresh-9",
+          });
+          expect(localFresh.isError, JSON.stringify(localFresh.content)).toBe(false);
+          expect(yield* a.projections.itemDelegateLimitReached("AB#22411")).toBe(false);
+        }),
+      ).pipe(
+        Effect.provide(NodeHttpServer.layerTest),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      );
+    }),
+);
+
+it.effect(
+  "deleted remote children and older peers without threadAbsence stay counted in both immediate and legacy reconciliation",
+  () =>
+    Effect.gen(function* () {
+      const nativeFetch = yield* FetchHttpClient.Fetch;
+      let launchesSent = 0;
+      const capMessage =
+        "This machine holds 7 of 6 implementation seats. The request needs 1 more.";
+      let immediateDeletedId: ThreadId | undefined;
+      let olderPeerId: ThreadId | undefined;
+      let laterDeletedId: ThreadId | undefined;
+      const fetch: typeof globalThis.fetch = async (input, init) => {
+        const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+        const rpc: {
+          params?: {
+            name?: string;
+            arguments?: { message?: string; launchId?: string; threadId?: string };
+          };
+        } = body?.startsWith("{") ? JSON.parse(body) : {};
+        const name = rpc.params?.name;
+        if (name === "t3_thread_launch") {
+          launchesSent += 1;
+          const message = rpc.params?.arguments?.message ?? "";
+          const launchId = rpc.params?.arguments?.launchId as ThreadId | undefined;
+          if (message.includes("[immediate:deleted]")) {
+            immediateDeletedId = launchId;
+            const res = await nativeFetch(input, init);
+            await res.arrayBuffer();
+            return jsonRpcFailureResponse("repo_capacity_full", capMessage);
+          }
+          if (message.includes("[immediate:older-peer]")) {
+            olderPeerId = launchId;
+            return jsonRpcFailureResponse("repo_capacity_full", capMessage);
+          }
+          if (message.includes("[later:deleted]")) {
+            laterDeletedId = launchId;
+            const res = await nativeFetch(input, init);
+            await res.arrayBuffer();
+            return jsonRpcFailureResponse("repo_capacity_full", capMessage);
+          }
+        }
+        if (
+          (name === "t3_thread_interrupt" || name === "t3_thread_read") &&
+          olderPeerId !== undefined &&
+          rpc.params?.arguments?.threadId === olderPeerId
+        ) {
+          return jsonRpcFailureResponse("thread_not_found", `Thread ${olderPeerId} was not found.`);
+        }
+        return nativeFetch(input, init);
+      };
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const b = yield* serveBox(thread);
+          yield* Ref.set(
+            thread.afterLaunch,
+            Effect.suspend(() =>
+              Effect.forEach(
+                [...b.launches.values()].filter((entry) =>
+                  entry.input.initialMessage?.text.includes("[immediate:deleted]"),
+                ),
+                (entry) => Ref.set(entry.state.deleted, true),
+                { discard: true },
+              ),
+            ),
+          );
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const a = yield* makeLaptop(database, offers);
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          const delegate = (clientRequestId: string, task: string) =>
+            a.call("delegate_task", {
+              task,
+              workKey: "AB#24862",
+              target: {
+                environmentId: box.environmentId,
+                providerInstanceId: instanceId,
+                model: "gpt-5.4",
+              },
+              mode: "async",
+              clientRequestId,
+            });
+
+          for (let index = 1; index <= 9; index += 1) {
+            const started = yield* delegate(
+              `ab24862-start-${index}`,
+              `Start ${index} for AB#24862`,
+            );
+            expect(started.isError, JSON.stringify(started.content)).toBe(false);
+          }
+
+          // #10: child created then deleted before stopThere -> threadAbsence: "deleted", stays counted.
+          expect(
+            (yield* delegate("ab24862-immediate-deleted", "[immediate:deleted] Work for AB#24862"))
+              .isError,
+          ).toBe(true);
+          expect(immediateDeletedId).toBeDefined();
+
+          // #11: older peer omits threadAbsence on thread_not_found -> fails closed, stays counted.
+          expect(
+            (yield* delegate("ab24862-older-peer", "[immediate:older-peer] Work for AB#24862"))
+              .isError,
+          ).toBe(true);
+          expect(olderPeerId).toBeDefined();
+
+          // #12: existing child stopped, then deleted on the peer before the next limit check.
+          expect(
+            (yield* delegate("ab24862-later-deleted", "[later:deleted] Work for AB#24862")).isError,
+          ).toBe(true);
+          expect(laterDeletedId).toBeDefined();
+          yield* Ref.set(b.launches.get(laterDeletedId!)!.state.deleted, true);
+
+          const { subagents } = yield* a.projections.getThreadRecords(parentThreadId, [
+            "subagents",
+          ]);
+          for (const tag of ["[immediate:deleted]", "[immediate:older-peer]", "[later:deleted]"]) {
+            const row = subagents.find((candidate) => candidate.prompt.includes(tag));
+            expect(row?.status).toBe("failed");
+            expect(row?.remoteChild?.stoppedThere).toBe(true);
+            expect(row?.refusedBeforeStart).toBeUndefined();
+          }
+
+          // Reconciliation probes all 3 rows; none have threadAbsence: "never_created", so #13 fails.
+          const launchesBefore13 = launchesSent;
+          const blocked13 = yield* delegate("ab24862-start-13", "Start 13 for AB#24862");
+          expect(blocked13.isError).toBe(true);
+          expect(JSON.stringify(blocked13.content)).toContain(
+            "AB#24862 already started 12 delegates",
+          );
+          expect(launchesSent).toBe(launchesBefore13);
+        }),
+      ).pipe(
+        Effect.provide(NodeHttpServer.layerTest),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      );
+    }),
+);
+
+// Local delegation runs on a real clock while waiting for its child session to open.
+it.live(
+  "reconciles by the orchestrator's resolved item key, handles concurrent reconciliation without stale cap refusals, and skips peers when links are disabled",
+  () =>
+    Effect.gen(function* () {
+      const nativeFetch = yield* FetchHttpClient.Fetch;
+      let peerCalls = 0;
+      let launchCalls = 0;
+      const fetch: typeof globalThis.fetch = (input, init) => {
+        peerCalls += 1;
+        const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+        const rpc: { params?: { name?: string } } = body?.startsWith("{") ? JSON.parse(body) : {};
+        if (rpc.params?.name === "t3_thread_launch") launchCalls += 1;
+        return nativeFetch(input, init);
+      };
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const b = yield* serveBox(thread);
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const sql = Context.get(database, SqlClient.SqlClient);
+          const a = yield* makeLaptop(database, offers);
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          const parent2 = yield* seedExtraParent(a, "reconcile-2", "AB#22413");
+          const parent3 = yield* seedExtraParent(a, "reconcile-3", "AB#22413");
+          const parent4 = yield* seedExtraParent(a, "reconcile-4", "AB#22413");
+          const parent5 = yield* seedExtraParent(a, "reconcile-5", "AB#22413");
+
+          const now = "2027-01-01T18:45:08.000Z";
+          const seedEightPlusFour = (workKey: string, remotePrefix: string) =>
+            Effect.gen(function* () {
+              for (let n = 1; n <= 12; n += 1) {
+                const started = ![4, 9, 11, 12].includes(n);
+                const subagentId = `node:reconcile:${workKey}:${n}`;
+                const status = started ? "completed" : "failed";
+                const payload = JSON.stringify({
+                  id: subagentId,
+                  threadId: parentThreadId,
+                  runId: parentRunId,
+                  parentNodeId: parentRootNode,
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver: "remote",
+                  providerInstanceId: instanceId,
+                  providerThreadId: null,
+                  childThreadId: null,
+                  remoteChild: {
+                    environmentId: box.environmentId,
+                    threadId: ThreadId.make(`${remotePrefix}-${n}`),
+                    label: box.label,
+                    ...(started ? { runId: `run:reconcile:${workKey}:${n}` } : {}),
+                    stoppedThere: true,
+                  },
+                  nativeTaskRef: null,
+                  prompt: `Legacy delegate #${n} for ${workKey}`,
+                  title: `Legacy #${n}`,
+                  model: "gpt-5.4",
+                  workKey,
+                  status,
+                  result: started
+                    ? `Done ${n}`
+                    : "The task could not be started in Box: This machine holds 7 of 6 implementation seats.",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                });
+                yield* sql`INSERT INTO orchestration_v2_projection_subagents (
+                  subagent_id, thread_id, run_id, parent_node_id, provider, provider_thread_id,
+                  child_thread_id, origin, status, started_at, completed_at, updated_at, payload_json
+                ) VALUES (
+                  ${subagentId}, ${parentThreadId}, ${parentRunId}, ${parentRootNode}, 'remote',
+                  NULL, NULL, 'app_owned', ${status}, ${now}, ${now}, ${now}, ${payload}
+                )`;
+              }
+            });
+
+          // 1. Explicit process workKey with an item id in task text: reconciles Orchestrator's resolved key.
+          yield* seedEightPlusFour("AB#22409", "thread:proc-remote");
+          const remoteWithProcessKey = yield* a.call("delegate_task", {
+            task: "Continue AB#22409",
+            workKey: "process:weekly",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: instanceId,
+              model: "gpt-5.4",
+            },
+            mode: "async",
+            clientRequestId: "ab22409-process-key-remote",
+          });
+          expect(remoteWithProcessKey.isError, JSON.stringify(remoteWithProcessKey.content)).toBe(
+            false,
+          );
+          expect(yield* a.projections.itemDelegateLimitReached("AB#22409")).toBe(false);
+
+          yield* seedEightPlusFour("AB#22412", "thread:proc-local");
+          const localWithProcessKey = yield* a.call("delegate_task", {
+            task: "Continue AB#22412",
+            workKey: "process:weekly",
+            mode: "async",
+            clientRequestId: "ab22412-process-key-local",
+          });
+          expect(localWithProcessKey.isError, JSON.stringify(localWithProcessKey.content)).toBe(
+            false,
+          );
+          expect(yield* a.projections.itemDelegateLimitReached("AB#22412")).toBe(false);
+
+          // 2. Concurrent reconciliation on an 8+4 fixture: empty-candidate recheck returns true,
+          // and 5 concurrent parents claim all 4 newly freed slots with 4 winners and 1 limit failure.
+          expect(yield* a.remote.reconcileUnstartedItemTasks(parent2.scope, "AB#22409")).toBe(true);
+
+          yield* seedEightPlusFour("AB#22413", "thread:concurrent-race");
+          const launchesBeforeRace = launchCalls;
+          const raceScopes = [
+            parentScope,
+            parent2.scope,
+            parent3.scope,
+            parent4.scope,
+            parent5.scope,
+          ] as const;
+          const raced = yield* Effect.all(
+            raceScopes.map((scope, index) =>
+              a.call(
+                "delegate_task",
+                {
+                  task: `Concurrent launch ${index + 1} for AB#22413`,
+                  workKey: "AB#22413",
+                  target: {
+                    environmentId: box.environmentId,
+                    providerInstanceId: instanceId,
+                    model: "gpt-5.4",
+                  },
+                  mode: "async",
+                  clientRequestId: `ab22413-concurrent-${index + 1}`,
+                },
+                scope,
+              ),
+            ),
+            { concurrency: "unbounded" },
+          );
+          const winners = raced.filter((res) => !res.isError);
+          const losers = raced.filter((res) => res.isError);
+          expect(winners).toHaveLength(4);
+          expect(losers).toHaveLength(1);
+          expect(JSON.stringify(losers[0]!.content)).toContain(
+            "AB#22413 already started 12 delegates",
+          );
+          expect(launchCalls).toBe(launchesBeforeRace + 4);
+
+          // 3. When linked environments are disabled, local delegation makes zero outgoing peer calls.
+          yield* seedEightPlusFour("AB#22414", "thread:disabled-links");
+          yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: false });
+          const peerCallsBeforeDisabled = peerCalls;
+          const blockedOffline = yield* a.call("delegate_task", {
+            task: "Local task while links disabled for AB#22414",
+            workKey: "AB#22414",
+            mode: "async",
+            clientRequestId: "ab22414-links-disabled",
+          });
+          expect(blockedOffline.isError).toBe(true);
+          expect(JSON.stringify(blockedOffline.content)).toContain(
+            "AB#22414 already started 12 delegates",
+          );
+          expect(peerCalls).toBe(peerCallsBeforeDisabled);
+          expect(yield* a.projections.itemDelegateLimitReached("AB#22414")).toBe(true);
+        }),
+      ).pipe(
+        Effect.provide(NodeHttpServer.layerTest),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      );
+    }),
+);
+
+it.effect(
+  "production ProjectionStore and MCP handlers treat persisted deleted children as deleted, keeping their delegate slots counted",
+  () =>
+    Effect.gen(function* () {
+      const nativeFetch = yield* FetchHttpClient.Fetch;
+      let launchesSent = 0;
+      const capMessage =
+        "This machine holds 7 of 6 implementation seats. The request needs 1 more.";
+      let immediateDeletedId: ThreadId | undefined;
+      let laterDeletedId: ThreadId | undefined;
+      const fetch: typeof globalThis.fetch = async (input, init) => {
+        const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+        const rpc: {
+          params?: { name?: string; arguments?: { message?: string; launchId?: string } };
+        } = body?.startsWith("{") ? JSON.parse(body) : {};
+        if (rpc.params?.name === "t3_thread_launch") {
+          launchesSent += 1;
+          const message = rpc.params?.arguments?.message ?? "";
+          const launchId = rpc.params?.arguments?.launchId as ThreadId | undefined;
+          if (message.includes("[immediate:real-deleted]")) {
+            immediateDeletedId = launchId;
+            const res = await nativeFetch(input, init);
+            await res.arrayBuffer();
+            return jsonRpcFailureResponse("repo_capacity_full", capMessage);
+          }
+          if (message.includes("[later:real-deleted]")) {
+            laterDeletedId = launchId;
+            const res = await nativeFetch(input, init);
+            await res.arrayBuffer();
+            return jsonRpcFailureResponse("repo_capacity_full", capMessage);
+          }
+        }
+        return nativeFetch(input, init);
+      };
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const boxDb = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const layerBoxDb = Layer.succeedContext(boxDb);
+          const boxOffers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const boxAdapterRegistry = ProviderAdapterRegistry.layerFromAdapters([adapter]);
+          const layerBoxOrchestrator = Layer.mergeAll(
+            layerBoxDb,
+            ProjectionStore.layer.pipe(Layer.provide(layerBoxDb)),
+            ProviderReplayHarness.layerWithRegistry(
+              { name: "remote-delegation-real-box" },
+              boxAdapterRegistry,
+              { databaseLayer: layerBoxDb, runEffectWorker: false, inMemoryCheckpoints: true },
+            ),
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ProviderContinuationRequests.ProviderContinuationRequests, {
+                offer: (request) => SubscriptionRef.update(boxOffers, (seen) => [...seen, request]),
+                take: Effect.never,
+              }),
+            ),
+          );
+          const layerBoxThreads = ThreadManagement.layer.pipe(
+            Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerBoxDb))),
+            Layer.provideMerge(
+              Layer.mergeAll(
+                layerBoxOrchestrator,
+                ServerSettings.layerTest({ linkedEnvironmentsEnabled: true }),
+                MemoryAdmission.layerTest(),
+              ),
+            ),
+          );
+          const boxBuilt = yield* Layer.build(layerBoxThreads);
+          const boxOrchestrator = Context.get(boxBuilt, Orchestrator.OrchestratorV2);
+          const boxProjections = Context.get(boxBuilt, ProjectionStore.ProjectionStoreV2);
+          const boxThreads = Context.get(boxBuilt, ThreadManagement.ThreadManagementService);
+          const deleteOnBox = (threadId: ThreadId) =>
+            boxOrchestrator.dispatch({
+              type: "thread.delete",
+              commandId: CommandId.make(`cmd:delete:${threadId}`),
+              threadId,
+            });
+          const layerRealBoxLaunches = Layer.mock(ThreadLaunch.ThreadLaunchService)({
+            checkWorktreeBase: () => Effect.void,
+            launch: (input) =>
+              Effect.gen(function* () {
+                const threadId = input.threadId!;
+                const existing = yield* boxProjections.findThread(threadId);
+                if (existing === null) {
+                  yield* boxOrchestrator.dispatch({
+                    type: "thread.create",
+                    createdBy: input.createdBy,
+                    creationSource: input.creationSource,
+                    commandId: input.commandId,
+                    threadId,
+                    projectId: input.projectId,
+                    title: input.title,
+                    modelSelection: input.modelSelection,
+                    runtimeMode: input.runtimeMode,
+                    interactionMode: input.interactionMode,
+                    branch: null,
+                    worktreePath: null,
+                    ...(input.linkOrigin ? { linkOrigin: input.linkOrigin } : {}),
+                    ...(input.delegatedFrom ? { delegatedFrom: input.delegatedFrom } : {}),
+                  });
+                }
+                const projection = yield* boxThreads.getThreadProjection(threadId);
+                if (input.initialMessage?.text.includes("[immediate:real-deleted]")) {
+                  yield* deleteOnBox(threadId);
+                }
+                return {
+                  threadId,
+                  projection: {
+                    ...projection,
+                    runs: [
+                      {
+                        id: RunId.make(`run:${threadId}`),
+                        threadId,
+                        ordinal: 1,
+                        status: "running",
+                      } as never,
+                    ],
+                  },
+                  resumed: existing !== null,
+                };
+              }).pipe(Effect.orDie),
+          });
+          const layerRealBoxTools = buildBoxToolsLayer({
+            threads: Layer.succeedContext(boxBuilt),
+            launches: layerRealBoxLaunches,
+            projects: boxProjects,
+            settings: { linkedEnvironmentsEnabled: true },
+            configPrefix: "t3-real-box-",
+          });
+          const realBoxInProcess = yield* Layer.build(
+            layerRealBoxTools.pipe(Layer.provideMerge(McpHttpServer.layerInProcessMcpServer)),
+          );
+          const boxMcpServer = Context.get(realBoxInProcess, McpServer.McpServer);
+          const boxAdminScope: McpInvocationContext.McpInvocationScope = {
+            environmentId: box.environmentId,
+            requestNamespace: "client:box-admin",
+            thread: undefined,
+            client: { sessionId: "box-admin", label: "Box Admin", access: "full-access" },
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          };
+          const callBoxMcp = (name: string, args: Record<string, unknown>) =>
+            boxMcpServer
+              .callTool({ name, arguments: args })
+              .pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, boxAdminScope),
+                Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              );
+
+          // 1. Direct verification against production ProjectionStore + OrchestratorMcpService.
+          const neverCreatedId = ThreadId.make("thread:real-box-never-created");
+          const persistedId = ThreadId.make("thread:real-box-persisted");
+          yield* boxOrchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("cmd:create:real-box-persisted"),
+            threadId: persistedId,
+            projectId: boxProject,
+            title: "Persisted real thread",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          expect(yield* boxProjections.getThreadShell(neverCreatedId)).toBeNull();
+          expect(yield* boxProjections.getThreadShell(persistedId)).not.toBeNull();
+          expect((yield* callBoxMcp("t3_thread_read", { threadId: persistedId })).isError).toBe(
+            false,
+          );
+          const decodeErrorPayload = (res: {
+            readonly content: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
+          }) => JSON.parse(res.content[0]?.text ?? "{}") as Record<string, unknown>;
+          for (const tool of ["t3_thread_read", "t3_thread_interrupt"] as const) {
+            const missingRes = yield* callBoxMcp(tool, { threadId: neverCreatedId });
+            expect(missingRes.isError).toBe(true);
+            expect(decodeErrorPayload(missingRes)).toMatchObject({
+              code: "thread_not_found",
+              threadAbsence: "never_created",
+            });
+          }
+
+          yield* deleteOnBox(persistedId);
+          // Production getThreadShell hides deleted threads, yet both handlers must report "deleted".
+          expect(yield* boxProjections.getThreadShell(persistedId)).toBeNull();
+          for (const tool of ["t3_thread_read", "t3_thread_interrupt"] as const) {
+            const deletedRes = yield* callBoxMcp(tool, { threadId: persistedId });
+            expect(deletedRes.isError).toBe(true);
+            expect(decodeErrorPayload(deletedRes)).toMatchObject({
+              code: "thread_not_found",
+              threadAbsence: "deleted",
+            });
+          }
+
+          // 2. End-to-end immediate and legacy reconciliation against the real SQLite-backed peer.
+          const b = yield* servePeer(box, layerRealBoxTools, Layer.empty, {
+            threads: Layer.succeedContext(boxBuilt),
+          });
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const laptopDb = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const a = yield* makeLaptop(laptopDb, offers);
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          const delegate = (workKey: string, clientRequestId: string, task: string) =>
+            a.call("delegate_task", {
+              task,
+              workKey,
+              target: {
+                environmentId: box.environmentId,
+                providerInstanceId: instanceId,
+                model: "gpt-5.4",
+              },
+              mode: "async",
+              clientRequestId,
+            });
+
+          for (let index = 1; index <= 9; index += 1) {
+            const started = yield* delegate(
+              "AB#24863",
+              `ab24863-start-${index}`,
+              `Start ${index} for AB#24863`,
+            );
+            expect(started.isError, JSON.stringify(started.content)).toBe(false);
+          }
+
+          // #10: created and deleted on real box before immediate stopThere -> stays counted.
+          expect(
+            (yield* delegate(
+              "AB#24863",
+              "ab24863-immediate-deleted",
+              "[immediate:real-deleted] Work for AB#24863",
+            )).isError,
+          ).toBe(true);
+          expect(immediateDeletedId).toBeDefined();
+          expect(yield* boxProjections.getThreadShell(immediateDeletedId!)).toBeNull();
+          expect((yield* boxProjections.findThread(immediateDeletedId!))?.deletedAt).not.toBeNull();
+
+          // #11: created on real box, stopped, then deleted before the cap check -> stays counted.
+          expect(
+            (yield* delegate(
+              "AB#24863",
+              "ab24863-later-deleted",
+              "[later:real-deleted] Work for AB#24863",
+            )).isError,
+          ).toBe(true);
+          expect(laterDeletedId).toBeDefined();
+          yield* deleteOnBox(laterDeletedId!);
+
+          // #12: normal start fills slot 12.
+          expect(
+            (yield* delegate("AB#24863", "ab24863-start-12", "Start 12 for AB#24863")).isError,
+          ).toBe(false);
+
+          const launchesBefore13 = launchesSent;
+          const blocked13 = yield* delegate(
+            "AB#24863",
+            "ab24863-start-13",
+            "Start 13 for AB#24863",
+          );
+          expect(blocked13.isError).toBe(true);
+          expect(JSON.stringify(blocked13.content)).toContain(
+            "AB#24863 already started 12 delegates",
+          );
+          expect(launchesSent).toBe(launchesBefore13);
+
+          // Truly never-created legacy remote rows still reconcile to refusedBeforeStart: true.
+          const sql = Context.get(laptopDb, SqlClient.SqlClient);
+          const nowIso = "2027-01-01T18:45:08.000Z";
+          for (let index = 1; index <= 12; index += 1) {
+            const started = index <= 8;
+            const subagentId = `node:real-box-legacy:${index}`;
+            const payload = JSON.stringify({
+              id: subagentId,
+              threadId: parentThreadId,
+              runId: parentRunId,
+              parentNodeId: parentRootNode,
+              origin: "app_owned",
+              createdBy: "agent",
+              driver: "remote",
+              providerInstanceId: instanceId,
+              providerThreadId: null,
+              childThreadId: null,
+              remoteChild: {
+                environmentId: box.environmentId,
+                threadId: ThreadId.make(`thread:real-box-never-created-${index}`),
+                label: box.label,
+                ...(started ? { runId: `run:real-box-legacy:${index}` } : {}),
+                stoppedThere: true,
+              },
+              nativeTaskRef: null,
+              prompt: `Legacy #${index} for AB#24864`,
+              title: `Legacy #${index}`,
+              model: "gpt-5.4",
+              workKey: "AB#24864",
+              status: started ? "completed" : "failed",
+              result: started ? "Done" : "The task could not be started in Box.",
+              startedAt: nowIso,
+              completedAt: nowIso,
+              updatedAt: nowIso,
+            });
+            yield* sql`INSERT INTO orchestration_v2_projection_subagents (
+              subagent_id, thread_id, run_id, parent_node_id, provider, provider_thread_id,
+              child_thread_id, origin, status, started_at, completed_at, updated_at, payload_json
+            ) VALUES (
+              ${subagentId}, ${parentThreadId}, ${parentRunId}, ${parentRootNode}, 'remote',
+              NULL, NULL, 'app_owned', ${started ? "completed" : "failed"},
+              ${nowIso}, ${nowIso}, ${nowIso}, ${payload}
+            )`;
+          }
+          const admitted9 = yield* delegate(
+            "AB#24864",
+            "ab24864-start-9",
+            "Fresh start 9 for AB#24864",
+          );
+          expect(admitted9.isError, JSON.stringify(admitted9.content)).toBe(false);
+        }),
+      ).pipe(
+        Effect.provide(NodeHttpServer.layerTest),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      );
+    }),
+);
+
+it.effect(
+  "memory_short and auto_mode_unavailable pre-admission refusals leave slots free while a genuine started failure stays counted (AB#25358)",
+  () =>
+    Effect.gen(function* () {
+      const nativeFetch = yield* FetchHttpClient.Fetch;
+      const fetch: typeof globalThis.fetch = async (input, init) => {
+        const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+        const rpc: { params?: { name?: string; arguments?: { message?: string } } } =
+          body?.startsWith("{") ? JSON.parse(body) : {};
+        if (rpc.params?.name === "t3_thread_launch") {
+          const message = rpc.params?.arguments?.message ?? "";
+          if (message.includes("[refuse:memory_short]")) {
+            return jsonRpcFailureResponse(
+              "memory_short",
+              "Memory is short on the machine that would run the task. The task was not started.",
+            );
+          }
+          if (message.includes("[refuse:auto_mode_unavailable]")) {
+            return jsonRpcFailureResponse(
+              "auto_mode_unavailable",
+              "Auto has no eligible provider for this launch. The thread was not created.",
+            );
+          }
+        }
+        return nativeFetch(input, init);
+      };
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const b = yield* serveBox(thread);
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const a = yield* makeLaptop(database, offers);
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          const delegate = (clientRequestId: string, task: string) =>
+            a.call("delegate_task", {
+              task,
+              workKey: "AB#20534",
+              target: {
+                environmentId: box.environmentId,
+                providerInstanceId: instanceId,
+                model: "gpt-5.4",
+              },
+              mode: "async",
+              clientRequestId,
+            });
+
+          // 5 memory_short + 1 auto_mode_unavailable pre-admission refusals consume 0 slots.
+          for (let index = 1; index <= 5; index += 1) {
+            const refused = yield* delegate(
+              `ab20534-mem-${index}`,
+              `[refuse:memory_short] Native check ${index} for AB#20534`,
+            );
+            expect(refused.isError).toBe(true);
+          }
+          const noProvider = yield* delegate(
+            "ab20534-no-provider",
+            "[refuse:auto_mode_unavailable] Review for AB#20534",
+          );
+          expect(noProvider.isError).toBe(true);
+
+          // 1 genuine started delegate that fails after starting (e.g. failing native test) stays counted.
+          const failedCheck = yield* delegate(
+            "ab20534-started-failed",
+            "Native check that finds a real test failure for AB#20534",
+          );
+          expect(failedCheck.isError, JSON.stringify(failedCheck.content)).toBe(false);
+          const { taskId: failedTaskId, remoteChild: failedRemoteChild } =
+            failedCheck.structuredContent as {
+              readonly taskId: NodeId;
+              readonly remoteChild: { readonly threadId: ThreadId };
+            };
+          const failedLaunch = b.launches.get(failedRemoteChild.threadId)!;
+          yield* Ref.set(failedLaunch.state.status, "failed");
+          yield* Ref.set(failedLaunch.state.error, "Test suite failed with 1 failing assertion");
+          yield* Deferred.succeed(failedLaunch.state.finished, undefined);
+          const settledFailed = yield* taskResult(a, failedTaskId);
+          expect(settledFailed?.status).toBe("failed");
+          expect(settledFailed?.refusedBeforeStart).toBeUndefined();
+
+          // Remaining 11 real starts fill slots 2..12, proving all 6 pre-admission refusals took 0 slots
+          // while the genuine failed start consumed slot 1.
+          for (let index = 2; index <= 12; index += 1) {
+            const started = yield* delegate(
+              `ab20534-start-${index}`,
+              `Real start ${index} for AB#20534`,
+            );
+            expect(started.isError, JSON.stringify(started.content)).toBe(false);
+          }
+
+          const { subagents } = yield* a.projections.getThreadRecords(parentThreadId, [
+            "subagents",
+          ]);
+          const memRows = subagents.filter((row) => row.prompt.includes("[refuse:memory_short]"));
+          const autoRows = subagents.filter((row) =>
+            row.prompt.includes("[refuse:auto_mode_unavailable]"),
+          );
+          const genuineFailed = subagents.find((row) =>
+            row.prompt.includes("finds a real test failure"),
+          );
+          expect(memRows).toHaveLength(5);
+          expect(memRows.every((row) => row.refusedBeforeStart === true)).toBe(true);
+          expect(autoRows).toHaveLength(1);
+          expect(autoRows[0]?.refusedBeforeStart).toBe(true);
+          expect(genuineFailed?.status).toBe("failed");
+          expect(genuineFailed?.refusedBeforeStart).toBeUndefined();
+
+          const blocked13 = yield* delegate("ab20534-start-13", "Real start 13 for AB#20534");
+          expect(blocked13.isError).toBe(true);
+          expect(JSON.stringify(blocked13.content)).toContain(
+            "AB#20534 already started 12 delegates",
+          );
+        }),
+      ).pipe(
+        Effect.provide(NodeHttpServer.layerTest),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      );
+    }),
 );

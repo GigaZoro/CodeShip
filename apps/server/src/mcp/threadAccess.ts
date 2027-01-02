@@ -61,6 +61,47 @@ const candidateThreadIds = (threadId: ThreadId, environmentId: EnvironmentId) =>
   return refs.filter((ref) => ref.environmentId === environmentId).map((ref) => ref.threadId);
 };
 
+const THREAD_ABSENCE_ERROR_MAX_CHARS = 300;
+
+const boundedCauseMessage = (cause: unknown): string => {
+  const raw =
+    cause instanceof Error
+      ? cause.message
+      : typeof cause === "object" && cause !== null && "message" in cause
+        ? String(cause.message)
+        : String(cause);
+  return Array.from(raw).slice(0, THREAD_ABSENCE_ERROR_MAX_CHARS).join("");
+};
+
+/** Classifies a missing thread using tombstones; fails closed when existence cannot be established. */
+const classifyThreadAbsence = (
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadShell" | "findThread"
+  >,
+  threadId: ThreadId,
+): Effect.Effect<"never_created" | "deleted" | undefined> =>
+  threads.findThread === undefined
+    ? Effect.undefined
+    : Effect.suspend(() => threads.findThread!(threadId)).pipe(
+        Effect.map((thread): "never_created" | "deleted" | undefined =>
+          thread === null ? "never_created" : thread.deletedAt !== null ? "deleted" : undefined,
+        ),
+        Effect.catch((error) =>
+          Effect.logError("mcp.thread-absence.lookup-failed", {
+            threadId,
+            tag: error._tag,
+            message: boundedCauseMessage(error),
+          }).pipe(Effect.as(undefined)),
+        ),
+        Effect.catchDefect((defect) =>
+          Effect.logError("mcp.thread-absence.lookup-defect", {
+            threadId,
+            message: boundedCauseMessage(defect),
+          }).pipe(Effect.as(undefined)),
+        ),
+      );
+
 /**
  * Agents paste bare uuids for `mcp:<uuid>` threads, unencoded delegated-task ids, and thread links.
  * The id is never rewritten, so permission checks keyed on it still hold; the miss
@@ -68,7 +109,10 @@ const candidateThreadIds = (threadId: ThreadId, environmentId: EnvironmentId) =>
  * machine miss here too. The link hint is static: listing links probes peers.
  */
 export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")(function* (
-  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadShell">,
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadShell" | "findThread"
+  >,
   scope: McpInvocationContext.McpInvocationScope,
   threadId: ThreadId,
   message: string,
@@ -99,9 +143,11 @@ export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")
     fencingLinkOrigin({ scope, caller: caller ?? undefined }) !== undefined
       ? ""
       : " Thread ids belong to one environment: for a thread on a linked one, find it with `t3_environment_links` and pass its `environmentId` to a tool that takes one.";
+  const threadAbsence = yield* classifyThreadAbsence(threads, threadId);
   return yield* new OrchestratorMcpFailure({
     code: "thread_not_found",
     message: `${message}${mcpHint}${linksHint}`,
+    ...(threadAbsence === undefined ? {} : { threadAbsence }),
   });
 });
 

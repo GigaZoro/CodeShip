@@ -1050,6 +1050,10 @@ export interface OrchestratorV2Shape {
   readonly getThreadShell: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadShell | null, OrchestratorV2Error>;
+  /** Includes tombstones, which still reserve their id. */
+  readonly findThread: (
+    threadId: ThreadId,
+  ) => Effect.Effect<OrchestrationV2AppThread | null, OrchestratorV2Error>;
   readonly findGuestShareThreadId: (
     shareId: GuestShareId,
   ) => Effect.Effect<ThreadId | null, OrchestratorV2Error>;
@@ -1448,6 +1452,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "delegated_task.remote.complete":
     case "delegated_task.remote.stop":
     case "delegated_task.remote.attach-run":
+    case "delegated_task.remote.confirm-unstarted":
     case "delegated_task.command.request":
     case "delegated_task.command.start":
     case "delegated_task.command.complete":
@@ -16168,6 +16173,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       replacedByTaskId: undefined,
       // A message to a reviewer is not a review round of its own.
       review: undefined,
+      refusedBeforeStart: undefined,
       result: null,
       startedAt: now,
       completedAt: null,
@@ -16535,6 +16541,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       return;
     }
+    const refusedBeforeStart =
+      command.refusedBeforeStart === true &&
+      command.status === "failed" &&
+      command.stoppedThere === "stopped" &&
+      task.remoteChild?.runId === undefined;
     yield* recordAppOwnedTaskResult({
       command,
       events,
@@ -16543,6 +16554,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       updatedTask: {
         ...task,
         remoteChild,
+        ...(refusedBeforeStart ? { refusedBeforeStart: true as const } : {}),
         ...(command.executedModel === undefined ? {} : { executedModel: command.executedModel }),
       },
       answer: command.openingTurn,
@@ -17032,6 +17044,64 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         },
       });
     }
+  });
+
+  const dispatchRemoteDelegatedTaskConfirmUnstarted = Effect.fn(
+    "orchestrationV2.dispatch.remoteDelegatedTaskConfirmUnstarted",
+  )(function* (
+    command: Extract<
+      OrchestrationV2InternalCommand,
+      { readonly type: "delegated_task.remote.confirm-unstarted" }
+    >,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const { subagents } = yield* projectionStore
+      .getThreadRecords(command.parentThreadId, ["subagents"], {
+        subagentIds: [command.taskId],
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+        ),
+      );
+    const task = subagents.find(
+      (candidate) =>
+        candidate.id === command.taskId &&
+        candidate.origin === "app_owned" &&
+        candidate.remoteChild !== undefined,
+    );
+    if (
+      task?.remoteChild === undefined ||
+      task.refusedBeforeStart === true ||
+      task.status !== "failed" ||
+      task.result === null ||
+      task.childThreadId !== null ||
+      task.remoteChild.runId !== undefined ||
+      task.remoteChild.stoppedThere !== true ||
+      task.remoteChild.stopCount !== undefined ||
+      task.remoteChild.stopKey !== undefined ||
+      task.executedModel !== undefined ||
+      task.review?.outcome !== undefined
+    ) {
+      return;
+    }
+    const now = yield* DateTime.now;
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "subagent.updated",
+      threadId: command.parentThreadId,
+      ...(task.runId === null ? {} : { runId: task.runId }),
+      nodeId: task.id,
+      driver: task.driver,
+      occurredAt: now,
+      payload: {
+        ...task,
+        refusedBeforeStart: true as const,
+        updatedAt: now,
+      },
+    });
   });
 
   const emitRemoteStopOwed = Effect.fn("orchestrationV2.dispatch.remoteStopOwed")(function* (
@@ -23752,11 +23822,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         childProjection.providerTurns,
         childRun.activeAttemptId,
       )?.model;
+      const runNeverStarted = (run: OrchestrationV2Run) =>
+        run.startedAt === null &&
+        run.restartDeliveryUnconfirmed !== true &&
+        run.restartContinuationOfRunId === undefined &&
+        run.manualContinuationOfRunId === undefined &&
+        run.usageLimitContinuationOfRunId === undefined &&
+        run.automaticContinuationOfRunId === undefined;
+      const localUnstartedCandidate =
+        terminalStatus === "failed" &&
+        !cancelled &&
+        !stopped &&
+        task.id === forkedFrom.nodeId &&
+        childControls.runsFloor === undefined &&
+        runNeverStarted(childRun) &&
+        childControls.runs.every((run) => run.id === childRun.id || runNeverStarted(run));
+      const refusedBeforeStart = localUnstartedCandidate
+        ? yield* projectionStore
+            .getThreadRecords(childThreadId, ["providerTurns", "attempts"])
+            .pipe(
+              Effect.map(
+                ({ providerTurns, attempts }) =>
+                  providerTurns.every((turn) => !isDeliveredProviderTurn(turn)) &&
+                  attempts.every((attempt) => attempt.providerTurnId === null),
+              ),
+            )
+        : false;
       const ended: OrchestrationV2Subagent = {
         ...task,
         providerThreadId: childRun.providerThreadId,
         status: terminalStatus,
         result: resultText,
+        ...(refusedBeforeStart ? { refusedBeforeStart: true as const } : {}),
         ...((task.completionDelivery?.state === "disposed" ||
           task.completionDelivery?.state === "acknowledged") &&
         task.completionDelivery.observedByRunId !== null &&
@@ -24995,6 +25092,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "delegated_task.remote.attach-run":
         yield* dispatchRemoteDelegatedTaskAttachRun(command, events);
         break;
+      case "delegated_task.remote.confirm-unstarted":
+        yield* dispatchRemoteDelegatedTaskConfirmUnstarted(command, events);
+        break;
       case "delegated_task.command.request":
         yield* dispatchCommandTaskRequest(command, events);
         break;
@@ -25263,6 +25363,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               // sender then fails only on a write that did not happen.
               command.type === "delegated_task.remote.complete" ||
               command.type === "delegated_task.remote.attach-run" ||
+              command.type === "delegated_task.remote.confirm-unstarted" ||
               command.type === "thread.message.star" ||
               (command.type === "message.dispatch" &&
                 idleCompactionOf({ ...command, role: "user" }) !== undefined) ||
@@ -26953,6 +27054,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadShell(threadId)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
     }),
+    findThread,
     findGuestShareThreadId: Effect.fn("OrchestratorV2.findGuestShareThreadId")(function (shareId) {
       return projectionStore
         .findGuestShareThreadId(shareId)

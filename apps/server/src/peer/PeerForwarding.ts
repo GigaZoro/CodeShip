@@ -128,6 +128,7 @@ export class PeerForwarding extends Context.Service<
 export const linkedEnvironmentsOff = new OrchestratorMcpFailure({
   code: "capability_denied",
   message: `Linked environments is off on this machine, so no tool can act on another machine. Leave out environmentId to work here; the user can turn it on in ${LINKED_ENVIRONMENTS_SETTINGS_PATH}.`,
+  executed: "no",
 });
 
 const isRuntimeMode = Schema.is(RuntimeMode);
@@ -233,6 +234,7 @@ const make = Effect.gen(function* () {
     return yield* new OrchestratorMcpFailure({
       code: "runtime_mode_escalation_denied",
       message: `Linked environment "${label}" was linked with ${access} access, so work there cannot run in ${requested}. Omit runtimeMode to run it at a mode up to ${access}, or link it again with broader access.`,
+      executed: "no",
     });
   });
 
@@ -282,6 +284,7 @@ const make = Effect.gen(function* () {
       return yield* new OrchestratorMcpFailure({
         code: "invalid_request",
         message: "A launch in a linked environment cannot carry attachments yet.",
+        executed: "no",
       });
     }
     if (typeof args.clientRequestId === "string") {

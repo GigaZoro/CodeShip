@@ -3,8 +3,11 @@ import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestratio
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
@@ -167,4 +170,116 @@ it.effect("refuses a credential without orchestration and a deleted thread", () 
     expect((yield* read(["preview"], false)).code).toBe("capability_denied");
     expect((yield* read(["orchestration"], true)).code).toBe("thread_not_found");
   }),
+);
+
+it.effect(
+  "classifies threadAbsence from deletion-aware findThread, logs lookup failures/defects, and preserves interrupts",
+  () =>
+    Effect.gen(function* () {
+      const targetId = ThreadId.make("mcp:absence-target");
+      const liveShell = liveThreadShell(targetId);
+      const logs: Array<{ readonly level: string; readonly message: unknown }> = [];
+      const captureLogger = Logger.make(({ logLevel, message }) => {
+        logs.push({ level: logLevel, message });
+      });
+      const runWith = (
+        findThread?: ThreadManagement.ThreadManagementService["Service"]["findThread"],
+      ) =>
+        Effect.sync(() => {
+          logs.length = 0;
+        }).pipe(
+          Effect.andThen(
+            readableThread(targetId).pipe(
+              Effect.flip,
+              Effect.provideService(McpInvocationContext.McpInvocationContext, client),
+              Effect.provide(
+                Layer.merge(
+                  Layer.mock(ThreadManagement.ThreadManagementService)({
+                    getThreadShell: () => Effect.succeed(null),
+                    ...(findThread === undefined ? {} : { findThread }),
+                  }),
+                  Logger.layer([captureLogger], { mergeWithExisting: false }),
+                ),
+              ),
+            ),
+          ),
+        );
+
+      const neverCreated = yield* runWith(() => Effect.succeed(null));
+      expect(neverCreated.code).toBe("thread_not_found");
+      expect(neverCreated.threadAbsence).toBe("never_created");
+      expect(logs).toHaveLength(0);
+
+      const deleted = yield* runWith(() =>
+        Effect.succeed({ ...liveShell, deletedAt: liveShell.createdAt } as never),
+      );
+      expect(deleted.code).toBe("thread_not_found");
+      expect(deleted.threadAbsence).toBe("deleted");
+      expect(logs).toHaveLength(0);
+
+      const liveRace = yield* runWith(() =>
+        Effect.succeed({ ...liveShell, deletedAt: null } as never),
+      );
+      expect(liveRace.code).toBe("thread_not_found");
+      expect(liveRace.threadAbsence).toBeUndefined();
+      expect(logs).toHaveLength(0);
+
+      const longReason = "x".repeat(400);
+      const failedLookup = yield* runWith(() =>
+        Effect.fail(
+          new Orchestrator.OrchestratorProjectionError({
+            threadId: targetId,
+            cause: new Error(longReason),
+          }),
+        ),
+      );
+      expect(failedLookup.code).toBe("thread_not_found");
+      expect(failedLookup.threadAbsence).toBeUndefined();
+      expect(logs).toHaveLength(1);
+      expect(logs[0]!.level).toBe("Error");
+      expect(logs[0]!.message).toEqual([
+        "mcp.thread-absence.lookup-failed",
+        expect.objectContaining({
+          threadId: targetId,
+          tag: "OrchestratorProjectionError",
+        }),
+      ]);
+      const loggedFailure = (logs[0]!.message as ReadonlyArray<unknown>)[1] as {
+        readonly message: string;
+      };
+      expect(loggedFailure.message.length).toBeLessThanOrEqual(300);
+
+      const defectLookup = yield* runWith(() => Effect.die(new Error("unexpected sqlite defect")));
+      expect(defectLookup.code).toBe("thread_not_found");
+      expect(defectLookup.threadAbsence).toBeUndefined();
+      expect(logs).toHaveLength(1);
+      expect(logs[0]!.level).toBe("Error");
+      expect(logs[0]!.message).toEqual([
+        "mcp.thread-absence.lookup-defect",
+        { threadId: targetId, message: "unexpected sqlite defect" },
+      ]);
+
+      const unimplementedLookup = yield* runWith(undefined);
+      expect(unimplementedLookup.code).toBe("thread_not_found");
+      expect(unimplementedLookup.threadAbsence).toBeUndefined();
+      expect(logs).toHaveLength(1);
+      expect(logs[0]!.level).toBe("Error");
+
+      logs.length = 0;
+      const interruptedExit = yield* readableThread(targetId).pipe(
+        Effect.exit,
+        Effect.provideService(McpInvocationContext.McpInvocationContext, client),
+        Effect.provide(
+          Layer.merge(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: () => Effect.succeed(null),
+              findThread: () => Effect.interrupt,
+            }),
+            Logger.layer([captureLogger], { mergeWithExisting: false }),
+          ),
+        ),
+      );
+      expect(Exit.hasInterrupts(interruptedExit)).toBe(true);
+      expect(logs).toHaveLength(0);
+    }),
 );

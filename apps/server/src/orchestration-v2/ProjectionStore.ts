@@ -9943,15 +9943,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           Effect.mapError(controlReadError(childThreadId)),
         ),
       );
-    // Keep the guarded expression identical to the partial index in the work-item migration.
+    // Keep the guarded expressions identical to the partial indexes in migrations 118 and 121.
     const itemKey = sql.literal(
       "CASE WHEN json_valid(reviewer.payload_json) THEN json_extract(reviewer.payload_json, '$.workKey') END",
+    );
+    const itemCounted = sql.literal(
+      "CASE WHEN json_valid(reviewer.payload_json) THEN json_type(reviewer.payload_json, '$.refusedBeforeStart') END IS NOT 'true'",
     );
     const itemDelegateLimitReached: ProjectionStoreV2Shape["itemDelegateLimitReached"] = (
       workKey,
     ) =>
       sql`SELECT 1 FROM orchestration_v2_projection_subagents AS reviewer
-        WHERE ${itemKey} = ${workKey} LIMIT 1 OFFSET ${ITEM_DELEGATE_LIMIT - 1}`.pipe(
+        WHERE ${itemKey} = ${workKey} AND ${itemCounted} LIMIT 1 OFFSET ${ITEM_DELEGATE_LIMIT - 1}`.pipe(
         Effect.map((rows) => rows.length > 0),
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );

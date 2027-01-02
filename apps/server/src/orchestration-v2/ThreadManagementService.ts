@@ -262,6 +262,7 @@ function existingThreadIdsForCommand(
     case "delegated_task.remote.complete":
     case "delegated_task.remote.stop":
     case "delegated_task.remote.attach-run":
+    case "delegated_task.remote.confirm-unstarted":
     case "delegated_task.command.request":
     case "delegated_task.command.start":
     case "delegated_task.command.complete":
@@ -706,6 +707,7 @@ export interface ThreadManagementServiceShape {
     Orchestrator.OrchestratorV2Error
   >;
   readonly getThreadShell: Orchestrator.OrchestratorV2["Service"]["getThreadShell"];
+  readonly findThread?: Orchestrator.OrchestratorV2["Service"]["findThread"];
   readonly listAppOwnedChildThreadIds: Orchestrator.OrchestratorV2["Service"]["listAppOwnedChildThreadIds"];
   readonly listReviewRecords: Orchestrator.OrchestratorV2["Service"]["listReviewRecords"];
   readonly getThreadLinkMetadata: Orchestrator.OrchestratorV2["Service"]["getThreadLinkMetadata"];
@@ -3825,6 +3827,7 @@ const make = Effect.gen(function* () {
     listOlderSettledThreads: orchestrator.listOlderSettledThreads,
     readShellSnapshot: orchestrator.readShellSnapshot,
     getThreadShell: orchestrator.getThreadShell,
+    findThread: orchestrator.findThread,
     listReviewRecords: orchestrator.listReviewRecords,
     listAppOwnedChildThreadIds: Effect.fn("ThreadManagementService.listAppOwnedChildThreadIds")(
       function (threadId) {

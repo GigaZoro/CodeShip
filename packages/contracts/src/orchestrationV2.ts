@@ -1902,6 +1902,8 @@ export const OrchestrationV2Subagent = Schema.Struct({
   progress: Schema.optional(Schema.String),
   workflow: Schema.optional(OrchestrationV2SubagentWorkflow),
   result: Schema.NullOr(Schema.String),
+  /** True only when a delegated launch was definitively refused before any child run started. */
+  refusedBeforeStart: Schema.optional(Schema.Literal(true)),
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
   updatedAt: Schema.DateTimeUtc,
@@ -5271,6 +5273,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     stopCount: Schema.optional(NonNegativeInt),
     /** Without `stoppedThere`: the key of the cancel whose stop there is still owed. */
     stopKey: Schema.optional(Schema.String),
+    /** True only when the remote launch was proven refused before any thread started there. */
+    refusedBeforeStart: Schema.optional(Schema.Literal(true)),
   }),
   /**
    * Owes a stop to the thread there of a remote task that already has its result, as Stop on
@@ -5296,6 +5300,17 @@ const OrchestrationV2InternalCommand = Schema.Union([
     taskId: NodeId,
     runId: Schema.optional(RunId),
     modelSelection: Schema.optional(ModelSelection),
+  }),
+  /**
+   * Records that a previously failed remote task whose launch never attached a run was
+   * later confirmed absent on the linked environment (`thread_not_found`), freeing its
+   * work-item delegate slot while keeping its failure record and receipt.
+   */
+  Schema.Struct({
+    type: Schema.Literal("delegated_task.remote.confirm-unstarted"),
+    commandId: CommandId,
+    parentThreadId: ThreadId,
+    taskId: NodeId,
   }),
   /**
    * Records a `t3_command_run` command on the thread that runs it: the task, its node and its

@@ -5942,8 +5942,8 @@ const make = Effect.gen(function* () {
               ? original?.workflowParticipation
               : input.workflowParticipation;
             const workflowRole = isRetryOfAcceptedDelegation ? original?.workflowRole : input.role;
-            const result = yield* threadManagement
-              .dispatch({
+            const dispatchLocalDelegation = () =>
+              threadManagement.dispatch({
                 type: "delegated_task.request",
                 ...(workflowParticipation ? { workflowParticipation } : {}),
                 ...(workflowRole !== undefined || workflowParticipation
@@ -5990,21 +5990,26 @@ const make = Effect.gen(function* () {
                 ...threadWork(input),
                 ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
                 ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
-              })
-              .pipe(
-                Effect.mapError((error) =>
-                  error._tag === "ThreadManagementProviderInstanceDisabledError"
-                    ? threadManagementFailure(error)
-                    : error._tag === "OrchestratorReviewRoundLimitError"
-                      ? reviewRoundLimitFailure(error, rebaseProblem)
-                      : error._tag === "OrchestratorAutoRouteUnavailableError"
-                        ? failure("auto_mode_unavailable", error.detail)
-                        : failure(
-                            "orchestration_error",
-                            `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                          ),
-                ),
-              );
+              });
+            const result = yield* RemoteDelegation.retryOnItemDelegateLimit(
+              remoteDelegation,
+              scope,
+              input.capExemption,
+              dispatchLocalDelegation,
+            ).pipe(
+              Effect.mapError((error) =>
+                error._tag === "ThreadManagementProviderInstanceDisabledError"
+                  ? threadManagementFailure(error)
+                  : error._tag === "OrchestratorReviewRoundLimitError"
+                    ? reviewRoundLimitFailure(error, rebaseProblem)
+                    : error._tag === "OrchestratorAutoRouteUnavailableError"
+                      ? failure("auto_mode_unavailable", error.detail)
+                      : failure(
+                          "orchestration_error",
+                          `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                        ),
+              ),
+            );
             const taskEvent = result.storedEvents.find(
               (stored) =>
                 stored.event.type === "subagent.updated" &&

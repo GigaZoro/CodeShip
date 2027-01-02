@@ -10,7 +10,7 @@ import {
 } from "@t3tools/contracts/providerWorkflow";
 import {
   CommandId,
-  type EnvironmentId,
+  EnvironmentId,
   NodeId,
   type ProjectId,
   type RunId,
@@ -235,12 +235,52 @@ export class RemoteDelegation extends Context.Service<
       task: OrchestrationV2Subagent,
     ) => Effect.Effect<OrchestratorMcpThreadDetail["parkedWork"]>;
     /**
+     * Reconciles legacy failed remote tasks for `workKey` that lack a `runId` by asking each
+     * peer for its `remoteChild.threadId` while linked environments are enabled. Only a peer's
+     * `thread_not_found` with `threadAbsence: "never_created"` confirms `refusedBeforeStart`
+     * and frees a delegate slot; reachable, deleted, older-peer, and unreachable rows stay counted.
+     */
+    readonly reconcileUnstartedItemTasks: (
+      scope: ThreadScope,
+      workKey: string,
+    ) => Effect.Effect<boolean>;
+    /**
      * Follows every open remote task until it ends, including after a
      * restart, and a finished one again when a Stop here owes it a stop there.
      */
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
   }
 >()("t3/peer/RemoteDelegation") {}
+
+const isPeerThreadNeverCreated = (error: OrchestratorMcpFailure): boolean =>
+  isPeerRefused(error) &&
+  error.code === "thread_not_found" &&
+  error.threadAbsence === "never_created";
+
+/**
+ * Retries a delegated-task dispatch once after reconciling unstarted legacy remote tasks for the
+ * exact `workKey` named by `OrchestratorItemDelegateLimitError`.
+ */
+export const retryOnItemDelegateLimit = <A, E extends { readonly _tag?: string }, R>(
+  remote: Pick<RemoteDelegation["Service"], "reconcileUnstartedItemTasks">,
+  scope: ThreadScope,
+  capExemption: OrchestratorMcpDelegateTaskInput["capExemption"],
+  dispatch: () => Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  dispatch().pipe(
+    Effect.catchIf(
+      (
+        error,
+      ): error is Extract<
+        E,
+        { readonly _tag: "OrchestratorItemDelegateLimitError"; readonly workKey: string }
+      > => error._tag === "OrchestratorItemDelegateLimitError" && capExemption === undefined,
+      (error) =>
+        remote
+          .reconcileUnstartedItemTasks(scope, error.workKey)
+          .pipe(Effect.flatMap((retry) => (retry ? dispatch() : Effect.fail(error)))),
+    ),
+  );
 
 const encodeKeyPair = Schema.encodeEffect(
   Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.String])),
@@ -1138,8 +1178,8 @@ const make = Effect.gen(function* () {
           });
         driver = workflowProvider.driverKind;
       }
-      const record = threads
-        .dispatch({
+      const dispatchRecord = () =>
+        threads.dispatch({
           type: "delegated_task.remote.request",
           ...(input.workKey === undefined ? {} : { workKey: input.workKey }),
           ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
@@ -1167,31 +1207,36 @@ const make = Effect.gen(function* () {
           ...(worktreeTarget === undefined ? {} : { worktreeTarget }),
           // Recorded here only: the remote launch must not match that machine's unrelated threads.
           ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
-        })
-        .pipe(
-          Effect.catch((cause) =>
-            cause._tag === "OrchestratorReviewRoundLimitError"
-              ? Effect.fail(reviewRoundLimitFailure(cause))
-              : Effect.logWarning("remote-delegation.record-failed", {
-                  parentThreadId: scope.thread.threadId,
-                  cause,
-                }).pipe(
-                  Effect.andThen(
-                    Effect.fail(
-                      new OrchestratorMcpFailure({
-                        code: "orchestration_error",
-                        message: [
-                          "Unable to record the delegated task.",
-                          userFacingDispatchErrorMessage(cause),
-                        ]
-                          .filter((part) => part !== undefined)
-                          .join(" "),
-                      }),
-                    ),
+        });
+      const record = retryOnItemDelegateLimit(
+        { reconcileUnstartedItemTasks },
+        scope,
+        input.capExemption,
+        dispatchRecord,
+      ).pipe(
+        Effect.catch((cause) =>
+          cause._tag === "OrchestratorReviewRoundLimitError"
+            ? Effect.fail(reviewRoundLimitFailure(cause))
+            : Effect.logWarning("remote-delegation.record-failed", {
+                parentThreadId: scope.thread.threadId,
+                cause,
+              }).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new OrchestratorMcpFailure({
+                      code: "orchestration_error",
+                      message: [
+                        "Unable to record the delegated task.",
+                        userFacingDispatchErrorMessage(cause),
+                      ]
+                        .filter((part) => part !== undefined)
+                        .join(" "),
+                    }),
                   ),
                 ),
-          ),
-        );
+              ),
+        ),
+      );
       // Before it follows, the follower resends a launch whose answer was lost, then retries any
       // owed write. A cancelled task may owe a stop even when the launch's reply is unreadable.
       const relaunch = yield* Ref.make<Effect.Effect<void>>(Effect.void);
@@ -1294,13 +1339,16 @@ const make = Effect.gen(function* () {
               );
             // Nothing is left there to follow. A failure write that did not happen is owed, so the
             // follower's fiber retries it before it follows.
-            const failHere = (error: OrchestratorMcpFailure) => {
+            const failHere = (error: OrchestratorMcpFailure, refusedBeforeStart = false) => {
               const write = complete(
                 scope.thread.threadId,
                 taskId,
                 "failed",
                 `The task could not be started in ${remoteChild.label}: ${error.message}`,
                 "stopped",
+                undefined,
+                undefined,
+                refusedBeforeStart ? { refusedBeforeStart: true } : undefined,
               );
               return write.pipe(
                 Effect.tapError(() => Ref.set(owed, write)),
@@ -1308,12 +1356,24 @@ const make = Effect.gen(function* () {
               );
             };
             // A launch refused there may still have left its thread, so the task stays on record
-            // and is followed while something is there, and is failed here only once nothing is.
+            // and is followed while something is there; only `never_created` proves nothing started.
             const notStarted = (error: PeerRefused) =>
               stopThere(followScope(scope.thread, remoteChild), remoteChild, "stop").pipe(
-                Effect.as(true),
-                Effect.catch((stopError) => Effect.succeed(stopError.code === "thread_not_found")),
-                Effect.flatMap((nothingThere) => (nothingThere ? failHere(error) : Effect.void)),
+                Effect.as("stopped" as const),
+                Effect.catch((stopError) =>
+                  Effect.succeed(
+                    isPeerThreadNeverCreated(stopError)
+                      ? ("never_created" as const)
+                      : isPeerRefused(stopError) && stopError.code === "thread_not_found"
+                        ? ("gone" as const)
+                        : ("unknown" as const),
+                  ),
+                ),
+                Effect.flatMap((outcome) =>
+                  outcome === "unknown"
+                    ? Effect.void
+                    : failHere(error, outcome === "never_created"),
+                ),
                 Effect.ignoreCause({ log: true }),
               );
             const recover = (resend: boolean) =>
@@ -1322,7 +1382,7 @@ const make = Effect.gen(function* () {
                 recoverAnswer(launch, resend).pipe(Effect.flatMap((write) => Ref.set(owed, write))),
               );
             launching.add(taskId);
-            yield* rememberLaunch(launch).pipe(Effect.tapError(failHere));
+            yield* rememberLaunch(launch).pipe(Effect.tapError((error) => failHere(error, true)));
             // A send cut short here is sent again before the follower follows.
             yield* recover(true);
             const first = yield* Effect.result(sendLaunch(launch));
@@ -1335,7 +1395,7 @@ const make = Effect.gen(function* () {
             if (!policy.postDispatchOutcomeUnknown) {
               yield* Ref.set(relaunch, Effect.void);
               if (isPeerRefused(first.failure)) yield* notStarted(first.failure);
-              else yield* failHere(first.failure);
+              else yield* failHere(first.failure, first.failure.executed === "no");
               return yield* first.failure;
             }
             yield* recover(policy.delegatedRelaunch === "transient");
@@ -1463,9 +1523,10 @@ const make = Effect.gen(function* () {
     reported: {
       readonly executedModel?: string | undefined;
       readonly openingTurn?: OrchestrationV2OpeningTurn | undefined;
+      readonly refusedBeforeStart?: true | undefined;
     } = {},
   ) {
-    const { executedModel, openingTurn } = reported;
+    const { executedModel, openingTurn, refusedBeforeStart } = reported;
     const attempt = yield* random.uuidV4();
     yield* threads
       .dispatch({
@@ -1480,6 +1541,7 @@ const make = Effect.gen(function* () {
         ...(stopKey === undefined ? {} : { stopKey }),
         ...(executedModel === undefined ? {} : { executedModel }),
         ...(openingTurn === undefined ? {} : { openingTurn }),
+        ...(refusedBeforeStart === undefined ? {} : { refusedBeforeStart }),
       })
       .pipe(Effect.asVoid);
   });
@@ -2342,7 +2404,110 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 
-  return RemoteDelegation.of({ delegate, followUp, cancel, runStatus, parkedWork, start });
+  const reconcileUnstartedItemTasks: RemoteDelegation["Service"]["reconcileUnstartedItemTasks"] =
+    Effect.fn("RemoteDelegation.reconcileUnstartedItemTasks")(function* (scope, workKey) {
+      if (yield* links.enabled) {
+        const candidates = yield* sql<{
+          readonly taskId: string;
+          readonly parentThreadId: string;
+          readonly environmentId: string | null;
+          readonly remoteThreadId: string | null;
+        }>`
+          SELECT
+            a.subagent_id AS taskId,
+            a.thread_id AS parentThreadId,
+            a.payload_json ->> '$.remoteChild.environmentId' AS environmentId,
+            a.payload_json ->> '$.remoteChild.threadId' AS remoteThreadId
+          FROM orchestration_v2_projection_subagents AS a
+          WHERE CASE WHEN json_valid(a.payload_json) THEN json_extract(a.payload_json, '$.workKey') END = ${workKey}
+            AND CASE WHEN json_valid(a.payload_json) THEN json_type(a.payload_json, '$.refusedBeforeStart') END IS NOT 'true'
+            AND a.origin = 'app_owned'
+            AND a.status = 'failed'
+            AND a.child_thread_id IS NULL
+            AND json_valid(a.payload_json)
+            AND json_type(a.payload_json, '$.result') = 'text'
+            AND json_type(a.payload_json, '$.remoteChild') = 'object'
+            AND json_extract(a.payload_json, '$.remoteChild.runId') IS NULL
+            AND json_type(a.payload_json, '$.remoteChild.stoppedThere') = 'true'
+            AND json_extract(a.payload_json, '$.remoteChild.stopCount') IS NULL
+            AND json_extract(a.payload_json, '$.remoteChild.stopKey') IS NULL
+            AND json_extract(a.payload_json, '$.executedModel') IS NULL
+            AND json_extract(a.payload_json, '$.review.outcome') IS NULL
+        `.pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("remote-delegation.reconcile-query-failed", { workKey, cause }),
+          ),
+          Effect.orElseSucceed(() => []),
+        );
+        if (candidates.length > 0) {
+          const confirmed = yield* Effect.forEach(
+            candidates,
+            (candidate) => {
+              const taskId = NodeId.make(candidate.taskId);
+              if (
+                launching.has(taskId) ||
+                candidate.environmentId === null ||
+                candidate.remoteThreadId === null
+              ) {
+                return Effect.succeed(false);
+              }
+              const parentThreadId = ThreadId.make(candidate.parentThreadId);
+              const environmentId = EnvironmentId.make(candidate.environmentId);
+              const remoteThreadId = ThreadId.make(candidate.remoteThreadId);
+              return forwarding
+                .readThread(scope, environmentId, {
+                  threadId: remoteThreadId,
+                  limit: 1,
+                  maxCharsPerItem: 1,
+                })
+                .pipe(
+                  Effect.as(false),
+                  Effect.catch((error) =>
+                    !isPeerThreadNeverCreated(error)
+                      ? Effect.succeed(false)
+                      : threads
+                          .dispatch({
+                            type: "delegated_task.remote.confirm-unstarted",
+                            commandId: CommandId.make(
+                              `command:remote-task-confirm-unstarted:${taskId}`,
+                            ),
+                            parentThreadId,
+                            taskId,
+                          })
+                          .pipe(
+                            Effect.map((res) => res.storedEvents.length > 0),
+                            Effect.tapError((cause) =>
+                              Effect.logWarning("remote-delegation.confirm-unstarted-failed", {
+                                workKey,
+                                taskId,
+                                cause,
+                              }),
+                            ),
+                            Effect.orElseSucceed(() => false),
+                          ),
+                  ),
+                );
+            },
+            { concurrency: 4 },
+          );
+          if (confirmed.some(Boolean)) return true;
+        }
+      }
+      return yield* projections.itemDelegateLimitReached(workKey).pipe(
+        Effect.map((reached) => !reached),
+        Effect.orElseSucceed(() => false),
+      );
+    });
+
+  return RemoteDelegation.of({
+    delegate,
+    followUp,
+    cancel,
+    runStatus,
+    parkedWork,
+    reconcileUnstartedItemTasks,
+    start,
+  });
 });
 
 /** A defect, logged, as a failure, so a retry covers it. */
