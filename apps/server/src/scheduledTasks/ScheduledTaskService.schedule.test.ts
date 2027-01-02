@@ -4480,6 +4480,10 @@ it.effect(
 
 it.effect.each([
   { name: "AB#12057 readmits a one-time task", scenario: "once" },
+  {
+    name: "AB#22246 preserves and readmits a one-time task when all models are hidden",
+    scenario: "hidden_once",
+  },
   { name: "AB#12057 checks the bound owner", scenario: "bound" },
   { name: "keeps the assignment of a bound research thread", scenario: "research" },
   { name: "AB#21592 checks a waiting task without starting a provider", scenario: "recheck" },
@@ -4648,7 +4652,11 @@ it.effect.each([
       const weeklyReading = yield* Ref.make<ServerProvider["usageLimits"]>(undefined);
       const snapshots = yield* PubSub.unbounded<ReadonlyArray<ServerProvider>>();
 
-      const settingsLayer = ServerSettings.layerTest({
+      const settingsSnapshots =
+        yield* PubSub.unbounded<
+          Effect.Success<ServerSettings.ServerSettingsService["Service"]["getSettings"]>
+        >();
+      const baseSettingsLayer = ServerSettings.layerTest({
         failoverLimitedThreads: true,
         scheduledTaskModelSelection: autoSelection,
         providerInstanceFailoverOrder: [claudeA, claudeB, agA, agB],
@@ -4662,6 +4670,20 @@ it.effect.each([
           [agB]: { driver: agDriver, enabled: true },
         },
       }).pipe(Layer.orDie);
+      const settingsLayer = Layer.effect(
+        ServerSettings.ServerSettingsService,
+        Effect.gen(function* () {
+          const base = yield* ServerSettings.ServerSettingsService;
+          return ServerSettings.ServerSettingsService.of({
+            ...base,
+            updateSettings: (patch, hooks) =>
+              base
+                .updateSettings(patch, hooks)
+                .pipe(Effect.tap((next) => PubSub.publish(settingsSnapshots, next))),
+            streamChanges: Stream.fromPubSub(settingsSnapshots),
+          });
+        }),
+      ).pipe(Layer.provide(baseSettingsLayer));
 
       const registryLayer = Layer.mock(ProviderRegistry.ProviderRegistry)({
         getProviders: Ref.get(providersRef),
@@ -4824,6 +4846,9 @@ it.effect.each([
                             cause: new OrchestratorAutoRouteUnavailableError({
                               commandId: input.commandId,
                               detail: error.message,
+                              ...(error.hiddenModelsBlocked
+                                ? { hiddenModelsBlocked: true as const }
+                                : {}),
                             }),
                           }),
                         ),
@@ -4841,6 +4866,7 @@ it.effect.each([
 
       const fullLayer = Layer.mergeAll(
         projectionLayer,
+        settingsLayer,
         accountRoutingLayer,
         autoQuotaLayer,
         ScheduledTaskService.layer.pipe(
@@ -4910,6 +4936,63 @@ it.effect.each([
           ]);
           yield* TestClock.adjust("1 minute");
           expect(owners.mock.calls.map(([check]) => check.cachedModelsOnly)).toEqual([false, true]);
+          return;
+        }
+
+        if (scenario === "hidden_once") {
+          yield* Ref.set(providersRef, [makeClaude(claudeB)]);
+          const settingsSvc = yield* ServerSettings.ServerSettingsService;
+          yield* settingsSvc.updateSettings({
+            providerModelPreferences: {
+              [claudeB]: {
+                hiddenModels: ["claude-sonnet-5-5", "claude-opus-5-5"],
+                modelOrder: [],
+              },
+            },
+          });
+          const { task: hiddenTask } = yield* service.upsert(
+            yield* historyTask("One-time Auto with all models hidden", {
+              schedule: { type: "once", runAt: "2026-11-10T12:10:00.000Z" },
+              modelSelection: { ...autoSelection, model: "claude-sonnet-5-5" },
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const first = yield* waitRuns(hiddenTask.id, 1);
+          yield* TestClock.adjust("10 minutes");
+          yield* Fiber.join(first);
+
+          expect((yield* service.listRuns({ id: hiddenTask.id })).runs[0]).toMatchObject({
+            outcome: "skipped",
+            skipReason: "auto_route_unavailable",
+          });
+          expect((yield* service.listRuns({ id: hiddenTask.id })).runs[0]?.error).toContain(
+            "hidden in Settings",
+          );
+          expect(yield* Ref.get(pickedRoutes)).toEqual([]);
+          expect((yield* service.list()).tasks[0]).toMatchObject({
+            lastRunAt: null,
+            nextRunAt: null,
+          });
+
+          // Unhiding an eligible model re-admits the one-time task automatically.
+          yield* settingsSvc.updateSettings({
+            providerModelPreferences: {
+              [claudeB]: {
+                hiddenModels: ["claude-sonnet-5-5"],
+                modelOrder: [],
+              },
+            },
+          });
+          const second = yield* waitRuns(hiddenTask.id, 2);
+          yield* TestClock.adjust("1 minute");
+          yield* Fiber.join(second);
+          expect((yield* service.listRuns({ id: hiddenTask.id })).runs).toMatchObject([
+            { outcome: "succeeded" },
+            { outcome: "skipped" },
+          ]);
+          expect(yield* Ref.get(pickedRoutes)).toMatchObject([
+            { instanceId: claudeB, model: "claude-opus-5-5" },
+          ]);
           return;
         }
 

@@ -343,6 +343,7 @@ it.effect("keeps previously published tool inputs available", () =>
           "requiredWorktreeCommit",
           "reviewHead",
           "requireReviewSetup",
+          "inheritedModelSelection",
           ...work,
         ]);
       } else if (name === "create_threads") {

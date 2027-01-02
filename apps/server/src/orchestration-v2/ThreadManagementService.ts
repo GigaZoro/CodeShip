@@ -1385,6 +1385,9 @@ const make = Effect.gen(function* () {
               new Orchestrator.OrchestratorAutoRouteUnavailableError({
                 commandId: destination.requestId,
                 detail,
+                ...(isQuotaRouteUnavailable(cause) && cause.hiddenModelsBlocked
+                  ? { hiddenModelsBlocked: true as const }
+                  : {}),
               }),
             ),
           ),
@@ -1901,11 +1904,12 @@ const make = Effect.gen(function* () {
           // Only a recovery names its account before anything read what that lists in this folder.
           const continuation = judge && (yield* judge(recoveryTarget === undefined));
           if (continuation?.kind === "refused") {
-            const { reason, detail } = continuation;
+            const { reason, detail, hiddenModelsBlocked } = continuation;
             yield* logRefusal(reason, detail);
             return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
               commandId: command.commandId,
               detail,
+              ...(hiddenModelsBlocked ? { hiddenModelsBlocked: true as const } : {}),
             });
           }
           // One selection per command: the first one recorded under its id is the evidence kept.

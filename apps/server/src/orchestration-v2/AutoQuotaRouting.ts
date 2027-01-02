@@ -90,7 +90,11 @@ export const acceptedLinkedSeat = (
 });
 export class QuotaRouteUnavailable extends Schema.TaggedError<QuotaRouteUnavailable>()(
   "QuotaRouteUnavailable",
-  { message: Schema.String, exclusions: Schema.optionalKey(Schema.Array(AutoRouteExclusion)) },
+  {
+    message: Schema.String,
+    exclusions: Schema.optionalKey(Schema.Array(AutoRouteExclusion)),
+    hiddenModelsBlocked: Schema.optionalKey(Schema.Literal(true)),
+  },
 ) {}
 
 type QuotaRouteError =
@@ -392,6 +396,7 @@ export const layer = Layer.effect(
             (workflowRefusal ? ` ${workflowRefusal.message}` : "") +
             describeAutoRouteExclusions(chosen.exclusions),
           exclusions: chosen.exclusions,
+          ...(chosen.hiddenModelsBlocked ? { hiddenModelsBlocked: true as const } : {}),
         });
       }),
     };

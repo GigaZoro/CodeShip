@@ -846,6 +846,101 @@ it.effect("a linked route preview runs in the mode the confirmed thread starts i
 );
 
 it.effect(
+  "rejects explicit linked delegation to a model hidden on the destination while keeping custom models (AB#22246)",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const codexId = ProviderInstanceId.make("codex");
+      const codexWithHidden: ServerProvider = {
+        ...codexWithEffort,
+        models: [
+          ...codexWithEffort.models,
+          { slug: "custom-terra", name: "Custom Terra", isCustom: true, capabilities: null },
+        ],
+      };
+      const { projectId, dependencies } = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        client: { linked: true },
+        launched,
+        providers: [codexWithHidden],
+        settings: {
+          providerModelPreferences: {
+            [codexId]: { hiddenModels: ["gpt-settings", "custom-terra"], modelOrder: [] },
+          },
+        },
+      });
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+      const hiddenResult = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Explicit hidden remote delegate",
+          projectId,
+          message: "Run hidden model",
+          modelSelection: { instanceId: codexId, model: "gpt-settings" },
+          delegatedFrom: laptopParent,
+          clientRequestId: "ab22246-remote-explicit-hidden",
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((result) => result.at(-1)?.result),
+          Effect.provide(dependencies),
+        );
+      expect(hiddenResult).toMatchObject({ code: "model_unavailable" });
+      expect((hiddenResult as { message?: string }).message).toContain("Settings");
+      expect(launched).toHaveLength(0);
+
+      // Custom models remain eligible on destination even when listed in hiddenModels.
+      const customResult = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Explicit custom remote delegate",
+          projectId,
+          message: "Run custom model",
+          modelSelection: { instanceId: codexId, model: "custom-terra" },
+          delegatedFrom: laptopParent,
+          clientRequestId: "ab22246-remote-custom-allowed",
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((result) => result.at(-1)?.result),
+          Effect.provide(dependencies),
+        );
+      expect(customResult).toMatchObject({
+        modelSelection: { instanceId: codexId, model: "custom-terra" },
+      });
+      expect(launched).toHaveLength(1);
+
+      // Genuine inherited linked delegation preserves the parent's selection even if hidden on the destination.
+      const inheritedResult = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Inherited hidden remote delegate",
+          projectId,
+          message: "Inherit parent model",
+          modelSelection: { instanceId: codexId, model: "gpt-settings" },
+          inheritedModelSelection: true,
+          delegatedFrom: laptopParent,
+          clientRequestId: "ab22246-remote-inherited-allowed",
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((result) => result.at(-1)?.result),
+          Effect.provide(dependencies),
+        );
+      expect(inheritedResult).toMatchObject({
+        modelSelection: { instanceId: codexId, model: "gpt-settings" },
+      });
+      expect(launched).toHaveLength(2);
+    }),
+);
+
+it.effect(
   "a linked environment's delegated task drops inherited options the model does not offer, also on a retry",
   () =>
     Effect.gen(function* () {

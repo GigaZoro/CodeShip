@@ -248,6 +248,8 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     launchId: Schema.optional(Schema.String.check(Schema.isPattern(REMOTE_DELEGATE_THREAD_ID))),
     /** Set by a linked environment for the `modelSelection` options its delegated task inherited rather than named; ignored otherwise. */
     inheritedOptionIds: Schema.optional(Schema.Array(Schema.String)),
+    /** Set by a linked environment when `modelSelection` was inherited unchanged from its parent rather than named; ignored otherwise. */
+    inheritedModelSelection: Schema.optional(Schema.Literal(true)),
     /** Set by a linked environment whose workflow run this thread is a step of; ignored otherwise. */
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
     matchedRemote: Schema.optional(TrimmedNonEmptyString),

@@ -552,7 +552,11 @@ export class OrchestratorProviderAdapterError extends Schema.TaggedError<Orchest
 
 export class OrchestratorAutoRouteUnavailableError extends Schema.TaggedError<OrchestratorAutoRouteUnavailableError>()(
   "OrchestratorAutoRouteUnavailableError",
-  { commandId: CommandId, detail: Schema.String },
+  {
+    commandId: CommandId,
+    detail: Schema.String,
+    hiddenModelsBlocked: Schema.optional(Schema.Literal(true)),
+  },
 ) {
   override get message(): string {
     return this.detail;

@@ -5,7 +5,7 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { UsageLimitSourceAccount } from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -769,6 +769,53 @@ describe("new thread model fallback", () => {
       ).toEqual(usesFallback ? fallback : defaultSelection);
     },
   );
+
+  it("skips sibling and fallback accounts where the model is hidden in Settings (AB#22246)", () => {
+    const secondCodex = provider({
+      instanceId: ProviderInstanceId.make("codex_second"),
+      models: listing(selection.model),
+    });
+    const fallbackHidden = provider({
+      ...available,
+      instanceId: fallback.instanceId,
+      models: listing(fallback.model),
+    });
+    const fallbackVisible = provider({
+      ...available,
+      instanceId: ProviderInstanceId.make("claude_visible"),
+      models: listing(fallback.model),
+    });
+    const settings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      failoverLimitedThreads: true,
+      providerInstances: {
+        [selection.instanceId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+        [secondCodex.instanceId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+        [fallbackHidden.instanceId]: {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          enabled: true,
+        },
+        [fallbackVisible.instanceId]: {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          enabled: true,
+        },
+      },
+      providerModelPreferences: {
+        [secondCodex.instanceId]: { hiddenModels: [selection.model], modelOrder: [] },
+        [fallbackHidden.instanceId]: { hiddenModels: [fallback.model], modelOrder: [] },
+      },
+    };
+    const resolved = resolveNewThreadModelSelection({
+      ...defaults,
+      settings,
+      providers: [limited, secondCodex, fallbackHidden, fallbackVisible],
+    });
+    // secondCodex hides the primary model and fallbackHidden hides the fallback model, so it must pick fallbackVisible.
+    expect(resolved.selection).toEqual({
+      ...fallback,
+      instanceId: fallbackVisible.instanceId,
+    });
+  });
 });
 
 it.each([

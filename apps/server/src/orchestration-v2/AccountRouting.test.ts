@@ -74,12 +74,15 @@ import {
   type LimitReach,
   nextAccountRoomAt,
   nextAutoFailoverRoomAt,
+  nextScheduledFallbackFailoverRoomAt,
   routeAccount,
+  scheduledFallbackFailoverTarget,
   startedAutoRoute,
   threadLimitStand,
   unresolvedFallbackSelections,
   usageBlock,
 } from "./AccountRouting.ts";
+import { autoQuotaCapacities } from "./autoQuotaCapacity.ts";
 
 const nowMs = Date.parse("2026-11-03T12:00:00.000Z");
 const projectId = ProjectId.make("project:routing");
@@ -10418,6 +10421,317 @@ describe("hidden models in Settings (AB#22246)", () => {
           assert.equal(refused.reason, "model");
           assert.include(refused.detail, "hidden in Settings");
         }
+      }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(layer))));
+    },
+  );
+
+  it.effect(
+    "enforces hidden models in startedAutoRoute, routeStartedAuto, autoQuotaCapacities, failover, reset waits, and recovery workspace probes (AB#22246 R1 fixes)",
+    () => {
+      const codexA = ProviderInstanceId.make("codex_r1_a");
+      const codexB = ProviderInstanceId.make("codex_r1_b");
+      const claudeA = ProviderInstanceId.make("claude_r1_a");
+      const claudeB = ProviderInstanceId.make("claude_r1_b");
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+
+      const acctCodexA = provider(codexA, {
+        driver: codexDriver,
+        auth: { status: "authenticated", funding: "included" },
+        models: [
+          { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: xhighOpt },
+          { slug: "gpt-6.2-astra", name: "GPT-6.2 Astra", isCustom: false, capabilities: xhighOpt },
+          { slug: "gpt-6.1-terra", name: "GPT-6.1 Terra", isCustom: false, capabilities: null },
+        ],
+      });
+      const acctCodexB = provider(codexB, {
+        driver: codexDriver,
+        auth: { status: "authenticated", funding: "included" },
+        models: [
+          { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: xhighOpt },
+          { slug: "gpt-6.2-astra", name: "GPT-6.2 Astra", isCustom: false, capabilities: xhighOpt },
+          { slug: "gpt-6.1-terra", name: "GPT-6.1 Terra", isCustom: false, capabilities: null },
+        ],
+      });
+
+      const baseSettings: ServerSettingsValue = {
+        ...DEFAULT_SERVER_SETTINGS,
+        failoverLimitedThreads: true,
+        providerInstanceFailoverOrder: [codexA, codexB, claudeA, claudeB],
+        providerInstances: {
+          [codexA]: { driver: codexDriver, enabled: true },
+          [codexB]: { driver: codexDriver, enabled: true },
+          [claudeA]: { driver: claudeDriver, enabled: true },
+          [claudeB]: { driver: claudeDriver, enabled: true },
+        },
+        providerModelPreferences: {
+          [codexA]: { hiddenModels: ["gpt-6.2-astra", "gpt-6.1-terra"], modelOrder: [] },
+          [codexB]: { hiddenModels: ["gpt-6.2-astra", "gpt-6.1-terra"], modelOrder: [] },
+        },
+      };
+
+      // F1a: startedAutoRoute never stays on a newly hidden saved model or moves to a sibling hiding it.
+      const started = startedAutoRoute({
+        settings: baseSettings,
+        providers: [acctCodexA, acctCodexB],
+        recordedLimits: new Map(),
+        nowMs,
+        mcpSignInsNeeded: new Map(),
+        projectId,
+        selection: { instanceId: codexA, model: "gpt-6.2-astra" },
+      });
+      assert.equal(started.kind, "reroute");
+
+      // F1b: autoQuotaCapacities (final verification in autoQuotaRetry) rejects a newly hidden model.
+      const capacities = autoQuotaCapacities({
+        settings: baseSettings,
+        providers: [acctCodexA],
+        executableInstanceIds: new Set([codexA]),
+        recordedLimits: new Map(),
+        nowMs,
+        projectId,
+        selections: [
+          { instanceId: codexA, model: "gpt-6.2-astra" },
+          { instanceId: codexA, model: "gpt-6.3-astra" },
+        ],
+      });
+      assert.deepEqual(
+        capacities.flatMap((entry) => entry.routes.map((route) => route.selection.model)),
+        ["gpt-6.3-astra"],
+      );
+
+      // F2: failoverLimitedLaunch, scheduledFallbackFailoverTarget, and unresolvedFallbackSelections skip hidden destinations.
+      const limitedClaudeA = provider(claudeA, {
+        driver: claudeDriver,
+        auth: { status: "authenticated", funding: "included" },
+        usageLimits: {
+          checkedAt: "2026-11-03T11:55:00.000Z",
+          plan: "max",
+          windows: [
+            {
+              id: "weekly",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent: 100,
+              resetsAt: "2026-11-03T15:00:00.000Z",
+            },
+          ],
+        },
+        models: [
+          { slug: "claude-opus-5-6", name: "Claude Opus 5.6", isCustom: false, capabilities: null },
+        ],
+      });
+      const hiddenSiblingClaudeB = provider(claudeB, {
+        driver: claudeDriver,
+        auth: { status: "authenticated", funding: "included" },
+        models: [
+          { slug: "claude-opus-5-6", name: "Claude Opus 5.6", isCustom: false, capabilities: null },
+        ],
+      });
+      const failoverSettings: ServerSettingsValue = {
+        ...baseSettings,
+        fallbackModelSelection: { instanceId: codexA, model: "gpt-6.1-terra" },
+        providerModelPreferences: {
+          ...baseSettings.providerModelPreferences,
+          [claudeB]: { hiddenModels: ["claude-opus-5-6"], modelOrder: [] },
+        },
+      };
+      const namedMove = failoverLimitedLaunch({
+        settings: failoverSettings,
+        providers: [limitedClaudeA, hiddenSiblingClaudeB, acctCodexA],
+        recordedLimits: new Map(),
+        nowMs,
+        mcpSignInsNeeded: new Map(),
+        projectId,
+        selection: { instanceId: claudeA, model: "claude-opus-5-6" },
+        fallbackModelSelections: [{ instanceId: codexA, model: "gpt-6.1-terra" }],
+      });
+      // Must NOT fail over to claudeB (hides opus) or codexA/gpt-6.1-terra (hidden fallback); must pick visible codexA/gpt-6.3-astra.
+      assert.equal(namedMove.selection.instanceId, codexA);
+      assert.equal(namedMove.selection.model, "gpt-6.3-astra");
+
+      const scheduledFb = scheduledFallbackFailoverTarget(
+        {
+          settings: failoverSettings,
+          providers: [limitedClaudeA, acctCodexA],
+          recordedLimits: new Map(),
+          nowMs,
+          mcpSignInsNeeded: new Map(),
+          projectId,
+          selection: { instanceId: claudeA, model: "claude-opus-5-6" },
+          fallbackModelSelections: [{ instanceId: codexA, model: "gpt-6.1-terra" }],
+        },
+        undefined,
+      );
+      assert.isUndefined(scheduledFb);
+
+      const unresolved = unresolvedFallbackSelections({
+        settings: failoverSettings,
+        providers: [acctCodexA],
+        recordedLimits: new Map(),
+        nowMs,
+        projectId,
+        fallbackModelSelections: [{ instanceId: codexA, model: "gpt-6.1-terra" }],
+      });
+      assert.equal(unresolved.length, 1);
+      assert.equal(unresolved[0]?.reason, "model_unavailable");
+
+      // F3: hidden sibling or hidden scheduled fallback never contributes an earlier reset wait.
+      const hiddenEarlierClaudeB = provider(claudeB, {
+        driver: claudeDriver,
+        auth: { status: "authenticated", funding: "included" },
+        usageLimits: {
+          checkedAt: "2026-11-03T11:55:00.000Z",
+          plan: "max",
+          windows: [
+            {
+              id: "weekly",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent: 100,
+              resetsAt: "2026-11-03T13:00:00.000Z",
+            },
+          ],
+        },
+        models: [
+          { slug: "claude-opus-5-6", name: "Claude Opus 5.6", isCustom: false, capabilities: null },
+        ],
+      });
+      const hiddenEarlierCodexA = provider(codexA, {
+        driver: codexDriver,
+        auth: { status: "authenticated", funding: "included" },
+        usageLimits: {
+          checkedAt: "2026-11-03T11:55:00.000Z",
+          plan: "pro",
+          windows: [
+            {
+              id: "weekly",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent: 100,
+              resetsAt: "2026-11-03T13:00:00.000Z",
+            },
+          ],
+        },
+        models: [
+          { slug: "gpt-6.1-terra", name: "GPT-6.1 Terra", isCustom: false, capabilities: null },
+        ],
+      });
+      assert.isNull(
+        nextAccountRoomAt({
+          settings: failoverSettings,
+          providers: [limitedClaudeA, hiddenEarlierClaudeB],
+          recordedLimits: new Map(),
+          nowMs,
+          projectId,
+          driver: claudeDriver,
+          model: "claude-opus-5-6",
+          exceptInstanceId: claudeA,
+        }),
+      );
+      assert.isNull(
+        nextScheduledFallbackFailoverRoomAt({
+          settings: failoverSettings,
+          providers: [limitedClaudeA, hiddenEarlierCodexA],
+          recordedLimits: new Map(),
+          nowMs,
+          projectId,
+          selection: { instanceId: claudeA, model: "claude-opus-5-6" },
+          fallbackModelSelections: [{ instanceId: codexA, model: "gpt-6.1-terra" }],
+        }),
+      );
+      const stand = threadLimitStand({
+        settings: failoverSettings,
+        providers: [limitedClaudeA, hiddenEarlierClaudeB],
+        recordedLimits: new Map(),
+        nowMs,
+        mcpSignInsNeeded: new Map(),
+        projectId,
+        runtimeMode: "full-access",
+        selection: { instanceId: claudeA, model: "claude-opus-5-6" },
+        autoRouted: true,
+        reach: limitReach({ auto: true, restrictedReview: false }),
+      });
+      // Must wait for visible claudeA (15:00), NEVER hidden claudeB (13:00).
+      assert.equal(stand?.until, "2026-11-03T15:00:00.000Z");
+
+      // F1c + F8: routeStartedAuto upgrades/drops hidden saved models, and workspaceFundingForThreads never probes hidden models.
+      const probed: Array<string> = [];
+      const wsCodexB = provider(codexB, {
+        driver: codexDriver,
+        auth: { status: "authenticated", fundingScope: "workspace", workspaceId: "ws-r1-b" },
+        models: [
+          { slug: "gpt-6.1-terra", name: "GPT-6.1 Terra", isCustom: false, capabilities: null },
+          { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: xhighOpt },
+        ],
+      });
+      const layer = Layer.mergeAll(
+        ServerSettings.layerTest(baseSettings),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+          getAutoRoutingConstraints: () => Effect.undefined,
+          getRunsUnderwayOn: () => Effect.succeed([]),
+        }),
+        Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([acctCodexA, wsCodexB]),
+          autoWorkspaceModels: ({ provider: acct }) => Effect.succeed(acct.models),
+          fundingForWorkspace: ({ provider: acct, model }) =>
+            Effect.sync(() => {
+              probed.push(`${acct.instanceId}:${model}`);
+              return "included" as const;
+            }),
+        }),
+      );
+      return Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const routing = yield* AccountRouting.AccountRouting;
+
+        // Saved gpt-6.2-astra is now hidden while gpt-6.3-astra is visible: must NOT keep gpt-6.2-astra.
+        const upgradedRoute = yield* routing.routeStartedAuto!({
+          selection: { instanceId: codexA, model: "gpt-6.2-astra" },
+          planOnly: undefined,
+          projectId,
+          cwd: "/workspace",
+          cachedModelsOnly: true,
+        });
+        assert.equal(upgradedRoute.kind, "stay");
+        if (upgradedRoute.kind === "stay") {
+          assert.equal(upgradedRoute.selection.model, "gpt-6.3-astra");
+        }
+
+        // Saved gpt-6.1-terra is hidden with no visible terra version while gpt-6.3-astra is visible: must report dropped.
+        const droppedRoute = yield* routing.routeStartedAuto!({
+          selection: { instanceId: codexA, model: "gpt-6.1-terra" },
+          planOnly: undefined,
+          projectId,
+          cwd: "/workspace",
+          cachedModelsOnly: true,
+        });
+        assert.equal(droppedRoute.kind, "dropped");
+
+        // F8: recovery workspace funding check must NOT probe hidden gpt-6.1-terra on workspace-funded wsCodexB.
+        yield* routing.workspaceFundingForThreads!({
+          providers: [acctCodexA, wsCodexB],
+          settings: baseSettings,
+          recordedLimits: new Map(),
+          nowMs,
+          threads: [
+            {
+              id: ThreadId.make("thread:f8-probe"),
+              projectId,
+              planOnly: undefined,
+              worktreePath: "/workspace",
+              modelSelection: { instanceId: codexA, model: "gpt-6.1-terra" },
+              auto: true,
+              crossProvider: true,
+              fallbackModelSelections: [{ instanceId: codexB, model: "gpt-6.1-terra" }],
+            },
+          ],
+        });
+        assert.isFalse(
+          probed.includes(`${codexB}:gpt-6.1-terra`),
+          `Expected no probe for hidden model, saw: ${probed.join(", ")}`,
+        );
       }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(layer))));
     },
   );

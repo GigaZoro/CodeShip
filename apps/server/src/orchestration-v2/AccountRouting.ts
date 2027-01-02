@@ -700,6 +700,8 @@ type ModelAdmissionInput = Pick<AccountRoutingContext, "settings"> & {
   readonly scheduled?: boolean | undefined;
   /** A model Auto proposed, which never runs as one Auto never picks, such as an orchestrator. */
   readonly automatic?: boolean | undefined;
+  /** Keeps an explicit non-Auto chat on its own account (or diagnoses hidden blocks); defaults closed. */
+  readonly allowHidden?: boolean | undefined;
 };
 
 function runnableModel(provider: ServerProvider, input: ModelAdmissionInput): string | null {
@@ -710,13 +712,16 @@ function runnableModel(provider: ServerProvider, input: ModelAdmissionInput): st
   )
     return null;
   const model = selectableModel(provider, input.model);
-  if (model === null || input.automatic !== true) return model;
+  if (model === null) return null;
   const listed = listedModel(provider, model);
-  // Another account's slug can be this account's name for an orchestrator.
-  return isMetaOrchestratorModel(listed) ||
+  if (
+    input.allowHidden !== true &&
     isModelHiddenForProvider(input.settings, provider.instanceId, listed)
-    ? null
-    : model;
+  ) {
+    return null;
+  }
+  // Another account's slug can be this account's name for an orchestrator.
+  return input.automatic === true && isMetaOrchestratorModel(listed) ? null : model;
 }
 
 /** The model this subscription account would run for `model`, usage limits aside, or null when it cannot. */
@@ -751,7 +756,7 @@ export function autoFundingEvidence(
   return { funding, source: funding === undefined ? "none" : "snapshot" };
 }
 
-function isExplicitWorkspaceFundingReading(
+export function isExplicitWorkspaceFundingReading(
   provider: ServerProvider,
   model: string | null,
   context: Pick<AccountRoutingContext, "workspaceFunding" | "workspaceFundingByModel">,
@@ -1352,7 +1357,7 @@ export function routeAccount(input: AccountRouteInput): ModelSelection {
     }
     const top = withRoom[0];
     if (top === undefined) return undefined;
-    const namedModel = runnableModel(named, search);
+    const namedModel = runnableModel(named, { ...search, allowHidden: true });
     if (namedModel !== null && accountLimitEnd(named, input, namedModel) === null) {
       const topProvider = input.providers.find(
         (provider) => provider.instanceId === top.instanceId,
@@ -1372,7 +1377,7 @@ export function routeAccount(input: AccountRouteInput): ModelSelection {
     // No plan account has room. A thread keeps a plan account that can still run, else stays on
     // the pay-per-use account the caller explicitly named.
     const keep = current !== undefined && !isPayPerUseAccount(current) ? current : undefined;
-    const kept = keep === undefined ? null : runnableModel(keep, search);
+    const kept = keep === undefined ? null : runnableModel(keep, { ...search, allowHidden: true });
     if (keep !== undefined && kept !== null) return { instanceId: keep.instanceId, model: kept };
     return undefined;
   };
@@ -1630,10 +1635,13 @@ export function unresolvedFallbackSelections(
       });
       continue;
     }
-    const supportsModel = observable.some(
-      (provider) =>
-        resolveSelectableModel(provider.driver, selection.model, provider.models) !== null,
-    );
+    const supportsModel = observable.some((provider) => {
+      const slug = resolveSelectableModel(provider.driver, selection.model, provider.models);
+      return (
+        slug !== null &&
+        !isModelHiddenForProvider(input.settings, provider.instanceId, listedModel(provider, slug))
+      );
+    });
     if (!supportsModel) {
       push({
         instanceId: selection.instanceId,
@@ -1841,7 +1849,12 @@ function recheckLaunch(
   // The account's own limits decide, not the thread's old failure: it can have room again.
   if (
     end === null &&
-    (!threadLimited || runnableModel(current, { ...input, model: selection.model }) !== null)
+    (!threadLimited ||
+      runnableModel(current, {
+        ...input,
+        model: selection.model,
+        allowHidden: input.recheck?.autoRunId === undefined,
+      }) !== null)
   )
     return { selection, failover: null };
   const blocked = { selection, failover: null, queueBlocked: true } as const;
@@ -2013,6 +2026,7 @@ export type AutoContinuation =
       readonly kind: "refused";
       readonly reason: "account" | "model" | "options" | "tier";
       readonly detail: string;
+      readonly hiddenModelsBlocked?: true | undefined;
     };
 
 /** The order in which a chat goes on with the versions of its model. */
@@ -2229,6 +2243,7 @@ export function judgeAutoContinuation(
       kind: "refused",
       reason: "model",
       detail: `Auto cannot continue this chat with ${model} on ${account}, because it is hidden in Settings. Show it in Settings, choose another model, or use this chat without Auto.`,
+      hiddenModelsBlocked: true,
     };
   }
   if (
@@ -2818,11 +2833,16 @@ function waitForRoom(
  * room again.
  */
 function selectionAccounts(
-  input: AccountRoutingContext & LaunchInput & { readonly runtimeMode?: RuntimeMode | undefined },
+  input: AccountRoutingContext &
+    LaunchInput & {
+      readonly runtimeMode?: RuntimeMode | undefined;
+      readonly autoRouted?: boolean | undefined;
+    },
   selection: ModelSelection,
 ) {
   const own = input.providers.find((provider) => provider.instanceId === selection.instanceId);
   if (own === undefined) return null;
+  const isAuto = selection.quotaAwareAuto === true || input.autoRouted === true;
   const search = {
     ...input,
     driver: own.driver,
@@ -2836,7 +2856,11 @@ function selectionAccounts(
     let model: string;
     let end: number | null;
     if (provider === own) {
-      const selectedModel = runnableModel(own, { ...input, model: selection.model });
+      const selectedModel = runnableModel(own, {
+        ...input,
+        model: selection.model,
+        allowHidden: !isAuto,
+      });
       if (selectedModel === null) return [];
       model = selectedModel;
       end = accountLimitEnd(own, input, model);
@@ -2904,7 +2928,11 @@ function launchWait(input: AccountRoutingContext & LaunchInput): UsageWait | nul
 
 /** The limited thread's own provider, with the first reset the thread can actually use. */
 function startedThreadWait(
-  input: AccountRoutingContext & LaunchInput & { readonly runtimeMode?: RuntimeMode | undefined },
+  input: AccountRoutingContext &
+    LaunchInput & {
+      readonly runtimeMode?: RuntimeMode | undefined;
+      readonly autoRouted?: boolean | undefined;
+    },
 ) {
   const own = selectionAccounts(input, input.selection);
   return own === null ? null : waitForRoom(own.driver, own.accounts);
@@ -2920,7 +2948,11 @@ function delegateWait(
     input.providers.flatMap((provider) =>
       provider.driver === driver &&
       !isPayPerUseAccount(provider) &&
-      canAccountRun(provider, input.settings, input.projectId, { background: true })
+      canAccountRun(provider, input.settings, input.projectId, { background: true }) &&
+      (provider.models.length === 0 ||
+        provider.models.some(
+          (model) => !isModelHiddenForProvider(input.settings, provider.instanceId, model),
+        ))
         ? [
             {
               instanceId: provider.instanceId,
@@ -4890,7 +4922,7 @@ export const layer = Layer.effect(
             projectId: shell.projectId,
             model: shell.modelSelection.model,
           };
-          const ownModel = runnableModel(own, ownContext);
+          const ownModel = runnableModel(own, { ...ownContext, allowHidden: !isAuto });
           if (ownModel !== null && accountLimitEnd(own, ownContext, ownModel) === null) return null;
           const routingConstraints = isAuto
             ? yield* projections
@@ -5216,8 +5248,15 @@ export const layer = Layer.effect(
               ? { route, accepted: acceptsRecovery?.(launch, own.instanceId, model) ?? true }
               : null;
           });
+          const isSavedHidden = (provider: ServerProvider) =>
+            isModelHiddenForProvider(
+              settings,
+              provider.instanceId,
+              listedModel(provider, canonicalModel(provider, saved.model)),
+            );
           const proven = unproven !== true;
-          const listsSaved = owner !== undefined && proven && !droppedModel(owner, saved);
+          const listsSaved =
+            owner !== undefined && proven && !droppedModel(owner, saved) && !isSavedHidden(owner);
           const kept = listsSaved ? yield* staysOn(owner, saved.model) : null;
           if (kept?.accepted) return kept.route;
           const routingConstraints =
@@ -5229,7 +5268,12 @@ export const layer = Layer.effect(
             ...(routingConstraints && { routingConstraints }),
           };
           if (owner === undefined) return reroute;
-          const ask = { ...asked, routingConstraints };
+          const ask: AutoContinuationAsk = {
+            ...asked,
+            routingConstraints,
+            providerModelPreferences:
+              asked?.providerModelPreferences ?? settings.providerModelPreferences,
+          };
           const cwd = yield* resolveCwd(input);
           // A check starts no provider: where nothing has read the folder yet, it goes by the account's list.
           const inFolder = (provider: ServerProvider) =>
@@ -5243,7 +5287,7 @@ export const layer = Layer.effect(
             canAccountRun(provider, settings, input.projectId, { background });
           const read = canRun(owner, isBackgroundContext(input)) ? yield* inFolder(owner) : owner;
           const own = read ?? owner;
-          const keepsSaved = proven && !droppedModel(own, saved);
+          const keepsSaved = proven && !droppedModel(own, saved) && !isSavedHidden(own);
           const ownModel = keepsSaved ? saved.model : continuationProfile(own, saved, ask)?.slug;
           const stays =
             listsSaved && own === owner
