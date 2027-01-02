@@ -37,11 +37,16 @@ const loadConfigIn = async (folder: string) => {
   return stdout.trim();
 };
 
-/** The root config and the files it loads, in a folder that links only the root manifest's packages. */
-const copyWithRootPackages = async () => {
+const makeConfigFolder = () => {
   const temp = NodeFS.realpathSync(NodeOS.tmpdir());
   const folder = NodeFS.mkdtempSync(NodePath.join(temp, "t3-root-config-"));
   folders.push(folder);
+  return folder;
+};
+
+/** The root config and the files it loads, in a folder that links only the root manifest's packages. */
+const copyWithRootPackages = async () => {
+  const folder = makeConfigFolder();
   const loaded = await loadConfigFromFile(
     { command: "serve", mode: "test" },
     NodePath.join(root, "vite.config.ts"),
@@ -62,6 +67,65 @@ const copyWithRootPackages = async () => {
   }
   return folder;
 };
+
+// @test-input ../../patches/@voidzero-dev__vite-plus-core@*.patch
+// @test-input ../../pnpm-workspace.yaml
+it("reuses Node's compile cache across Vite+ processes and re-evaluates config on reload", async () => {
+  const folder = makeConfigFolder();
+  const cache = NodePath.join(folder, "cache");
+  const config = NodePath.join(folder, "vite.config.mts");
+  NodeFS.mkdirSync(cache);
+  NodeFS.mkdirSync(NodePath.join(folder, "node_modules"));
+  NodeFS.writeFileSync(
+    NodePath.join(folder, "helper.cjs"),
+    'module.exports = require("node:path").basename("dir/config");',
+  );
+  NodeFS.writeFileSync(
+    config,
+    'import name from "./helper.cjs"; export default { base: name + process.env.CONFIG_SUFFIX };',
+  );
+  const load = async (...suffixes: string[]) => {
+    const script = `
+      import { loadConfigFromFile } from "vite-plus";
+      for (const suffix of process.argv.slice(2)) {
+        process.env.CONFIG_SUFFIX = suffix;
+        const loaded = await loadConfigFromFile({ command: "serve", mode: "test" }, process.argv[1]);
+        console.log(loaded.config.base);
+      }
+    `;
+    const { stdout } = await execFile(
+      process.execPath,
+      ["--input-type=module", "--eval", script, config, ...suffixes],
+      {
+        cwd: root,
+        env: { ...process.env, NODE_COMPILE_CACHE: cache, NODE_DISABLE_COMPILE_CACHE: undefined },
+        timeout: 60_000,
+      },
+    );
+    return stdout.trim().split(/\r?\n/);
+  };
+  const entries = () =>
+    NodeFS.readdirSync(cache, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => NodePath.relative(cache, NodePath.join(entry.parentPath, entry.name)))
+      .sort();
+
+  expect(await load("1")).toEqual(["config1"]);
+  const first = entries();
+  expect(first.length).toBeGreaterThan(0);
+  expect(await load("2")).toEqual(["config2"]);
+  expect(entries()).toEqual(first);
+  expect(await load("3", "4")).toEqual(["config3", "config4"]);
+  expect(entries()).toEqual(first);
+  NodeFS.writeFileSync(
+    NodePath.join(folder, "helper.cjs"),
+    'module.exports = require("node:path").basename("dir/edited");',
+  );
+  expect(await Promise.allSettled([load("5"), load("6")])).toEqual([
+    { status: "fulfilled", value: ["edited5"] },
+    { status: "fulfilled", value: ["edited6"] },
+  ]);
+});
 
 // Every `vp` command loads the root config, also after `vp install --filter <package>`, which links no
 // workspace package for it. Loading it that way covers every way to name a package.

@@ -1,0 +1,22 @@
+diff --git a/dist/vite/node/chunks/node.js b/dist/vite/node/chunks/node.js
+--- a/dist/vite/node/chunks/node.js
++++ b/dist/vite/node/chunks/node.js
+@@ -43323,3 +43323,18 @@
+ async function loadConfigFromBundledFile(fileName, bundledCode, isESM) {
+ 	if (isESM) {
++		if (Module.registerHooks && Module.getCompileCacheDir?.()) {
++			// Node keys compiled code by URL, but ESM instances by URL and import type.
++			// A private type evaluates each load afresh without a one-use file or URL.
++			const url = pathToFileURL(fileName).href + "?vite-config=" + getHash(bundledCode, 64);
++			const type = `vite-config-${crypto.randomUUID()}`;
++			const hooks = Module.registerHooks({ load(url, context, nextLoad) {
++				if (context.importAttributes?.type !== type) return nextLoad(url, context);
++				return { format: "module", source: bundledCode, shortCircuit: true };
++			} });
++			try {
++				return (await import(url, { with: { type } })).default;
++			} finally {
++				hooks.deregister();
++			}
++		}
+ 		const nodeModulesDir = typeof process.versions.deno === "string" ? void 0 : findNearestNodeModules(path.dirname(fileName));

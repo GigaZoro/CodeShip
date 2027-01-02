@@ -308,6 +308,8 @@ patchedDependencies:
   # verified `backupKept` / `git stash apply --index` recovery hints (docs/operations/development.md,
   # scripts/pre-commit.test.ts).
   vite-plus@1.8.0: patches/vite-plus@1.8.0.patch
+  # Until the bundled config loader reuses Node's compile cache across Vite+ runs.
+  "@voidzero-dev/vite-plus-core@8.3.8001": patches/@voidzero-dev__vite-plus-core@8.3.8001.patch
 
 # Unmet peers fail resolution, so a pin outside a dependency's peer range is
 # caught when the lockfile changes instead of scrolling past as a warning.
